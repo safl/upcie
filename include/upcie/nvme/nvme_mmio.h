@@ -32,6 +32,8 @@
 #define NVME_REG_ASQ 0x28
 #define NVME_REG_ACQ 0x30
 
+#define NVME_REG_SQ0TDBL 0x1000
+
 /**
  * Controller Capabilities: Maximum Queue Entries Supported (MQES)
  */
@@ -75,6 +77,24 @@ static inline uint8_t
 nvme_reg_cap_get_dstrd(uint64_t cap)
 {
 	return bitfield_get(cap, 32, 4);
+}
+
+/**
+ * Offset in BAR0 of the Submission Queue Tail Doorbell of queue @p qid
+ */
+static inline size_t
+nvme_reg_sqtdbl(uint64_t cap, uint32_t qid)
+{
+	return NVME_REG_SQ0TDBL + ((size_t)(2 * qid) << (2 + nvme_reg_cap_get_dstrd(cap)));
+}
+
+/**
+ * Offset in BAR0 of the Completion Queue Head Doorbell of queue @p qid
+ */
+static inline size_t
+nvme_reg_cqhdbl(uint64_t cap, uint32_t qid)
+{
+	return NVME_REG_SQ0TDBL + ((size_t)(2 * qid + 1) << (2 + nvme_reg_cap_get_dstrd(cap)));
 }
 
 /**

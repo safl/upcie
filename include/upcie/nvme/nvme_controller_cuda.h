@@ -125,11 +125,11 @@ nvme_controller_cuda_create_io_qpair(struct nvme_controller *ctrlr,
 
 	{
 		uint8_t *bar0 = ctrlr->func.bars[0].region;
-		int dstrd = nvme_reg_cap_get_dstrd(nvme_mmio_cap_read(bar0));
+		uint64_t cap = nvme_mmio_cap_read(bar0);
 		size_t nbytes = depth * 64;
 
-		_qpair.sqdb = bar0 + 0x1000 + ((2 * qid) << (2 + dstrd));
-		_qpair.cqdb = bar0 + 0x1000 + ((2 * qid + 1) << (2 + dstrd));
+		_qpair.sqdb = bar0 + nvme_reg_sqtdbl(cap, qid);
+		_qpair.cqdb = bar0 + nvme_reg_cqhdbl(cap, qid);
 		_qpair.qid = qid;
 		_qpair.tail = 0;
 		_qpair.head = 0;
