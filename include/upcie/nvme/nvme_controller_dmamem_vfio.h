@@ -120,7 +120,6 @@ nvme_qpair_dmamem_init(struct nvme_qpair *qp, uint32_t qid, uint16_t depth, uint
 		       size_t *prp_offset_out, uint64_t *sq_iova_out, uint64_t *cq_iova_out)
 {
 	uint64_t cap = nvme_mmio_cap_read(bar0);
-	int dstrd = nvme_reg_cap_get_dstrd(cap);
 	size_t sq_bytes = (size_t)depth * sizeof(struct nvme_command);
 	size_t cq_bytes = (size_t)depth * sizeof(struct nvme_completion);
 	size_t sq_offset = 0, cq_offset = 0, prp_offset = 0;
@@ -138,8 +137,8 @@ nvme_qpair_dmamem_init(struct nvme_qpair *qp, uint32_t qid, uint16_t depth, uint
 	qp->depth = depth;
 	qp->phase = 1;
 	qp->tail_last_written = UINT16_MAX;
-	qp->sqdb = bar0 + 0x1000 + ((2 * qid) << (2 + dstrd));
-	qp->cqdb = bar0 + 0x1000 + ((2 * qid + 1) << (2 + dstrd));
+	qp->sqdb = bar0 + nvme_reg_sqtdbl(cap, qid);
+	qp->cqdb = bar0 + nvme_reg_cqhdbl(cap, qid);
 
 	/* One element: the controller walks the queue from a single base. */
 	err = dmamem_heap_alloc_array_aligned(heap, 1, sq_bytes, 4096, &sq_offset);
