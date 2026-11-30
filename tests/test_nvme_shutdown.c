@@ -7,13 +7,15 @@
  *
  * Opens a controller on a BAR0 in host memory that a thread plays the controller behind, and
  * expects nvme_controller_shutdown_via_bar0() to write CC.SHN and wait for CSTS.SHST, and the
- * three close functions to do so before they clear CC.EN.
+ * three close functions to do so before they clear CC.EN. A controller reading all ones, as a
+ * removed one does, or reporting CSTS.RDY=0 is expected to be left alone without a wait.
  *
  * No device is needed: the registers are host memory.
  */
 #define _UPCIE_WITH_NVME
 #include <upcie/upcie.h>
 #include <pthread.h>
+#include <time.h>
 
 #define CAP_TO 1 ///< CAP.TO in units of 500 ms
 #define SHST_DELAY_US 1000
@@ -310,6 +312,98 @@ test_shutdown_timeout_zero(void)
 	return 0;
 }
 
+static double
+elapsed_s(const struct timespec *start)
+{
+	struct timespec now;
+
+	clock_gettime(CLOCK_MONOTONIC, &now);
+
+	return (double)(now.tv_sec - start->tv_sec) + (double)(now.tv_nsec - start->tv_nsec) / 1e9;
+}
+
+/**
+ * A removed controller reads all ones from every register; CC.EN=1 and CSTS.SHST=11b. The
+ * shutdown must return at once without writing, not wait shutdown_timeout_ms for CSTS.SHST.
+ *
+ * No thread plays the controller: BAR0 is filled with 0xff and left as it is.
+ * shutdown_timeout_ms is set as nvme_controller_reset_via_bar0() would, which does not run here
+ * since the reset would never find the controller ready.
+ */
+static int
+test_shutdown_removed(void)
+{
+	struct nvme_controller ctrlr = {0};
+	struct timespec start;
+	uint32_t cc_before, cc_after;
+	double elapsed;
+	uint8_t *bar0;
+	int err;
+
+	bar0 = mmap(NULL, 0x1000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	assert(bar0 != MAP_FAILED);
+	memset(bar0, 0xff, 0x1000);
+	ctrlr.shutdown_timeout_ms = NVME_SHUTDOWN_TIMEOUT_MS;
+
+	cc_before = nvme_mmio_cc_read(bar0);
+	clock_gettime(CLOCK_MONOTONIC, &start);
+	err = nvme_controller_shutdown_via_bar0(&ctrlr, bar0);
+	elapsed = elapsed_s(&start);
+	cc_after = nvme_mmio_cc_read(bar0);
+	munmap(bar0, 0x1000);
+
+	if (err || cc_before != 0xffffffff || cc_after != cc_before || elapsed >= 1.0) {
+		printf("FAILED: shutdown of a removed controller; err(%d) cc(0x%08" PRIx32
+		       " -> 0x%08" PRIx32 ") elapsed(%.3fs)\n",
+		       err, cc_before, cc_after, elapsed);
+		return 1;
+	}
+
+	printf("PASSED: shutdown of a removed controller writes nothing; cc(0x%08" PRIx32
+	       ") elapsed(%.3fs)\n",
+	       cc_after, elapsed);
+	return 0;
+}
+
+/**
+ * An enabled controller that reports CSTS.RDY=0 is left alone, as one that failed to become
+ * ready would be.
+ *
+ * The thread writes CSTS only on CC transitions and setup() returns once it saw CSTS.RDY=1, so
+ * the CSTS=0 written here stays until teardown() clears CC.EN.
+ */
+static int
+test_shutdown_not_ready(void)
+{
+	struct nvme_controller ctrlr;
+	struct emu emu;
+	pthread_t thread;
+	uint32_t before, after;
+	int err;
+
+	setup(&ctrlr, &emu, &thread, 1);
+
+	mmio_write32(emu.bar0, NVME_REG_CSTS, 0x0);
+
+	before = nvme_mmio_cc_read(emu.bar0);
+	err = nvme_controller_shutdown_via_bar0(&ctrlr, emu.bar0);
+	after = nvme_mmio_cc_read(emu.bar0);
+
+	teardown(&ctrlr, &emu, thread);
+
+	if (err || after != before) {
+		printf("FAILED: shutdown of an enabled controller with CSTS.RDY=0; err(%d) "
+		       "cc(0x%08" PRIx32 " -> 0x%08" PRIx32 ")\n",
+		       err, before, after);
+		return 1;
+	}
+
+	printf("PASSED: shutdown of an enabled controller with CSTS.RDY=0 writes nothing; "
+	       "cc(0x%08" PRIx32 ")\n",
+	       after);
+	return 0;
+}
+
 /**
  * Check what the controller saw from a close: CC.SHN=normal with CC.EN=1 first, CC.EN=0 with
  * CC.SHN=0 after, and that the close returned expected_err
@@ -448,6 +542,8 @@ main(void)
 	failed += test_shutdown_disabled();
 	failed += test_shutdown_complete();
 	failed += test_shutdown_timeout_zero();
+	failed += test_shutdown_removed();
+	failed += test_shutdown_not_ready();
 	failed += test_close_uio();
 	failed += test_close_vfio();
 	failed += test_close_vfio_unanswered();
