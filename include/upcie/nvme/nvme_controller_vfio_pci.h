@@ -172,17 +172,20 @@ nvme_controller_enable_via_bar0(struct nvme_controller *ctrlr, uint8_t *bar0, ui
  * report completion.
  *
  * CC.EN stays set; the caller disables the controller afterwards with the
- * CC.EN=0 sequence. A controller with CC.EN=0, or one whose shutdown already
- * completed, is left as it is.
+ * CC.EN=0 sequence. A controller with CC.EN=0, CSTS.CFS=1 or CSTS.RDY=0, or
+ * one whose shutdown already completed, is left as it is. A removed controller
+ * reads all ones and takes the CSTS.CFS path.
  *
- * @return 0 on success; -EINVAL when ctrlr->shutdown_timeout_ms is 0, as on a
- * controller that did not come through nvme_controller_reset_via_bar0();
- * -ETIMEDOUT when CSTS.SHST does not report completion in time.
+ * @return 0 on success, and on a controller left as it is: CC.EN=0, CSTS.CFS=1,
+ * CSTS.RDY=0 or CSTS.SHST=complete; -EINVAL when ctrlr->shutdown_timeout_ms is
+ * 0, as on a controller that did not come through
+ * nvme_controller_reset_via_bar0(); -ETIMEDOUT when CSTS.SHST does not report
+ * completion in time.
  */
 static inline int
 nvme_controller_shutdown_via_bar0(struct nvme_controller *ctrlr, uint8_t *bar0)
 {
-	uint32_t cc;
+	uint32_t cc, csts;
 	int err;
 
 	if (!ctrlr->shutdown_timeout_ms) {
@@ -194,7 +197,12 @@ nvme_controller_shutdown_via_bar0(struct nvme_controller *ctrlr, uint8_t *bar0)
 		return 0;
 	}
 
-	if (nvme_reg_csts_get_shst(nvme_mmio_csts_read(bar0)) == NVME_CSTS_SHST_COMPLETE) {
+	csts = nvme_mmio_csts_read(bar0);
+	if (nvme_reg_csts_get_cfs(csts) || !nvme_reg_csts_get_rdy(csts)) {
+		return 0;
+	}
+
+	if (nvme_reg_csts_get_shst(csts) == NVME_CSTS_SHST_COMPLETE) {
 		return 0;
 	}
 

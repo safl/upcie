@@ -345,6 +345,16 @@ nvme_reg_csts_get_rdy(uint32_t csts)
 }
 
 /**
+ * Controller Status: Controller Fatal Status (CFS)
+ * Bit 1
+ */
+static inline uint8_t
+nvme_reg_csts_get_cfs(uint32_t csts)
+{
+	return bitfield_get(csts, 1, 1);
+}
+
+/**
  * Controller Status: Shutdown Status (SHST)
  * Bits 2-3
  */
@@ -361,8 +371,7 @@ nvme_reg_csts_pr(uint32_t val)
 
 	wrtn += printf("nvme_reg_csts:\n");
 	wrtn += printf("  rdy    : %u   # Controller Ready\n", nvme_reg_csts_get_rdy(val));
-	wrtn += printf("  cfs    : %u   # Controller Fatal Status\n",
-		       (unsigned)bitfield_get(val, 1, 1));
+	wrtn += printf("  cfs    : %u   # Controller Fatal Status\n", nvme_reg_csts_get_cfs(val));
 	wrtn += printf("  shst   : %u   # Shutdown Status\n", nvme_reg_csts_get_shst(val));
 	wrtn += printf("  nssro  : %u   # NVM Subsystem Reset Occurred\n",
 		       (unsigned)bitfield_get(val, 4, 1));
