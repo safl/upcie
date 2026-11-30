@@ -466,6 +466,13 @@ static int dmabuf_import_attach_locked(struct file *filp, bool owned,
 			tmp->sgt = NULL;
 		}
 	}
+	/* Pinning may have moved the buffer: the addresses are good once that is done */
+	if (!ret) {
+		long w = dma_resv_wait_timeout(tmp->dma_buf->resv, DMA_RESV_USAGE_KERNEL, false,
+					       MAX_SCHEDULE_TIMEOUT);
+		if (w < 0)
+			ret = (int)w;
+	}
 	dma_resv_unlock(tmp->dma_buf->resv);
 	if (ret)
 		goto err;
