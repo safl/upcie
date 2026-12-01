@@ -17,6 +17,10 @@
  * with the vfio-pci path via nvme_controller_reset_via_bar0 and
  * nvme_controller_enable_via_bar0.
  *
+ * uio_pci_generic does not set Bus Master, and nothing owns the function's
+ * configuration space the way a vfio device fd does, so open sets it through
+ * the sysfs config file once the controller is disabled.
+ *
  * @file nvme_controller_dmamem_uio.h
  * @version 0.12.1
  */
@@ -42,58 +46,61 @@ nvme_dmamem_uio_ctx_init(struct nvme_dmamem_uio_ctx *ctx)
 }
 
 /**
- * Open an NVMe controller through uio_pci_generic.
+ * Reset the controller, then let it master the bus.
  *
- * The heap must sit on a LUT-translator dmamem (typically a hostmem
- * hugepage wrapped via dmamem_from_hostmem_registry) so dmamem_heap_at_iova
- * yields physical addresses that the device can DMA against with
- * iommu=pt/off.
+ * In that order: a controller found enabled still has ASQ and ACQ from
+ * whoever used it last, and must not DMA before CSTS.RDY=0 was seen. Bus
+ * Master is not written when the reset fails.
  *
- * @param ctrlr Controller descriptor to populate.
- * @param ctx   Controller context (owned by caller until close).
- * @param heap  dmamem_heap holding admin queue backing storage. The
- *              heap must outlive the controller; its SQ/CQ offsets are
- *              stored in ctx and freed by
- *              nvme_controller_close_dmamem_uio.
- * @param bdf   PCIe address in "0000:bb:dd.f" form.
+ * @param config_fd The function's configuration space at offset 0, as the
+ *                  sysfs config file.
  *
  * @return 0 on success, negative errno on error.
  */
 static inline int
-nvme_controller_open_dmamem_uio(struct nvme_controller *ctrlr, struct nvme_dmamem_uio_ctx *ctx,
-				struct dmamem_heap *heap, const char *bdf)
+nvme_dmamem_uio_reset_and_master(struct nvme_controller *ctrlr, uint8_t *bar0, int config_fd,
+				 uint64_t *cap_out)
+{
+	int err;
+
+	err = nvme_controller_reset_via_bar0(ctrlr, bar0, cap_out);
+	if (err) {
+		return err;
+	}
+
+	err = pci_config_bus_master_set(config_fd, 0, 1);
+	if (err) {
+		UPCIE_DEBUG("FAILED: pci_config_bus_master_set(on); err(%d)", err);
+		return err;
+	}
+
+	return 0;
+}
+
+/**
+ * Bring up the controller behind a mapped BAR0: reset, Bus Master, admin
+ * queue, enable.
+ *
+ * When a step after the reset fails, Bus Master is cleared again before the
+ * admin queue goes back to heap; see nvme_controller_open_dmamem_uio() for
+ * what is left when it cannot be cleared.
+ *
+ * @param config_fd The function's configuration space at offset 0, as the
+ *                  sysfs config file.
+ *
+ * @return 0 on success, negative errno on error.
+ */
+static inline int
+nvme_dmamem_uio_bringup(struct nvme_controller *ctrlr, struct nvme_dmamem_uio_ctx *ctx,
+			struct dmamem_heap *heap, uint8_t *bar0, int config_fd)
 {
 	uint64_t sq_iova = 0, cq_iova = 0;
 	uint64_t cap;
-	uint8_t *bar0;
 	int err;
 
-	if (!ctrlr || !ctx || !heap || !bdf) {
-		return -EINVAL;
-	}
-
-	memset(ctrlr, 0, sizeof(*ctrlr));
-	nvme_dmamem_uio_ctx_init(ctx);
-
-	nvme_qid_bitmap_init(ctrlr->qids);
-
-	err = pci_func_open(bdf, &ctrlr->func);
+	err = nvme_dmamem_uio_reset_and_master(ctrlr, bar0, config_fd, &cap);
 	if (err) {
-		UPCIE_DEBUG("FAILED: pci_func_open('%s'); err(%d)", bdf, err);
-		goto fail;
-	}
-
-	err = pci_bar_map(ctrlr->func.bdf, 0, &ctrlr->func.bars[0]);
-	if (err) {
-		UPCIE_DEBUG("FAILED: pci_bar_map(BAR0); err(%d)", err);
-		goto fail;
-	}
-	ctx->bar0_mapped = 1;
-	bar0 = ctrlr->func.bars[0].region;
-
-	err = nvme_controller_reset_via_bar0(ctrlr, bar0, &cap);
-	if (err) {
-		goto fail;
+		return err;
 	}
 
 	err = nvme_qpair_dmamem_init(&ctrlr->aq, 0, 256, bar0, heap, &ctx->aq_sq_offset,
@@ -119,11 +126,96 @@ nvme_controller_open_dmamem_uio(struct nvme_controller *ctrlr, struct nvme_dmame
 	return 0;
 
 fail:
+	// The controller may be left with CC.EN=1 and the admin queue's addresses; without Bus
+	// Master it cannot reach them. If that cannot be taken away the queue's memory is kept
+	if (pci_config_bus_master_set(config_fd, 0, 0) && ctx->aq_alive) {
+		UPCIE_DEBUG("FAILED: pci_config_bus_master_set(off) after err(%d); keeping the "
+			    "admin queue",
+			    err);
+		free(ctrlr->aq.rpool);
+		ctx->aq_alive = 0;
+		return -EBUSY;
+	}
 	if (ctx->aq_alive) {
 		nvme_qpair_dmamem_term(&ctrlr->aq, heap, ctx->aq_sq_offset, ctx->aq_cq_offset,
 				       ctx->aq_prp_offset);
 		ctx->aq_alive = 0;
 	}
+	return err;
+}
+
+/**
+ * Open an NVMe controller through uio_pci_generic.
+ *
+ * The heap must sit on a LUT-translator dmamem (typically a hostmem
+ * hugepage wrapped via dmamem_from_hostmem_registry) so dmamem_heap_at_iova
+ * yields physical addresses that the device can DMA against with
+ * iommu=pt/off.
+ *
+ * Bus Master is set once the controller is disabled. When a later step
+ * fails it is cleared again before the admin queue goes back to heap, also
+ * if it was set before the open, since the controller may be left enabled.
+ *
+ * @param ctrlr Controller descriptor to populate.
+ * @param ctx   Controller context (owned by caller until close).
+ * @param heap  dmamem_heap holding admin queue backing storage. The
+ *              heap must outlive the controller; its SQ/CQ offsets are
+ *              stored in ctx and freed by
+ *              nvme_controller_close_dmamem_uio.
+ * @param bdf   PCIe address in "0000:bb:dd.f" form.
+ *
+ * @return 0 on success, negative errno on error. -EBUSY when a step after
+ * the reset failed and Bus Master could not be cleared: the admin queue's
+ * SQ, CQ and PRP scratch stay allocated in heap and cannot be handed back
+ * later, as their offsets are gone with ctx. The controller may still DMA
+ * into them, so the memory under heap must not be released before the
+ * process ends.
+ */
+static inline int
+nvme_controller_open_dmamem_uio(struct nvme_controller *ctrlr, struct nvme_dmamem_uio_ctx *ctx,
+				struct dmamem_heap *heap, const char *bdf)
+{
+	int config_fd;
+	int err;
+
+	if (!ctrlr || !ctx || !heap || !bdf) {
+		return -EINVAL;
+	}
+
+	memset(ctrlr, 0, sizeof(*ctrlr));
+	nvme_dmamem_uio_ctx_init(ctx);
+
+	nvme_qid_bitmap_init(ctrlr->qids);
+
+	err = pci_func_open(bdf, &ctrlr->func);
+	if (err) {
+		UPCIE_DEBUG("FAILED: pci_func_open('%s'); err(%d)", bdf, err);
+		goto fail;
+	}
+
+	err = pci_bar_map(ctrlr->func.bdf, 0, &ctrlr->func.bars[0]);
+	if (err) {
+		UPCIE_DEBUG("FAILED: pci_bar_map(BAR0); err(%d)", err);
+		goto fail;
+	}
+	ctx->bar0_mapped = 1;
+
+	config_fd = pci_config_open(ctrlr->func.bdf);
+	if (config_fd < 0) {
+		err = config_fd;
+		UPCIE_DEBUG("FAILED: pci_config_open('%s'); err(%d)", bdf, err);
+		goto fail;
+	}
+
+	err = nvme_dmamem_uio_bringup(ctrlr, ctx, heap, ctrlr->func.bars[0].region, config_fd);
+	close(config_fd);
+	if (err) {
+		goto fail;
+	}
+
+	return 0;
+
+fail:
 	if (ctx->bar0_mapped) {
 		pci_func_close(&ctrlr->func);
 		ctx->bar0_mapped = 0;
