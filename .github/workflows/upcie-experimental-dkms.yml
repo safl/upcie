@@ -48,7 +48,7 @@ jobs:
           apt-get install -y dh-dkms || apt-get install -y dkms
 
       - name: Checkout
-        uses: actions/checkout@v7.0.0
+        uses: actions/checkout@v7.0.1
 
       # The package takes its version from debian/changelog and is meant to
       # carry the upcie version; `make bump` writes both, this catches a bump
@@ -60,7 +60,7 @@ jobs:
         run: make dkms-deb
 
       - name: Upload the deb
-        uses: actions/upload-artifact@v7.0.1
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: upcie-experimental-dkms
           path: upcie-experimental-dkms_*_all.deb
@@ -86,10 +86,10 @@ jobs:
             build-essential kmod dkms linux-headers-generic
 
       - name: Checkout
-        uses: actions/checkout@v7.0.0
+        uses: actions/checkout@v7.0.1
 
       - name: Download the deb
-        uses: actions/download-artifact@v8.0.1
+        uses: actions/download-artifact@v8.0.2
         with:
           name: upcie-experimental-dkms
           path: dl
@@ -206,7 +206,7 @@ jobs:
             build-essential kmod linux-headers-generic
 
       - name: Checkout
-        uses: actions/checkout@v7.0.0
+        uses: actions/checkout@v7.0.1
 
       - name: Build the module (out-of-tree link check)
         working-directory: experimental/${{ matrix.module }}
@@ -226,7 +226,7 @@ jobs:
       contents: write
     steps:
       - name: Download the deb
-        uses: actions/download-artifact@v8.0.1
+        uses: actions/download-artifact@v8.0.2
         with:
           name: upcie-experimental-dkms
           path: dl
