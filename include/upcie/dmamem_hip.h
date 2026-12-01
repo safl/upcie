@@ -40,59 +40,122 @@
 #define DMAMEM_HIP_REGISTRY_GRANULARITY (2UL << 20)
 
 /**
- * Recover the HIP allocation that `va` falls inside, for a dmamem_registry.
+ * Export the allocation at `va` and say where it starts in what was exported
  *
- * An export describes an allocation, not a range, so a registration has to be
- * placed at its offset within one. `ctx` is unused; the runtime knows.
+ * ROCm exports the buffer object an allocation lies in, and it packs
+ * allocations below 2 MiB into a shared object one after the other, so the
+ * dma-buf starts `offset_out` bytes before the allocation.
  *
- * @return 0 on success, -EINVAL when `va` is not a known device address.
+ * @return 0 on success with the dma-buf in `fd_out`, negative errno on failure.
  */
 static inline int
-dmamem_hip_registry_range(void *UPCIE_UNUSED(ctx), uint64_t va, uint64_t *base_out,
-			  size_t *size_out)
+dmamem_hip_registry_export(struct hipmem_config *config, uint64_t va, size_t nbytes, int *fd_out,
+			   uint64_t *offset_out)
 {
-	void *b = NULL;
-	hipError_t cr = hipMemGetAddressRange((hipDeviceptr_t *)&b, size_out, (hipDeviceptr_t)va);
+	const size_t pagesize = (size_t)config->pagesize;
+	/* The export needs a page-aligned length; a runtime-reported size need
+	 * not be one. Rounding up stays inside the page-backed allocation. */
+	const size_t export_nbytes = (nbytes + pagesize - 1) & ~(pagesize - 1);
+	hsa_status_t status;
 
-	if (cr != hipSuccess) {
-		UPCIE_DEBUG("FAILED: hipMemGetAddressRange(0x%" PRIx64 "), cr: %d", va, cr);
-		return -EINVAL;
+	status = hsa_amd_portable_export_dmabuf((void *)(uintptr_t)va, export_nbytes, fd_out,
+						offset_out);
+	if (status != HSA_STATUS_SUCCESS) {
+		UPCIE_DEBUG("FAILED: hsa_amd_portable_export_dmabuf(0x%" PRIx64
+			    ", %zu), status: %d",
+			    va, export_nbytes, (int)status);
+		return -EIO;
 	}
-	*base_out = (uint64_t)b;
 
 	return 0;
 }
 
 /**
- * Make one HIP allocation addressable, for a dmamem_registry.
+ * Recover the buffer object that `va` falls inside, for a dmamem_registry.
  *
- * Exports the whole allocation as a dma-buf once, attaches it, and summarises
- * the scatter list into one address per granule. Why the allocation rather than
- * the registered range is in dmamem_registry.h, under Backings.
+ * An export describes a buffer object, not a range, so a registration has to be
+ * placed at its offset within one. The allocation the runtime reports is not
+ * that object: of the allocations packed into a shared object, only the first
+ * starts where the dma-buf does. Exporting the allocation gives the object and
+ * where the allocation starts in it. `ctx` keeps the allocation for
+ * dmamem_hip_registry_populate(), which has to export through an address that
+ * is allocated, as the start of an object need not be. So dmamems that share a
+ * config serialise their registrations against each other, as one dmamem does
+ * its own.
+ *
+ * @return 0 on success, -EINVAL when `va` is not a known device address.
+ */
+static inline int
+dmamem_hip_registry_range(void *ctx, uint64_t va, uint64_t *base_out, size_t *size_out)
+{
+	struct hipmem_config *config = ctx;
+	uint64_t offset = 0;
+	size_t nbytes = 0;
+	off_t object_nbytes;
+	int dmabuf_fd = -1;
+	void *b = NULL;
+	hipError_t cr;
+	int err;
+
+	cr = hipMemGetAddressRange((hipDeviceptr_t *)&b, &nbytes, (hipDeviceptr_t)va);
+	if (cr != hipSuccess) {
+		UPCIE_DEBUG("FAILED: hipMemGetAddressRange(0x%" PRIx64 "), cr: %d", va, cr);
+		return -EINVAL;
+	}
+
+	err = dmamem_hip_registry_export(config, (uint64_t)b, nbytes, &dmabuf_fd, &offset);
+	if (err) {
+		return err;
+	}
+	object_nbytes = lseek(dmabuf_fd, 0, SEEK_END);
+	close(dmabuf_fd);
+	if ((object_nbytes < 0) || ((offset + nbytes) > (uint64_t)object_nbytes)) {
+		UPCIE_DEBUG("FAILED: allocation(0x%" PRIx64 ", %zu) at offset(%" PRIu64
+			    ") is not inside its dma-buf",
+			    (uint64_t)b, nbytes, offset);
+		return -EIO;
+	}
+
+	config->registry_va = (uint64_t)b;
+	config->registry_nbytes = nbytes;
+	*base_out = (uint64_t)b - offset;
+	*size_out = (size_t)object_nbytes;
+
+	return 0;
+}
+
+/**
+ * Make one buffer object addressable, for a dmamem_registry.
+ *
+ * Exports the object as a dma-buf once, attaches it, and summarises the scatter
+ * list into one address per granule. Why the object rather than the registered
+ * range is in dmamem_registry.h, under Backings. The export goes through the
+ * allocation dmamem_hip_registry_range() found the object by.
  *
  * @return 0 on success, negative errno on failure. -EOPNOTSUPP when a granule
  *         turns out not to be contiguous.
  */
 static inline int
-dmamem_hip_registry_populate(void *ctx, uint64_t base, size_t size, uint64_t granularity,
-			     uint64_t *lut_out, size_t nlut, struct dmabuf *attach_out)
+dmamem_hip_registry_populate(void *ctx, uint64_t base, size_t UPCIE_UNUSED(size),
+			     uint64_t granularity, uint64_t *lut_out, size_t nlut,
+			     struct dmabuf *attach_out)
 {
 	struct hipmem_config *config = ctx;
-	const size_t pagesize = (size_t)config->pagesize;
-	/* The export needs a page-aligned length; a runtime-reported size need
-	 * not be one. Rounding up stays inside the page-backed allocation. */
-	const size_t export_nbytes = (size + pagesize - 1) & ~(pagesize - 1);
 	struct dmabuf attach = {0};
+	uint64_t offset = 0;
 	int dmabuf_fd = -1;
 	int err;
-	hipError_t cr;
 
-	cr = hipMemGetHandleForAddressRange(&dmabuf_fd, (hipDeviceptr_t)base, export_nbytes,
-					    hipMemRangeHandleTypeDmaBufFd, 0);
-	if (cr != hipSuccess) {
-		UPCIE_DEBUG("FAILED: hipMemGetHandleForAddressRange(0x%" PRIx64 ", %zu), cr: %d",
-			    base, export_nbytes, cr);
-		return -EIO;
+	err = dmamem_hip_registry_export(config, config->registry_va, config->registry_nbytes,
+					 &dmabuf_fd, &offset);
+	if (err) {
+		return err;
+	}
+	if ((config->registry_va - offset) != base) {
+		UPCIE_DEBUG("FAILED: base(0x%" PRIx64 ") is not the object of the last range()",
+			    base);
+		close(dmabuf_fd);
+		return -EINVAL;
 	}
 
 	/* NOTE: EXPERIMENTAL dependency, see <upcie/experimental/dmabuf_import.h> */
