@@ -17,7 +17,7 @@
  * and free.
  *
  * @file dmamem_heap.h
- * @version 0.12.1
+ * @version 0.13.0
  */
 
 struct dmamem_heap_block {
