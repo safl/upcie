@@ -10,8 +10,9 @@ The descriptions below follow the bottom-up layering.
   and printing of fields packed within integers or registers.
 
 `barriers.h`
-: Compiler and memory barriers for ordering loads and stores. Used by the MMIO
-  and DMA paths to keep device-visible accesses in the intended order.
+: Compiler and memory barriers for ordering loads and stores. The NVMe queue
+  pair uses `dma_wmb()` ahead of the SQ tail doorbell and `dma_rmb()` after the
+  phase check of a completion; the MMIO accessors themselves emit none.
 
 `debug.h`
 : Conditional debug logging behind a single `UPCIE_DEBUG` macro. Enabled for

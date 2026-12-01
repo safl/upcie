@@ -81,6 +81,8 @@ nvme_qpair_reap_cpl(struct nvme_qpair *qp, int timeout_ms, struct nvme_completio
 		struct nvme_completion *cqe = &cq[qp->head];
 
 		if ((cqe->cid < 0xFFFF) && ((cqe->status & 0x1) == qp->phase)) {
+			// Read the rest of the entry only after the load that saw its phase
+			dma_rmb();
 			*cpl = *cqe;
 
 			// Advance CQ head and toggle phase if wrapping
@@ -118,6 +120,8 @@ nvme_qpair_sqdb_update(struct nvme_qpair *qp)
 		return;
 	}
 
+	// The controller must find the commands in the SQ by the time it sees the tail
+	dma_wmb();
 	mmio_write32(qp->sqdb, 0, qp->tail);
 	qp->tail_last_written = qp->tail;
 }
