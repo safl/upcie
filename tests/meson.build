@@ -24,6 +24,7 @@ test_sources = files(
   'test_nvme_cplane.c',
   'test_nvme_cplane_msg.c',
   'test_dmamem_iommu_map_pa_unwind.c',
+  'test_nvme_fatal.c',
 )
 
 incdir = include_directories('../include')
@@ -37,6 +38,7 @@ hwfree_tests = [
   'test_nvme_qid',
   'test_nvme_cplane_msg',
   'test_dmamem_iommu_map_pa_unwind',
+  'test_nvme_fatal',
 ]
 
 foreach src : test_sources
