@@ -191,8 +191,9 @@ nvme_controller_enable_via_bar0(struct nvme_controller *ctrlr, uint8_t *bar0, ui
  * @return 0 on success, and on a controller left as it is: CC.EN=0, CSTS.CFS=1,
  * CSTS.RDY=0 or CSTS.SHST=complete; -EINVAL when ctrlr->shutdown_timeout_ms is
  * 0, as on a controller that did not come through
- * nvme_controller_reset_via_bar0(); -ETIMEDOUT when CSTS.SHST does not report
- * completion in time.
+ * nvme_controller_reset_via_bar0(); the error of the wait otherwise: -ETIMEDOUT
+ * when CSTS.SHST does not report completion in time, -EIO when CSTS.CFS comes
+ * up during it, -ENODEV when CSTS turns to all ones.
  */
 static inline int
 nvme_controller_shutdown_via_bar0(struct nvme_controller *ctrlr, uint8_t *bar0)
