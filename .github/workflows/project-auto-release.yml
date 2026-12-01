@@ -23,7 +23,7 @@ jobs:
 
     steps:
     - name: Grab source
-      uses: actions/checkout@v7.0.0
+      uses: actions/checkout@v7.0.1
 
     - name: Check the version bump, and that its pull request was tested
       id: check
