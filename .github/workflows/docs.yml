@@ -53,6 +53,13 @@ jobs:
           path: docs/_build/latex/*.pdf
           if-no-files-found: warn
 
+      # Uploaded here rather than in the deploy job: deploy-pages can list a run's
+      # artifacts before one uploaded earlier in the same job shows up.
+      - uses: actions/upload-pages-artifact@v5
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          path: docs/_build/html
+
   deploy:
     name: Deploy to GitHub Pages
     # Deploy on pushes to main only; PR and dispatch builds stay artifacts-only.
@@ -65,18 +72,20 @@ jobs:
       contents: read
     environment:
       name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+      url: ${{ steps.deployment.outputs.page_url || steps.retry.outputs.page_url }}
     steps:
-      - uses: actions/download-artifact@v8.0.1
-        with:
-          name: docs-html
-          path: html/
-
       - uses: actions/configure-pages@v6
 
-      - uses: actions/upload-pages-artifact@v5
-        with:
-          path: html/
-
+      # The artifact listing that deploy-pages reads can lag the upload by
+      # more than the gap between the jobs, and a retry without a pause reads
+      # the same listing.
       - id: deployment
+        uses: actions/deploy-pages@v5
+        continue-on-error: true
+
+      - if: steps.deployment.outcome == 'failure'
+        run: sleep 60
+
+      - id: retry
+        if: steps.deployment.outcome == 'failure'
         uses: actions/deploy-pages@v5
