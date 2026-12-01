@@ -216,6 +216,71 @@ test_unaligned_base_and_capacity_are_refused(void)
 	return 0;
 }
 
+static uint64_t g_populate_va;
+static uint64_t g_populate_base;
+
+/// The allocation of any address is the two granules from BASE
+static int
+range_two_granules(void *ctx, uint64_t va, uint64_t *base_out, size_t *size_out)
+{
+	(void)ctx;
+	(void)va;
+
+	*base_out = BASE;
+	*size_out = GRAN * 2;
+
+	return 0;
+}
+
+static int
+populate_record(void *ctx, uint64_t va, uint64_t base, size_t size, uint64_t granularity,
+		uint64_t *lut_out, size_t nlut, struct dmabuf *attach_out)
+{
+	(void)ctx;
+	(void)size;
+	(void)attach_out;
+
+	g_populate_va = va;
+	g_populate_base = base;
+	for (size_t i = 0; i < nlut; ++i) {
+		lut_out[i] = 0xEEEE000000ULL + (uint64_t)i * granularity;
+	}
+
+	return 0;
+}
+
+/**
+ * Populate is given the address being registered as well as the allocation range resolved it to.
+ *
+ * An exporter that has to export through an allocated address cannot use the base of the
+ * allocation, which need not be allocated.
+ */
+static int
+test_populate_is_given_the_registered_address(void)
+{
+	struct dmamem_registry reg;
+	void *va = (void *)(BASE + GRAN + 4096);
+
+	assert(!dmamem_registry_init(&reg, GRAN, 0, range_two_granules, populate_record, NULL,
+				     NULL));
+
+	if (dmamem_registry_add(&reg, va, 4096, NULL)) {
+		printf("FAILED: a registration inside a two-granule allocation was refused\n");
+		return 1;
+	}
+
+	if ((g_populate_va != (uint64_t)va) || (g_populate_base != BASE)) {
+		printf("FAILED: populate was given va(0x%" PRIx64 ") base(0x%" PRIx64
+		       "); expected va(%p) base(0x%lx)\n",
+		       g_populate_va, g_populate_base, va, BASE);
+		return 1;
+	}
+
+	dmamem_registry_term(&reg);
+	printf("PASSED: populate is given the registered address\n");
+	return 0;
+}
+
 int
 main(void)
 {
@@ -232,6 +297,9 @@ main(void)
 		return 1;
 	}
 	if (test_unaligned_base_and_capacity_are_refused()) {
+		return 1;
+	}
+	if (test_populate_is_given_the_registered_address()) {
 		return 1;
 	}
 

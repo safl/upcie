@@ -119,10 +119,11 @@ static int g_inner_err;
 static int g_next_fd = 100;
 
 static int
-inner_populate(void *ctx, uint64_t base, size_t size, uint64_t granularity, uint64_t *lut_out,
-	       size_t nlut, struct dmabuf *attach_out)
+inner_populate(void *ctx, uint64_t va, uint64_t base, size_t size, uint64_t granularity,
+	       uint64_t *lut_out, size_t nlut, struct dmabuf *attach_out)
 {
 	(void)ctx;
+	(void)va;
 	(void)size;
 
 	if (g_inner_err) {
@@ -171,7 +172,8 @@ test_populate_unwinds(void)
 	imp_init(&imp);
 	g_inner_err = -EIO;
 
-	err = dmamem_iommu_map_pa_populate(&imp, 0x200000, NLUT * GRAN, GRAN, lut, NLUT, &attach);
+	err = dmamem_iommu_map_pa_populate(&imp, 0x200000, 0x200000, NLUT * GRAN, GRAN, lut, NLUT,
+					   &attach);
 	g_inner_err = 0;
 	if (err != -EIO) {
 		fprintf(stderr, "FAIL: populate gave err(%d), expected -EIO\n", err);
@@ -198,7 +200,8 @@ test_populate_first_in_use(void)
 	g_fail_add = g_nadd;
 	g_fail_errno = EADDRINUSE;
 
-	err = dmamem_iommu_map_pa_populate(&imp, 0x200000, NLUT * GRAN, GRAN, lut, NLUT, &attach);
+	err = dmamem_iommu_map_pa_populate(&imp, 0x200000, 0x200000, NLUT * GRAN, GRAN, lut, NLUT,
+					   &attach);
 	g_fail_add = -1;
 	g_fail_errno = EIO;
 	if (err != -EADDRINUSE) {
@@ -232,7 +235,8 @@ test_populate_second_in_use(void)
 	g_fail_add = g_nadd + 1;
 	g_fail_errno = EADDRINUSE;
 
-	err = dmamem_iommu_map_pa_populate(&imp, 0x200000, NLUT * GRAN, GRAN, lut, NLUT, &attach);
+	err = dmamem_iommu_map_pa_populate(&imp, 0x200000, 0x200000, NLUT * GRAN, GRAN, lut, NLUT,
+					   &attach);
 	g_fail_add = -1;
 	g_fail_errno = EIO;
 	if (err) {
@@ -275,8 +279,8 @@ test_attach_unwinds(void)
 
 	for (int i = 0; i < 2; ++i) {
 		memset(&attach[i], 0, sizeof(attach[i]));
-		err = dmamem_iommu_map_pa_populate(&imp, 0x200000 * (i + 1), NLUT * GRAN, GRAN,
-						   lut, NLUT, &attach[i]);
+		err = dmamem_iommu_map_pa_populate(&imp, 0x200000 * (i + 1), 0x200000 * (i + 1),
+						   NLUT * GRAN, GRAN, lut, NLUT, &attach[i]);
 		if (err) {
 			fprintf(stderr, "FAIL: populate(%d) err(%d)\n", i, err);
 			return 1;

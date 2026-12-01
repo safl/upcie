@@ -29,20 +29,18 @@
  */
 struct hipmem_config {
 	int pagesize; ///< Host page size (e.g. 4 KB); used for NVMe PRP and allocation alignment
-	int pagesize_shift;    ///< pagesize expressed as a power of two: pagesize == 1 <<
-			       ///< pagesize_shift
-	int device_pagesize;   ///< GPU device page size (dma-buf page granularity for hipMalloc
-			       ///< memory)
-	int device_pagesize_shift; ///< device_pagesize as a power of two: 1 << device_pagesize_shift
-	size_t device_memsize; ///< Total GPU device memory in bytes (hipDeviceTotalMem)
-	size_t bar1_size;      ///< Size of the GPU's BAR1 region in bytes
-	size_t alloc_granularity;    ///< Allocation and BAR1 mapping granularity; on AMD equal
-				     ///< to the device page size
+	int pagesize_shift;  ///< pagesize expressed as a power of two: pagesize == 1 <<
+			     ///< pagesize_shift
+	int device_pagesize; ///< GPU device page size (dma-buf page granularity for hipMalloc
+			     ///< memory)
+	int device_pagesize_shift; ///< device_pagesize as a power of two: 1 <<
+				   ///< device_pagesize_shift
+	size_t device_memsize;     ///< Total GPU device memory in bytes (hipDeviceTotalMem)
+	size_t bar1_size;          ///< Size of the GPU's BAR1 region in bytes
+	size_t alloc_granularity;  ///< Allocation and BAR1 mapping granularity; on AMD equal
+				  ///< to the device page size
 	int alloc_granularity_shift; ///< alloc_granularity expressed as a power of two:
 				     ///< alloc_granularity == 1 << alloc_granularity_shift
-	uint64_t registry_va;        ///< The allocation dmamem_hip_registry_range() last looked
-				     ///< up, for dmamem_hip_registry_populate() to export by
-	size_t registry_nbytes;      ///< Length of that allocation in bytes
 };
 
 static inline int
