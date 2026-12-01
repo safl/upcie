@@ -885,4 +885,4 @@ MODULE_IMPORT_NS(DMA_BUF);
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("Karl Bonde Torp <k.torp@samsung.com>");
 MODULE_DESCRIPTION("Out-of-tree dma-buf importer");
-MODULE_VERSION("0.12.1");
+MODULE_VERSION("0.13.0");

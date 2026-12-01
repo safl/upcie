@@ -58,7 +58,7 @@
  * also gains access to those physical addresses—without needing CAP_SYS_ADMIN.
  *
  * @file hostmem_hugepage.h
- * @version 0.12.1
+ * @version 0.13.0
  */
 
 struct hostmem_hugepage {
