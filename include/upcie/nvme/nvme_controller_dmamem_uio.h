@@ -231,6 +231,10 @@ fail:
  * queue's SQ/CQ back to heap (using the offsets ctx recorded at open),
  * and unmaps BAR0. The dmamem_heap itself stays with the caller.
  *
+ * A controller whose CSTS.RDY does not drop may still DMA into the admin
+ * queue, so Bus Master is cleared before the queue is released. A removed
+ * controller, reading all ones, is released without that.
+ *
  * @param ctrlr  Controller populated by nvme_controller_open_dmamem_uio;
  *               memset to zero on return.
  * @param ctx    Context populated by nvme_controller_open_dmamem_uio;
@@ -239,7 +243,9 @@ fail:
  *               valid.
  *
  * @return 0 on success; first negative errno encountered during
- * teardown otherwise.
+ * teardown otherwise. -EBUSY when CSTS.RDY did not drop and Bus Master
+ * could not be cleared: the admin queue stays allocated in heap, as
+ * described for nvme_controller_open_dmamem_uio().
  */
 static inline int
 nvme_controller_close_dmamem_uio(struct nvme_controller *ctrlr, struct nvme_dmamem_uio_ctx *ctx,
@@ -247,6 +253,7 @@ nvme_controller_close_dmamem_uio(struct nvme_controller *ctrlr, struct nvme_dmam
 {
 	int first_err = 0;
 	int shn_err = 0;
+	int bm_err = 0;
 	int err;
 
 	if (ctx->bar0_mapped && ctrlr->func.bars[0].region) {
@@ -259,9 +266,20 @@ nvme_controller_close_dmamem_uio(struct nvme_controller *ctrlr, struct nvme_dmam
 				first_err = err;
 			}
 		}
+		// Still enabled, it may DMA; -ENODEV is a removed controller, which cannot
+		if (first_err && first_err != -ENODEV) {
+			bm_err = pci_func_bus_master_set(ctrlr->func.bdf, 0);
+		}
 	}
 
-	if (ctx->aq_alive) {
+	if (ctx->aq_alive && bm_err) {
+		UPCIE_DEBUG("FAILED: pci_func_bus_master_set(off) after err(%d); err(%d), keeping "
+			    "the admin queue",
+			    first_err, bm_err);
+		free(ctrlr->aq.rpool);
+		ctx->aq_alive = 0;
+		first_err = -EBUSY;
+	} else if (ctx->aq_alive) {
 		nvme_qpair_dmamem_term(&ctrlr->aq, heap, ctx->aq_sq_offset, ctx->aq_cq_offset,
 				       ctx->aq_prp_offset);
 		ctx->aq_alive = 0;

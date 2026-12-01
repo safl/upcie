@@ -16,6 +16,11 @@
  * once CSTS.RDY=0 was seen; when that open fails later it clears it and releases the admin queue,
  * or returns -EBUSY with the queue left allocated when the configuration space takes no write.
  *
+ * The three closes with CSTS.RDY stuck: the uio close, on a function that does not exist, returns
+ * -EBUSY and leaves the queue allocated; the vfio and the type1 close return the error of the wait
+ * and release the queue only after the device fd was closed, which a close() of the test's own
+ * looks for.
+ *
  * No device is needed, and no thread plays the controller: the registers do not change during a
  * case.
  */
@@ -518,6 +523,186 @@ test_uio_bringup(void)
 	return failed;
 }
 
+enum backing { BACKING_UIO, BACKING_VFIO, BACKING_TYPE1 };
+
+static const char *g_backing_name[] = {"uio", "vfio", "type1"};
+
+/// The device fd a close function is to close, and the heap its admin queue is taken from
+static int g_device_fd = -1;
+static struct dmamem_heap *g_device_heap;
+static size_t g_used_at_fd_close; ///< What of that heap was allocated when the fd was closed
+
+/**
+ * Takes the place of the C library's close() in this program
+ *
+ * What a close function returns says whether the admin queue was released, not when. This
+ * looks at the heap at the moment the device fd is closed, which is when vfio-pci clears Bus
+ * Master.
+ */
+int
+close(int fd)
+{
+	if (fd >= 0 && fd == g_device_fd) {
+		g_used_at_fd_close = heap_used(g_device_heap);
+		g_device_fd = -1;
+	}
+
+	return syscall(SYS_close, fd);
+}
+
+/**
+ * Close an enabled controller reporting the given CSTS, or a removed one when 'csts' is all ones,
+ * and compare what the close returns, whether the admin queue is still allocated after it and,
+ * with a device fd, whether it still was when that fd was closed
+ *
+ * The controller is filled by hand: BAR0 is host memory the close unmaps, the device fd of the
+ * vfio and the type1 context is a memfd, and the admin queue comes from a heap over host memory
+ * unless 'with_aq' is 0.
+ */
+static int
+close_expect(enum backing backing, const char *what, uint32_t csts, int with_aq, int expected,
+	     int expect_kept, int expect_late)
+{
+	uint64_t cap = (uint64_t)CAP_TO << 24;
+	size_t sq_offset = 0, cq_offset = 0, prp_offset = 0;
+	uint64_t sq_iova, cq_iova;
+	struct nvme_dmamem_type1_ctx type1;
+	struct nvme_dmamem_vfio_ctx vfio;
+	struct nvme_dmamem_uio_ctx uio;
+	struct nvme_controller ctrlr = {0};
+	struct dmamem_heap heap;
+	struct dmamem dmem;
+	uint8_t *bar0 = bar0_map(cap, 0x0);
+	int fd = memfd_create("device", 0);
+	int fd_open = 0;
+	size_t used;
+	int err;
+
+	assert(fd >= 0);
+	heap_create(&heap, &dmem);
+	g_device_heap = &heap;
+	g_used_at_fd_close = 0;
+
+	if (with_aq) {
+		assert(!nvme_qpair_dmamem_init(&ctrlr.aq, 0, 256, bar0, &heap, &sq_offset,
+					       &cq_offset, &prp_offset, &sq_iova, &cq_iova));
+		assert(heap_used(&heap));
+	}
+
+	ctrlr.base.timeout_ms = WAIT_MS;
+	ctrlr.shutdown_timeout_ms = WAIT_MS;
+	if (csts == ~0U) {
+		memset(bar0, 0xff, 0x1000);
+	} else {
+		nvme_mmio_cc_write(bar0, nvme_reg_cc_set_en(0, 0x1));
+		mmio_write32(bar0, NVME_REG_CSTS, csts);
+	}
+
+	switch (backing) {
+	case BACKING_UIO:
+		close(fd);
+		nvme_dmamem_uio_ctx_init(&uio);
+		uio.aq_sq_offset = sq_offset;
+		uio.aq_cq_offset = cq_offset;
+		uio.aq_prp_offset = prp_offset;
+		uio.aq_alive = with_aq;
+		// pci_func_close() munmaps the region and close()s the fd; close(-1) fails with
+		// EBADF, which it ignores
+		uio.bar0_mapped = 1;
+		ctrlr.func.bars[0].region = bar0;
+		ctrlr.func.bars[0].size = 0x1000;
+		ctrlr.func.bars[0].fd = -1;
+		snprintf(ctrlr.func.bdf, sizeof(ctrlr.func.bdf), "%s", NO_BDF);
+
+		err = nvme_controller_close_dmamem_uio(&ctrlr, &uio, &heap);
+		break;
+
+	case BACKING_VFIO:
+		nvme_dmamem_vfio_ctx_init(&vfio);
+		vfio.aq_sq_offset = sq_offset;
+		vfio.aq_cq_offset = cq_offset;
+		vfio.aq_prp_offset = prp_offset;
+		vfio.aq_alive = with_aq;
+		vfio.bar0 = bar0;
+		vfio.bar0_size = 0x1000;
+		vfio.dev.fd = fd;
+		g_device_fd = fd;
+
+		err = nvme_controller_close_dmamem_vfio(&ctrlr, &vfio, &heap);
+		fd_open = fcntl(fd, F_GETFD) != -1;
+		break;
+
+	case BACKING_TYPE1:
+		nvme_dmamem_type1_ctx_init(&type1);
+		type1.aq_sq_offset = sq_offset;
+		type1.aq_cq_offset = cq_offset;
+		type1.aq_prp_offset = prp_offset;
+		type1.aq_alive = with_aq;
+		type1.bar0 = bar0;
+		type1.bar0_size = 0x1000;
+		type1.device_fd = fd;
+		g_device_fd = fd;
+
+		err = nvme_controller_close_dmamem_type1(&ctrlr, &type1, &heap);
+		fd_open = fcntl(fd, F_GETFD) != -1;
+		break;
+
+	default:
+		assert(0);
+	}
+
+	used = heap_used(&heap);
+	g_device_fd = -1;
+	g_device_heap = NULL;
+	heap_destroy(&heap, &dmem);
+
+	if (err != expected || !used != !expect_kept || fd_open ||
+	    !g_used_at_fd_close != !expect_late) {
+		printf("FAILED: %s close of %s; err(%d) expected(%d) used(%zu) expect_kept(%d) "
+		       "fd_open(%d) used_at_fd_close(%zu) expect_late(%d)\n",
+		       g_backing_name[backing], what, err, expected, used, expect_kept, fd_open,
+		       g_used_at_fd_close, expect_late);
+		return 1;
+	}
+
+	printf("PASSED: %s close of %s; err(%d) used(%zu) used_at_fd_close(%zu)\n",
+	       g_backing_name[backing], what, err, used, g_used_at_fd_close);
+	return 0;
+}
+
+static int
+test_close(void)
+{
+	// CSTS.SHST=complete so that the shutdown notice has nothing to wait for
+	const uint32_t stuck = CSTS_RDY | CSTS_SHST_COMPLETE;
+	const uint32_t failed_stuck = CSTS_RDY | CSTS_CFS;
+	int failed = 0;
+
+	failed += close_expect(BACKING_UIO, "a controller that disables", 0x0, 1, 0, 0, 0);
+	// Bus Master cannot be cleared on a function that is not there: the queue stays
+	failed += close_expect(BACKING_UIO, "a controller with CSTS.RDY stuck", stuck, 1, -EBUSY,
+			       1, 0);
+	failed += close_expect(BACKING_UIO, "a controller with CSTS.RDY and CSTS.CFS stuck",
+			       failed_stuck, 1, -EBUSY, 1, 0);
+	// Nothing is kept, so the wait is what is reported
+	failed += close_expect(BACKING_UIO, "a controller with CSTS.RDY stuck and no admin queue",
+			       stuck, 0, -ETIMEDOUT, 0, 0);
+	// A removed controller does not DMA: released without a try at Bus Master
+	failed += close_expect(BACKING_UIO, "a removed controller", ~0U, 1, -ENODEV, 0, 0);
+
+	// Released by both whatever the wait returns, and only once the device fd is closed
+	for (enum backing backing = BACKING_VFIO; backing <= BACKING_TYPE1; ++backing) {
+		failed += close_expect(backing, "a controller that disables", 0x0, 1, 0, 0, 1);
+		failed += close_expect(backing, "a controller with CSTS.RDY stuck", stuck, 1,
+				       -ETIMEDOUT, 0, 1);
+		failed += close_expect(backing, "a controller with CSTS.RDY and CSTS.CFS stuck",
+				       failed_stuck, 1, -EIO, 0, 1);
+		failed += close_expect(backing, "a removed controller", ~0U, 1, -ENODEV, 0, 1);
+	}
+
+	return failed;
+}
+
 int
 main(void)
 {
@@ -543,6 +728,7 @@ main(void)
 	failed += test_bus_master_errors();
 	failed += test_uio_reset();
 	failed += test_uio_bringup();
+	failed += test_close();
 
 	return failed ? 1 : 0;
 }

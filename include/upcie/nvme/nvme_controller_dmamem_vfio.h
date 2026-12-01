@@ -316,10 +316,14 @@ fail:
 /**
  * Close a controller opened with nvme_controller_open_dmamem_vfio.
  *
- * Notifies the controller of shutdown, disables it, releases the admin
- * queue's SQ/CQ back to heap (using the offsets ctx recorded at open),
- * releases the vfio device attachment, and munmaps BAR0. The
+ * Notifies the controller of shutdown, disables it, munmaps BAR0,
+ * releases the vfio device attachment, and releases the admin queue's
+ * SQ/CQ back to heap (using the offsets ctx recorded at open). The
  * dmamem_heap itself stays with the caller.
+ *
+ * A controller whose CSTS.RDY does not drop may still DMA into the admin
+ * queue, so the queue is released only after the device fd is closed:
+ * vfio-pci clears Bus Master when the last fd on the device goes.
  *
  * @param ctrlr  Controller populated by nvme_controller_open_dmamem_vfio;
  *               memset to zero on return.
@@ -335,7 +339,11 @@ static inline int
 nvme_controller_close_dmamem_vfio(struct nvme_controller *ctrlr, struct nvme_dmamem_vfio_ctx *ctx,
 			     struct dmamem_heap *heap)
 {
+	size_t sq_offset = ctx->aq_sq_offset;
+	size_t cq_offset = ctx->aq_cq_offset;
+	size_t prp_offset = ctx->aq_prp_offset;
 	int first_err = 0;
+	int aq_alive = ctx->aq_alive;
 	int shn_err = 0;
 	int err;
 
@@ -351,15 +359,13 @@ nvme_controller_close_dmamem_vfio(struct nvme_controller *ctrlr, struct nvme_dma
 		}
 	}
 
-	if (ctx->aq_alive) {
-		nvme_qpair_dmamem_term(&ctrlr->aq, heap, ctx->aq_sq_offset, ctx->aq_cq_offset,
-				       ctx->aq_prp_offset);
-		ctx->aq_alive = 0;
-	}
-
 	err = nvme_dmamem_vfio_ctx_close(ctx);
 	if (err && !first_err) {
 		first_err = err;
+	}
+
+	if (aq_alive) {
+		nvme_qpair_dmamem_term(&ctrlr->aq, heap, sq_offset, cq_offset, prp_offset);
 	}
 
 	memset(ctrlr, 0, sizeof(*ctrlr));

@@ -167,8 +167,10 @@ nvme_term(struct nvme *nvme)
 	if (nvme->ctrlr_alive) {
 		switch (nvme->backend) {
 		case NVME_BACKEND_UIO:
-			nvme_controller_close_dmamem_uio(&nvme->ctrlr, &nvme->attach.uio,
-							 &nvme->heap);
+			if (nvme_controller_close_dmamem_uio(&nvme->ctrlr, &nvme->attach.uio,
+							     &nvme->heap) == -EBUSY) {
+				nvme_keep_memory(nvme);
+			}
 			break;
 		case NVME_BACKEND_VFIO_TYPE1:
 			nvme_controller_close_dmamem_type1(&nvme->ctrlr, &nvme->attach.type1.ctx,
