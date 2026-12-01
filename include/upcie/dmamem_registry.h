@@ -80,13 +80,14 @@ typedef int (*dmamem_registry_range_fn)(void *ctx, uint64_t va, uint64_t *base_o
 /**
  * Make an allocation addressable and fill one LUT entry per granule.
  *
- * Called once per backing. `lut_out` has `nlut` entries covering `[base, base +
+ * Called once per backing, by the registration of `va` that range resolved to
+ * `[base, base + size)`. `lut_out` has `nlut` entries covering `[base, base +
  * nlut * granularity)`; anything to undo later goes in `attach_out`. On failure
  * both outputs are left untouched.
  *
  * @return 0 on success, negative errno on failure.
  */
-typedef int (*dmamem_registry_populate_fn)(void *ctx, uint64_t base, size_t size,
+typedef int (*dmamem_registry_populate_fn)(void *ctx, uint64_t va, uint64_t base, size_t size,
 					   uint64_t granularity, uint64_t *lut_out, size_t nlut,
 					   struct dmabuf *attach_out);
 
@@ -437,7 +438,7 @@ dmamem_registry_add_impl(struct dmamem_registry *registry, void *vaddr, size_t n
 			free(m);
 			return -EOPNOTSUPP;
 		} else {
-			err = registry->populate(registry->ctx, base, size,
+			err = registry->populate(registry->ctx, va, base, size,
 						 registry->gran_mask + 1,
 						 &registry->lut_phys[base >> registry->gran_shift],
 						 nlut, &backing->attach);

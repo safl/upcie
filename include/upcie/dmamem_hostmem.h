@@ -335,9 +335,9 @@ hostmem_range_pagesize_is(uint64_t va, size_t nbytes, size_t pagesize)
  * which is refused rather than handed to the device.
  */
 static inline int
-dmamem_hostmem_pagemap_populate(void *UPCIE_UNUSED(ctx), uint64_t base, size_t UPCIE_UNUSED(size),
-				uint64_t granularity, uint64_t *lut_out, size_t nlut,
-				struct dmabuf *UPCIE_UNUSED(attach_out))
+dmamem_hostmem_pagemap_populate(void *UPCIE_UNUSED(ctx), uint64_t UPCIE_UNUSED(va), uint64_t base,
+				size_t UPCIE_UNUSED(size), uint64_t granularity, uint64_t *lut_out,
+				size_t nlut, struct dmabuf *UPCIE_UNUSED(attach_out))
 {
 	int err;
 

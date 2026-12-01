@@ -442,8 +442,9 @@ dmamem_iommu_map_pa_attach(struct dmamem_iommu_map_pa *imp, const char *bdf)
  *         no room for the allocation.
  */
 static inline int
-dmamem_iommu_map_pa_populate(void *ctx, uint64_t base, size_t size, uint64_t granularity,
-			     uint64_t *lut_out, size_t nlut, struct dmabuf *attach_out)
+dmamem_iommu_map_pa_populate(void *ctx, uint64_t va, uint64_t base, size_t size,
+			     uint64_t granularity, uint64_t *lut_out, size_t nlut,
+			     struct dmabuf *attach_out)
 {
 	struct dmamem_iommu_map_pa *imp = ctx;
 	struct dmamem_iommu_map_pa_mapping *m;
@@ -473,7 +474,7 @@ dmamem_iommu_map_pa_populate(void *ctx, uint64_t base, size_t size, uint64_t gra
 	m->nphys = (uint32_t)nlut;
 	m->granularity = granularity;
 
-	err = imp->populate(imp->ctx, base, size, granularity, lut_out, nlut, attach_out);
+	err = imp->populate(imp->ctx, va, base, size, granularity, lut_out, nlut, attach_out);
 	if (err) {
 		UPCIE_DEBUG("FAILED: inner populate(0x%" PRIx64 ", %zu); err(%d)", base, size,
 			    err);
