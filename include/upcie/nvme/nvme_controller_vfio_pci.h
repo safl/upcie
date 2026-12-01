@@ -109,6 +109,11 @@ nvme_vfio_pci_acquire_bar0(int device_fd, struct nvme_controller *ctrlr, void **
  * for CSTS.RDY=0.
  *
  * The caller uses *cap_out when programming CC on enable.
+ *
+ * @return 0 on success; the error of the wait when CSTS.RDY does not drop;
+ * -ENOTSUP when CAP.MPSMIN is above 0, as the queues and the PRPs are laid out
+ * in 4 KiB pages and nvme_controller_enable_via_bar0() writes CC.MPS=0. The
+ * controller is left disabled.
  */
 static inline int
 nvme_controller_reset_via_bar0(struct nvme_controller *ctrlr, uint8_t *bar0, uint64_t *cap_out)
@@ -127,6 +132,13 @@ nvme_controller_reset_via_bar0(struct nvme_controller *ctrlr, uint8_t *bar0, uin
 	if (err) {
 		UPCIE_DEBUG("FAILED: nvme_mmio_csts_wait_until_not_ready(); err(%d)", err);
 		return err;
+	}
+
+	// After the wait: a removed controller reads CAP as all ones, the wait reports it
+	if (nvme_reg_cap_get_mpsmin(cap)) {
+		UPCIE_DEBUG("FAILED: CAP.MPSMIN(%u); smallest page is %u bytes, above 4096",
+			    nvme_reg_cap_get_mpsmin(cap), 4096U << nvme_reg_cap_get_mpsmin(cap));
+		return -ENOTSUP;
 	}
 
 	*cap_out = cap;
