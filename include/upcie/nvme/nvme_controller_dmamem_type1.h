@@ -97,8 +97,10 @@ nvme_controller_open_dmamem_type1(struct nvme_controller *ctrlr, struct nvme_dma
 				  struct dmamem_heap *heap, const char *bdf)
 {
 	uint64_t sq_iova = 0, cq_iova = 0;
+	size_t sq_offset, cq_offset, prp_offset;
 	uint64_t cap;
 	uint8_t *bar0;
+	int aq_alive;
 	int err;
 
 	if (!ctrlr || !ctx || !container || !group || !heap || !bdf) {
@@ -153,12 +155,16 @@ nvme_controller_open_dmamem_type1(struct nvme_controller *ctrlr, struct nvme_dma
 	return 0;
 
 fail:
-	if (ctx->aq_alive) {
-		nvme_qpair_dmamem_term(&ctrlr->aq, heap, ctx->aq_sq_offset, ctx->aq_cq_offset,
-				       ctx->aq_prp_offset);
-		ctx->aq_alive = 0;
-	}
+	// The controller may still DMA into the admin queue, so as on a close, the queue is
+	// released only after the device fd is closed and vfio-pci has cleared Bus Master
+	aq_alive = ctx->aq_alive;
+	sq_offset = ctx->aq_sq_offset;
+	cq_offset = ctx->aq_cq_offset;
+	prp_offset = ctx->aq_prp_offset;
 	nvme_dmamem_type1_ctx_close(ctx);
+	if (aq_alive) {
+		nvme_qpair_dmamem_term(&ctrlr->aq, heap, sq_offset, cq_offset, prp_offset);
+	}
 	memset(ctrlr, 0, sizeof(*ctrlr));
 	return err;
 }
