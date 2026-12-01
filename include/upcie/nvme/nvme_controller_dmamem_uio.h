@@ -225,15 +225,73 @@ fail:
 }
 
 /**
+ * Disable the controller behind a mapped BAR0 and release the admin queue.
+ *
+ * Notifies the controller of shutdown and disables it. A controller whose
+ * CSTS.RDY does not drop may still DMA into the admin queue, so Bus Master is
+ * cleared before the queue is released. A removed controller, reading all
+ * ones, is released without that. With `bar0` NULL only the queue is
+ * released.
+ *
+ * @param config_fd The function's configuration space at offset 0, as the
+ *                  sysfs config file; a negative value when it could not be
+ *                  opened, which fails the clear of Bus Master.
+ *
+ * @return As nvme_controller_close_dmamem_uio().
+ */
+static inline int
+nvme_dmamem_uio_teardown(struct nvme_controller *ctrlr, struct nvme_dmamem_uio_ctx *ctx,
+			 struct dmamem_heap *heap, uint8_t *bar0, int config_fd)
+{
+	int first_err = 0;
+	int shn_err = 0;
+	int bm_err = 0;
+	int err;
+
+	if (bar0) {
+		shn_err = nvme_controller_shutdown_via_bar0(ctrlr, bar0);
+		nvme_mmio_cc_disable(bar0);
+		if (ctrlr->base.timeout_ms) {
+			err = nvme_mmio_csts_wait_until_not_ready(bar0, ctrlr->base.timeout_ms);
+			if (err) {
+				first_err = err;
+			}
+		}
+		// Still enabled, it may DMA; -ENODEV is a removed controller, which cannot
+		if (first_err && first_err != -ENODEV) {
+			bm_err = config_fd < 0 ? config_fd
+					       : pci_config_bus_master_set(config_fd, 0, 0);
+		}
+	}
+
+	if (ctx->aq_alive && bm_err) {
+		UPCIE_DEBUG("FAILED: pci_config_bus_master_set(off) after err(%d); err(%d), "
+			    "keeping the admin queue",
+			    first_err, bm_err);
+		free(ctrlr->aq.rpool);
+		ctx->aq_alive = 0;
+		first_err = -EBUSY;
+	} else if (ctx->aq_alive) {
+		nvme_qpair_dmamem_term(&ctrlr->aq, heap, ctx->aq_sq_offset, ctx->aq_cq_offset,
+				       ctx->aq_prp_offset);
+		ctx->aq_alive = 0;
+	}
+
+	// A shutdown timeout is reported only when the CC.EN=0 sequence and the release that
+	// follow it succeed, so a caller acting on a CSTS.RDY timeout is not shown this instead
+	if (shn_err && !first_err) {
+		first_err = shn_err;
+	}
+
+	return first_err;
+}
+
+/**
  * Close a controller opened with nvme_controller_open_dmamem_uio.
  *
- * Notifies the controller of shutdown, disables it, releases the admin
- * queue's SQ/CQ back to heap (using the offsets ctx recorded at open),
- * and unmaps BAR0. The dmamem_heap itself stays with the caller.
- *
- * A controller whose CSTS.RDY does not drop may still DMA into the admin
- * queue, so Bus Master is cleared before the queue is released. A removed
- * controller, reading all ones, is released without that.
+ * Disables the controller and releases the admin queue's SQ/CQ back to heap
+ * (using the offsets ctx recorded at open), as nvme_dmamem_uio_teardown()
+ * describes, and unmaps BAR0. The dmamem_heap itself stays with the caller.
  *
  * @param ctrlr  Controller populated by nvme_controller_open_dmamem_uio;
  *               memset to zero on return.
@@ -251,38 +309,17 @@ static inline int
 nvme_controller_close_dmamem_uio(struct nvme_controller *ctrlr, struct nvme_dmamem_uio_ctx *ctx,
 				 struct dmamem_heap *heap)
 {
-	int first_err = 0;
-	int shn_err = 0;
-	int bm_err = 0;
+	uint8_t *bar0 = ctx->bar0_mapped ? ctrlr->func.bars[0].region : NULL;
+	int config_fd = -EBADF;
 	int err;
 
-	if (ctx->bar0_mapped && ctrlr->func.bars[0].region) {
-		shn_err = nvme_controller_shutdown_via_bar0(ctrlr, ctrlr->func.bars[0].region);
-		nvme_mmio_cc_disable(ctrlr->func.bars[0].region);
-		if (ctrlr->base.timeout_ms) {
-			err = nvme_mmio_csts_wait_until_not_ready(ctrlr->func.bars[0].region,
-								  ctrlr->base.timeout_ms);
-			if (err) {
-				first_err = err;
-			}
-		}
-		// Still enabled, it may DMA; -ENODEV is a removed controller, which cannot
-		if (first_err && first_err != -ENODEV) {
-			bm_err = pci_func_bus_master_set(ctrlr->func.bdf, 0);
-		}
+	if (bar0) {
+		config_fd = pci_config_open(ctrlr->func.bdf);
 	}
 
-	if (ctx->aq_alive && bm_err) {
-		UPCIE_DEBUG("FAILED: pci_func_bus_master_set(off) after err(%d); err(%d), keeping "
-			    "the admin queue",
-			    first_err, bm_err);
-		free(ctrlr->aq.rpool);
-		ctx->aq_alive = 0;
-		first_err = -EBUSY;
-	} else if (ctx->aq_alive) {
-		nvme_qpair_dmamem_term(&ctrlr->aq, heap, ctx->aq_sq_offset, ctx->aq_cq_offset,
-				       ctx->aq_prp_offset);
-		ctx->aq_alive = 0;
+	err = nvme_dmamem_uio_teardown(ctrlr, ctx, heap, bar0, config_fd);
+	if (config_fd >= 0) {
+		close(config_fd);
 	}
 
 	if (ctx->bar0_mapped) {
@@ -293,13 +330,7 @@ nvme_controller_close_dmamem_uio(struct nvme_controller *ctrlr, struct nvme_dmam
 	nvme_dmamem_uio_ctx_init(ctx);
 	memset(ctrlr, 0, sizeof(*ctrlr));
 
-	// A shutdown timeout is reported only when the CC.EN=0 sequence and the release that
-	// follow it succeed, so a caller acting on a CSTS.RDY timeout is not shown this instead
-	if (shn_err && !first_err) {
-		first_err = shn_err;
-	}
-
-	return first_err;
+	return err;
 }
 
 /*

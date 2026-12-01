@@ -523,6 +523,90 @@ test_uio_bringup(void)
 	return failed;
 }
 
+/**
+ * Tear down, as a close through uio_pci_generic does, an enabled controller reporting the given
+ * CSTS, or a removed one when 'csts' is all ones, and compare the result, the command register
+ * and whether the admin queue is still allocated
+ *
+ * Bus Master starts set. With 'sealed' the configuration space takes no write, so Bus Master
+ * cannot be cleared.
+ */
+static int
+uio_teardown_expect(const char *what, uint32_t csts, int sealed, int expected, uint16_t command,
+		    int expect_kept)
+{
+	size_t sq_offset = 0, cq_offset = 0, prp_offset = 0;
+	uint64_t sq_iova, cq_iova;
+	struct nvme_controller ctrlr = {0};
+	struct nvme_dmamem_uio_ctx ctx;
+	struct dmamem_heap heap;
+	struct dmamem dmem;
+	uint8_t *bar0 = bar0_map((uint64_t)CAP_TO << 24, 0x0);
+	int fd = config_create(0, COMMAND_MASTER_ON);
+	size_t used;
+	int failed;
+	int err;
+
+	if (sealed) {
+		assert(!fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE));
+	}
+	heap_create(&heap, &dmem);
+	nvme_dmamem_uio_ctx_init(&ctx);
+	assert(!nvme_qpair_dmamem_init(&ctrlr.aq, 0, 256, bar0, &heap, &sq_offset, &cq_offset,
+				       &prp_offset, &sq_iova, &cq_iova));
+	ctx.aq_sq_offset = sq_offset;
+	ctx.aq_cq_offset = cq_offset;
+	ctx.aq_prp_offset = prp_offset;
+	ctx.aq_alive = 1;
+
+	ctrlr.base.timeout_ms = WAIT_MS;
+	ctrlr.shutdown_timeout_ms = WAIT_MS;
+	if (csts == ~0U) {
+		memset(bar0, 0xff, 0x1000);
+	} else {
+		nvme_mmio_cc_write(bar0, nvme_reg_cc_set_en(0, 0x1));
+		mmio_write32(bar0, NVME_REG_CSTS, csts);
+	}
+
+	err = nvme_dmamem_uio_teardown(&ctrlr, &ctx, &heap, bar0, fd);
+	used = heap_used(&heap);
+	failed = config_check(fd, 0, command) || err != expected || !used != !expect_kept ||
+		 ctx.aq_alive;
+	heap_destroy(&heap, &dmem);
+	munmap(bar0, 0x1000);
+	close(fd);
+
+	if (failed) {
+		printf("FAILED: uio teardown of %s; err(%d) expected(%d), command "
+		       "expected(0x%04" PRIx16 "), used(%zu) expect_kept(%d)\n",
+		       what, err, expected, command, used, expect_kept);
+		return 1;
+	}
+
+	printf("PASSED: uio teardown of %s; err(%d) command(0x%04" PRIx16 ") used(%zu)\n", what,
+	       err, command, used);
+	return 0;
+}
+
+static int
+test_uio_teardown(void)
+{
+	const uint32_t stuck = CSTS_RDY | CSTS_SHST_COMPLETE;
+	int failed = 0;
+
+	failed +=
+		uio_teardown_expect("a controller that disables", 0x0, 0, 0, COMMAND_MASTER_ON, 0);
+	failed += uio_teardown_expect("a controller with CSTS.RDY stuck", stuck, 0, -ETIMEDOUT,
+				      COMMAND_MASTER_OFF, 0);
+	failed += uio_teardown_expect("a controller with CSTS.RDY stuck and Bus Master that does "
+				      "not clear",
+				      stuck, 1, -EBUSY, COMMAND_MASTER_ON, 1);
+	failed +=
+		uio_teardown_expect("a removed controller", ~0U, 0, -ENODEV, COMMAND_MASTER_ON, 0);
+
+	return failed;
+}
+
 enum backing { BACKING_UIO, BACKING_VFIO, BACKING_TYPE1 };
 
 static const char *g_backing_name[] = {"uio", "vfio", "type1"};
@@ -728,6 +812,7 @@ main(void)
 	failed += test_bus_master_errors();
 	failed += test_uio_reset();
 	failed += test_uio_bringup();
+	failed += test_uio_teardown();
 	failed += test_close();
 
 	return failed ? 1 : 0;
