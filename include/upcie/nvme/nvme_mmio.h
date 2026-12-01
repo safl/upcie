@@ -259,13 +259,27 @@ nvme_mmio_cc_disable(void *bar0)
  *
  * Note: a sound choice for timeout_us would be CAP.TO, also read the spec on the other sensible
  * timeout choices based on CC.CRIME and CRTO.CRWMT.
+ *
+ * A controller that has gone away reads CSTS as all ones, which has CSTS.RDY set; that is looked
+ * for first. A controller reporting CSTS.CFS will not become ready, so the wait ends there.
+ *
+ * @return 0 when CSTS.RDY is set; -ENODEV when CSTS reads all ones; -EIO when CSTS.CFS is set and
+ * CSTS.RDY is not; -ETIMEDOUT otherwise.
  */
 static inline int
 nvme_mmio_csts_wait_until_ready(void *mmio, int timeout_ms)
 {
 	for (int elapsed = 0; elapsed < timeout_ms; ++elapsed) {
-		if ((nvme_mmio_csts_read(mmio) & 0x1) == 0x1) {
+		uint32_t csts = nvme_mmio_csts_read(mmio);
+
+		if (csts == UINT32_MAX) {
+			return -ENODEV;
+		}
+		if ((csts & 0x1) == 0x1) {
 			return 0;
+		}
+		if (csts & 0x2) {
+			return -EIO;
 		}
 		usleep(1000);
 	}
@@ -277,17 +291,30 @@ nvme_mmio_csts_wait_until_ready(void *mmio, int timeout_ms)
  *
  * Note: a sound choice for timeout_us would be CAP.TO, also read the spec on the other sensible
  * timeout choices based on CC.CRIME and CRTO.CRWMT.
+ *
+ * CSTS.CFS does not end this wait: right after CC.EN is cleared a controller can still report
+ * CSTS.CFS with CSTS.RDY set, and clearing CC.EN is what resets it. CSTS.CFS only picks the error
+ * once the time is up.
+ *
+ * @return 0 when CSTS.RDY is clear; -ENODEV when CSTS reads all ones; when CSTS.RDY stays set for
+ * timeout_ms, -EIO if the last read had CSTS.CFS set and -ETIMEDOUT if not.
  */
 static inline int
 nvme_mmio_csts_wait_until_not_ready(void *mmio, int timeout_ms)
 {
+	uint32_t csts = 0;
+
 	for (int elapsed = 0; elapsed < timeout_ms; ++elapsed) {
-		if ((nvme_mmio_csts_read(mmio) & 0x1) == 0x0) {
+		csts = nvme_mmio_csts_read(mmio);
+		if (csts == UINT32_MAX) {
+			return -ENODEV;
+		}
+		if ((csts & 0x1) == 0x0) {
 			return 0;
 		}
 		usleep(1000);
 	}
-	return -ETIMEDOUT;
+	return (csts & 0x2) ? -EIO : -ETIMEDOUT;
 }
 
 static inline int
@@ -581,15 +608,26 @@ nvme_mmio_cc_shutdown(void *bar0, uint8_t shn)
 /**
  * Wait until CSTS.SHST == complete (shutdown processing complete)
  *
- * Note: a sound choice for timeout_ms would be RTD3E from Identify Controller, when known. A
- * controller that has gone away reads CSTS as all ones; this is not told apart from a timeout.
+ * Note: a sound choice for timeout_ms would be RTD3E from Identify Controller, when known.
+ *
+ * @return 0 when CSTS.SHST reports completion; -ENODEV when CSTS reads all ones, as on a
+ * controller that has gone away; -EIO when CSTS.CFS is set and the shutdown is not complete;
+ * -ETIMEDOUT otherwise.
  */
 static inline int
 nvme_mmio_csts_wait_until_shutdown_complete(void *mmio, int timeout_ms)
 {
 	for (int elapsed = 0; elapsed < timeout_ms; ++elapsed) {
-		if (nvme_reg_csts_get_shst(nvme_mmio_csts_read(mmio)) == NVME_CSTS_SHST_COMPLETE) {
+		uint32_t csts = nvme_mmio_csts_read(mmio);
+
+		if (csts == UINT32_MAX) {
+			return -ENODEV;
+		}
+		if (nvme_reg_csts_get_shst(csts) == NVME_CSTS_SHST_COMPLETE) {
 			return 0;
+		}
+		if (nvme_reg_csts_get_cfs(csts)) {
+			return -EIO;
 		}
 		usleep(1000);
 	}
