@@ -302,13 +302,14 @@ dmamem_destroy(struct dmamem *dmem)
  * registered. Registering from two threads at once is not; the caller
  * serialises that.
  *
- * Registration claims whole granules, so an allocation smaller than one, or
- * one whose base is not granule aligned, is refused with -EOPNOTSUPP. Vendor
- * allocators hand out sub-granule buffers from inside a single granule, so
- * registering many small device allocations largely does not work. Note also
- * that translating an address in the unused remainder of a claimed granule
- * yields a wrong address rather than an error; do I/O only on ranges that
- * registered successfully.
+ * Registration claims whole granules of what `vaddr` lies in: the buffer
+ * object on ROCm, the mapping or else the allocation on CUDA, and the
+ * registration itself for host memory. Small allocations that an allocator
+ * packs into one object or mapping share it. When the base of what is claimed
+ * is not granule aligned, the registration is refused with -EOPNOTSUPP. Note
+ * also that translating an address in the unused remainder of a claimed
+ * granule yields a wrong address rather than an error; do I/O only on ranges
+ * that registered successfully.
  *
  * @return 0 on success, -EOPNOTSUPP when the dmamem does not translate through
  *         a registry, other negative errno on failure.
