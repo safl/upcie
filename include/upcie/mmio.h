@@ -14,10 +14,10 @@
  * devices. No byte-swapping is performed. As such, this library is not suitable for use on
  * big-endian systems without modification.
  *
- * This implementation has been verified only on x86 systems and may require additional memory
- * barriers or platform-specific instructions to work reliably on weakly ordered architectures
- * (e.g., ARM). The user is responsible for ensuring correct ordering when porting to such
- * platforms.
+ * The accessors emit no memory barrier. On a weakly ordered architecture (e.g., ARM) a store to
+ * memory the device reads by DMA is not ordered against a following MMIO write, so the caller
+ * places dma_wmb() of barriers.h between the two, as nvme_qpair_sqdb_update() does ahead of the
+ * SQ tail doorbell. The implementation has been verified only on x86 systems.
  *
  * The `region` pointer typically refers to the base of a memory-mapped PCI BAR (e.g., from `struct
  * pci_func_bar.region`), obtained via UIO, VFIO, or similar mechanisms.

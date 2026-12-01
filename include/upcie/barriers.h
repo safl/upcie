@@ -106,6 +106,27 @@ dma_rmb(void)
 }
 
 /**
+ * DMA write memory barrier
+ *
+ * Ensures a device observes the writes the CPU made to memory before any subsequent write by the
+ * CPU, such as the one to the register telling the device to read that memory.
+ *
+ * Use this after writing memory that a device reads (e.g., submission queues) and before writing
+ * the doorbell.
+ */
+static inline void
+dma_wmb(void)
+{
+#if defined(__aarch64__)
+	__asm__ volatile("dmb oshst" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+	barrier(); // Sufficient on x86
+#else
+#error "dma_wmb() not implemented for this architecture"
+#endif
+}
+
+/**
  * CPU relaxation hint for spin-wait loops
  *
  * On x86, emits the `pause` instruction (rep; nop), reducing power and bus contention.
