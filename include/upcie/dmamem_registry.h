@@ -20,13 +20,15 @@
  * Backings
  * --------
  *
- * What the device can address is the allocation a registration falls inside,
- * not the registration. ROCm accepts and discards the range arguments to an
- * export and returns the whole buffer object, so exporting per registration
- * re-exports the allocation and resolves a sub-range to the allocation base.
- * CUDA honours the range. Since the ROCm failure is silent, both use the shape
- * that is correct on both: recover the enclosing allocation, populate it once,
- * and let overlapping registrations share it, refcounted.
+ * What the device can address is what an export describes, not the
+ * registration. ROCm accepts and discards the range arguments to an export and
+ * returns the whole buffer object, so exporting per registration re-exports
+ * the object and resolves a sub-range to its base. An object can hold more
+ * than one allocation, since ROCm packs the ones below 2 MiB into a shared
+ * object. CUDA honours the range. Since the ROCm failure is silent, both use
+ * the shape that is correct on both: recover what the registration lies in,
+ * the buffer object or the mapping, populate it once, and let the
+ * registrations inside it share it, refcounted.
  * `tools/upcie_dmabuf_probe_{cuda,hip}` measures this.
  *
  * Sizing

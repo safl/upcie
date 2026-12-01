@@ -40,6 +40,9 @@ struct hipmem_config {
 				     ///< to the device page size
 	int alloc_granularity_shift; ///< alloc_granularity expressed as a power of two:
 				     ///< alloc_granularity == 1 << alloc_granularity_shift
+	uint64_t registry_va;        ///< The allocation dmamem_hip_registry_range() last looked
+				     ///< up, for dmamem_hip_registry_populate() to export by
+	size_t registry_nbytes;      ///< Length of that allocation in bytes
 };
 
 static inline int

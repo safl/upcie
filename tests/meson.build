@@ -144,7 +144,12 @@ cc = meson.get_compiler('c')
 hip_lib = cc.find_library('amdhip64', required: false)
 hip_hdr = cc.has_header('hip/hip_runtime_api.h', args: '-D__HIP_PLATFORM_AMD__')
 
-hip_deps = [hip_lib]
+hsa_lib = cc.find_library(
+  'hsa-runtime64',
+  has_headers: ['hsa/hsa_ext_amd.h'],
+  required: hip_lib.found() and hip_hdr,
+)
+hip_deps = [hip_lib, hsa_lib]
 hip_cargs = ['-D__HIP_PLATFORM_AMD__']
 
 if hip_lib.found() and hip_hdr
