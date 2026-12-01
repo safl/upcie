@@ -16,9 +16,14 @@
  * - Provides MMIO accessor functions: pci_region_read32, pci_region_read64, pci_region_write32,
  *   and pci_region_write64
  *
+ * - Sets and clears Bus Master via /sys/bus/pci/devices/<PCI_ADDR>/config
+ *
  * @file pci.h
  * @version 0.12.1
  */
+
+#include <linux/pci_regs.h>
+
 #define PCI_BDF_LEN 12
 #define PCI_NBARS 6
 
@@ -364,6 +369,91 @@ pci_func_close(struct pci_func *func)
 	for (int id = 0; id < PCI_NBARS; ++id) {
 		pci_bar_unmap(&func->bars[id]);
 	}
+}
+
+/**
+ * Set or clear PCI_COMMAND_MASTER in a configuration space reached through a file descriptor
+ *
+ * The other bits of the command register are written back as read, and nothing is written when
+ * the bit already has the wanted value.
+ *
+ * @param fd     Open for reading and writing on something holding the configuration space
+ * @param offset Where the configuration space starts in fd; 0 for the sysfs config file
+ * @param on     Non-zero to let the function master the bus, 0 to stop it
+ *
+ * @return 0 on success; negative errno when the read or the write fails, -EIO when either is short
+ */
+static inline int
+pci_config_bus_master_set(int fd, off_t offset, int on)
+{
+	uint16_t cmd, want;
+	ssize_t ret;
+
+	ret = pread(fd, &cmd, sizeof(cmd), offset + PCI_COMMAND);
+	if (ret != (ssize_t)sizeof(cmd)) {
+		return ret < 0 ? -errno : -EIO;
+	}
+
+	want = on ? (cmd | PCI_COMMAND_MASTER) : (cmd & ~PCI_COMMAND_MASTER);
+	if (want == cmd) {
+		return 0;
+	}
+
+	ret = pwrite(fd, &want, sizeof(want), offset + PCI_COMMAND);
+	if (ret != (ssize_t)sizeof(want)) {
+		return ret < 0 ? -errno : -EIO;
+	}
+
+	return 0;
+}
+
+/**
+ * Open the sysfs config file of the function at `bdf` for reading and writing
+ *
+ * @return A file descriptor the caller close()s, negative errno on failure.
+ */
+static inline int
+pci_config_open(const char *bdf)
+{
+	char path[256] = {0};
+	int fd;
+
+	if (!bdf || !bdf[0]) {
+		return -EINVAL;
+	}
+
+	snprintf(path, sizeof(path), "/sys/bus/pci/devices/%.*s/config", PCI_BDF_LEN, bdf);
+
+	fd = open(path, O_RDWR);
+	if (fd < 0) {
+		return -errno;
+	}
+
+	return fd;
+}
+
+/**
+ * Set or clear PCI_COMMAND_MASTER of the function at `bdf` through its sysfs config file
+ *
+ * For a function no kernel driver sets it for, as one bound to uio_pci_generic. A function
+ * behind vfio-pci has its configuration space on the vfio device fd instead.
+ *
+ * @return 0 on success, negative errno on failure.
+ */
+static inline int
+pci_func_bus_master_set(const char *bdf, int on)
+{
+	int fd, err;
+
+	fd = pci_config_open(bdf);
+	if (fd < 0) {
+		return fd;
+	}
+
+	err = pci_config_bus_master_set(fd, 0, on);
+	close(fd);
+
+	return err;
 }
 
 /**

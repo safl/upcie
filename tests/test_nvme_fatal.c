@@ -12,6 +12,10 @@
  * for CSTS.RDY=1 or for CSTS.SHST=complete, and only once the time is up under the wait for
  * CSTS.RDY=0.
  *
+ * Bus Master, in a configuration space held by a memfd: the reset of the uio open sets it only
+ * once CSTS.RDY=0 was seen; when that open fails later it clears it and releases the admin queue,
+ * or returns -EBUSY with the queue left allocated when the configuration space takes no write.
+ *
  * No device is needed, and no thread plays the controller: the registers do not change during a
  * case.
  */
@@ -26,6 +30,16 @@
 #define CSTS_RDY 0x1u
 #define CSTS_CFS 0x2u
 #define CSTS_SHST_COMPLETE ((uint32_t)NVME_CSTS_SHST_COMPLETE << 2)
+
+#define CONFIG_NBYTES 64      ///< Size of the header of a configuration space
+#define CONFIG_AT 0x1000      ///< Where a case puts a configuration space that is not at offset 0
+#define NO_BDF "no-such-func" ///< Not an address: no function is found by it
+
+#define HEAP_NBYTES (8UL << 20) ///< Host memory under the heap an admin queue is taken from
+
+/// Memory decode, I/O decode, SERR# with and without Bus Master; what follows uio_pci_generic
+#define COMMAND_MASTER_OFF 0x0103
+#define COMMAND_MASTER_ON 0x0107
 
 static uint8_t *
 bar0_map(uint64_t cap, uint32_t csts)
@@ -191,6 +205,319 @@ test_wait_until_shutdown_complete(void)
 	return failed;
 }
 
+/**
+ * A memfd holding a configuration space at 'offset', every byte of it set apart from the
+ * command register
+ */
+static int
+config_create(off_t offset, uint16_t command)
+{
+	uint8_t config[CONFIG_NBYTES];
+	int fd = memfd_create("config", MFD_ALLOW_SEALING);
+
+	assert(fd >= 0);
+	memset(config, 0xa5, sizeof(config));
+	memcpy(config + PCI_COMMAND, &command, sizeof(command));
+	assert(pwrite(fd, config, sizeof(config), offset) == (ssize_t)sizeof(config));
+
+	return fd;
+}
+
+/**
+ * Compare the command register with 'expected', and every other byte with what config_create()
+ * wrote
+ */
+static int
+config_check(int fd, off_t offset, uint16_t expected)
+{
+	uint8_t config[CONFIG_NBYTES];
+	uint16_t command;
+
+	assert(pread(fd, config, sizeof(config), offset) == (ssize_t)sizeof(config));
+	memcpy(&command, config + PCI_COMMAND, sizeof(command));
+	if (command != expected) {
+		printf("  command(0x%04" PRIx16 ") expected(0x%04" PRIx16 ")\n", command,
+		       expected);
+		return 1;
+	}
+
+	for (size_t i = 0; i < sizeof(config); ++i) {
+		if ((i < PCI_COMMAND || i >= PCI_COMMAND + sizeof(command)) && config[i] != 0xa5) {
+			printf("  config[%zu] is 0x%02" PRIx8 "\n", i, config[i]);
+			return 1;
+		}
+	}
+
+	return 0;
+}
+
+static int
+test_bus_master(off_t offset)
+{
+	// Each value twice: the second finds the bit as wanted
+	const int steps[] = {0, 0, 1, 1};
+	int fd = config_create(offset, COMMAND_MASTER_ON);
+
+	for (size_t i = 0; i < sizeof(steps) / sizeof(steps[0]); ++i) {
+		int err = pci_config_bus_master_set(fd, offset, steps[i]);
+
+		if (err ||
+		    config_check(fd, offset, steps[i] ? COMMAND_MASTER_ON : COMMAND_MASTER_OFF)) {
+			printf("FAILED: Bus Master of a configuration space at offset 0x%jx, step "
+			       "%zu to %d; err(%d)\n",
+			       (intmax_t)offset, i, steps[i], err);
+			close(fd);
+			return 1;
+		}
+	}
+	close(fd);
+
+	printf("PASSED: Bus Master of a configuration space at offset 0x%jx is cleared and set, "
+	       "the rest is left\n",
+	       (intmax_t)offset);
+	return 0;
+}
+
+/**
+ * A configuration space that cannot be read or written is an error, not a Bus Master taken as
+ * cleared
+ */
+static int
+test_bus_master_errors(void)
+{
+	int fd = memfd_create("config", 0);
+	char path[64];
+	int failed = 0;
+	int rdonly;
+	int err;
+
+	assert(fd >= 0);
+
+	// Nothing to read at the command register
+	err = pci_config_bus_master_set(fd, 0, 0);
+	if (err != -EIO) {
+		printf("FAILED: Bus Master of an empty file; err(%d) expected(%d)\n", err, -EIO);
+		failed = 1;
+	}
+	close(fd);
+
+	err = pci_config_bus_master_set(-1, 0, 0);
+	if (err != -EBADF) {
+		printf("FAILED: Bus Master of a closed fd; err(%d) expected(%d)\n", err, -EBADF);
+		failed = 1;
+	}
+
+	// Without /proc there is no second, read-only description of the memfd to be had
+	fd = config_create(0, COMMAND_MASTER_ON);
+	snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+	rdonly = open(path, O_RDONLY);
+	if (rdonly >= 0) {
+		err = pci_config_bus_master_set(rdonly, 0, 0);
+		if (err != -EBADF || config_check(fd, 0, COMMAND_MASTER_ON)) {
+			printf("FAILED: Bus Master of a read-only fd; err(%d) expected(%d)\n", err,
+			       -EBADF);
+			failed = 1;
+		}
+		// Already as wanted: nothing is written, so nothing fails
+		err = pci_config_bus_master_set(rdonly, 0, 1);
+		if (err) {
+			printf("FAILED: Bus Master already set, on a read-only fd; err(%d)\n",
+			       err);
+			failed = 1;
+		}
+		close(rdonly);
+	}
+	close(fd);
+
+	err = pci_func_bus_master_set(NO_BDF, 0);
+	if (err != -ENOENT) {
+		printf("FAILED: Bus Master of a function that does not exist; err(%d) "
+		       "expected(%d)\n",
+		       err, -ENOENT);
+		failed = 1;
+	}
+	err = pci_func_bus_master_set("", 0);
+	if (err != -EINVAL) {
+		printf("FAILED: Bus Master of an empty address; err(%d) expected(%d)\n", err,
+		       -EINVAL);
+		failed = 1;
+	}
+
+	if (!failed) {
+		printf("PASSED: Bus Master of a configuration space that cannot be reached is an "
+		       "error\n");
+	}
+	return failed;
+}
+
+/**
+ * Run the reset of an open through uio_pci_generic on a controller reporting the given CAP and
+ * CSTS, and compare the result and the command register it leaves
+ *
+ * Bus Master starts cleared, as after a bind to uio_pci_generic.
+ */
+static int
+uio_reset_expect(const char *what, uint64_t cap, uint32_t csts, int expected, uint16_t command)
+{
+	struct nvme_controller ctrlr = {0};
+	uint64_t cap_out = 0;
+	uint8_t *bar0 = bar0_map(cap, csts);
+	int fd = config_create(0, COMMAND_MASTER_OFF);
+	int failed;
+	int err;
+
+	nvme_mmio_cc_write(bar0, nvme_reg_cc_set_en(0, 0x1));
+
+	err = nvme_dmamem_uio_reset_and_master(&ctrlr, bar0, fd, &cap_out);
+	failed = config_check(fd, 0, command) || err != expected;
+	munmap(bar0, 0x1000);
+	close(fd);
+
+	if (failed) {
+		printf("FAILED: uio reset of %s; err(%d) expected(%d), command "
+		       "expected(0x%04" PRIx16 ")\n",
+		       what, err, expected, command);
+		return 1;
+	}
+
+	printf("PASSED: uio reset of %s; err(%d) command(0x%04" PRIx16 ")\n", what, err, command);
+	return 0;
+}
+
+static int
+test_uio_reset(void)
+{
+	uint64_t cap = (uint64_t)CAP_TO << 24;
+	struct nvme_controller ctrlr = {0};
+	uint64_t cap_out = 0;
+	uint8_t *bar0;
+	int failed = 0;
+	int err;
+
+	failed += uio_reset_expect("a controller that disables", cap, 0x0, 0, COMMAND_MASTER_ON);
+	// A controller that stays enabled is not handed the bus
+	failed += uio_reset_expect("a controller with CSTS.RDY stuck", cap, CSTS_RDY, -ETIMEDOUT,
+				   COMMAND_MASTER_OFF);
+	failed += uio_reset_expect("a controller with CSTS.RDY and CSTS.CFS stuck", cap,
+				   CSTS_RDY | CSTS_CFS, -EIO, COMMAND_MASTER_OFF);
+	failed +=
+		uio_reset_expect("a removed controller", ~0ULL, ~0U, -ENODEV, COMMAND_MASTER_OFF);
+	failed += uio_reset_expect("a controller with CAP.MPSMIN=1", cap | (1ULL << CAP_MPSMIN),
+				   0x0, -ENOTSUP, COMMAND_MASTER_OFF);
+
+	// A configuration space that cannot be written fails the open
+	bar0 = bar0_map(cap, 0x0);
+	err = nvme_dmamem_uio_reset_and_master(&ctrlr, bar0, -1, &cap_out);
+	munmap(bar0, 0x1000);
+	if (err != -EBADF) {
+		printf("FAILED: uio reset without a configuration space; err(%d) expected(%d)\n",
+		       err, -EBADF);
+		failed += 1;
+	} else {
+		printf("PASSED: uio reset without a configuration space; err(%d)\n", err);
+	}
+
+	return failed;
+}
+
+/**
+ * A heap over host memory, with the arithmetic translator: nothing in a case reads the addresses
+ */
+static void
+heap_create(struct dmamem_heap *heap, struct dmamem *dmem)
+{
+	memset(dmem, 0, sizeof(*dmem));
+	dmem->fd = -1;
+	dmem->size = HEAP_NBYTES;
+	dmem->base_iova = HEAP_NBYTES;
+	dmem->translator = DMAMEM_XLATE_ARITHMETIC;
+	dmem->base_va = mmap(NULL, HEAP_NBYTES, PROT_READ | PROT_WRITE,
+			     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+	assert(dmem->base_va != MAP_FAILED);
+	dmem->cpu_va = dmem->base_va;
+	assert(!dmamem_heap_init(heap, dmem, 4096));
+}
+
+static void
+heap_destroy(struct dmamem_heap *heap, struct dmamem *dmem)
+{
+	dmamem_heap_term(heap);
+	munmap(dmem->base_va, HEAP_NBYTES);
+}
+
+static size_t
+heap_used(struct dmamem_heap *heap)
+{
+	size_t used = 0;
+
+	for (struct dmamem_heap_block *b = heap->freelist; b; b = b->next) {
+		used += b->free ? 0 : b->size;
+	}
+
+	return used;
+}
+
+/**
+ * Bring up, as an open through uio_pci_generic does, a controller that disables and then does
+ * not come ready, and compare the result, the command register and whether the admin queue is
+ * still allocated
+ *
+ * Bus Master starts set, as when the function was bound with devbind. With 'sealed' the
+ * configuration space takes no write, so Bus Master cannot be cleared.
+ */
+static int
+uio_bringup_expect(const char *what, int sealed, int expected, uint16_t command, int expect_kept)
+{
+	struct nvme_controller ctrlr = {0};
+	struct nvme_dmamem_uio_ctx ctx;
+	struct dmamem_heap heap;
+	struct dmamem dmem;
+	uint8_t *bar0 = bar0_map((uint64_t)CAP_TO << 24, 0x0);
+	int fd = config_create(0, COMMAND_MASTER_ON);
+	size_t used;
+	int failed;
+	int err;
+
+	if (sealed) {
+		assert(!fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE));
+	}
+	heap_create(&heap, &dmem);
+	nvme_dmamem_uio_ctx_init(&ctx);
+
+	err = nvme_dmamem_uio_bringup(&ctrlr, &ctx, &heap, bar0, fd);
+	used = heap_used(&heap);
+	failed = config_check(fd, 0, command) || err != expected || !used != !expect_kept ||
+		 ctx.aq_alive;
+	heap_destroy(&heap, &dmem);
+	munmap(bar0, 0x1000);
+	close(fd);
+
+	if (failed) {
+		printf("FAILED: uio bring-up with %s; err(%d) expected(%d), command "
+		       "expected(0x%04" PRIx16 "), used(%zu) expect_kept(%d)\n",
+		       what, err, expected, command, used, expect_kept);
+		return 1;
+	}
+
+	printf("PASSED: uio bring-up with %s; err(%d) command(0x%04" PRIx16 ") used(%zu)\n", what,
+	       err, command, used);
+	return 0;
+}
+
+static int
+test_uio_bringup(void)
+{
+	int failed = 0;
+
+	// The controller is left with CC.EN=1: cut off before the queue goes back to the heap
+	failed +=
+		uio_bringup_expect("Bus Master that clears", 0, -ETIMEDOUT, COMMAND_MASTER_OFF, 0);
+	failed += uio_bringup_expect("Bus Master that does not clear", 1, -EBUSY,
+				     COMMAND_MASTER_ON, 1);
+
+	return failed;
+}
+
 int
 main(void)
 {
@@ -210,6 +537,12 @@ main(void)
 	failed += test_wait_until_ready();
 	failed += test_wait_until_not_ready();
 	failed += test_wait_until_shutdown_complete();
+
+	failed += test_bus_master(0);
+	failed += test_bus_master(CONFIG_AT);
+	failed += test_bus_master_errors();
+	failed += test_uio_reset();
+	failed += test_uio_bringup();
 
 	return failed ? 1 : 0;
 }

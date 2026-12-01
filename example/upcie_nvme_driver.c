@@ -140,6 +140,21 @@ resolve_vfio_cdev(const char *bdf, char *cdev_path, size_t cdev_path_len)
 	return found ? 0 : -ENOENT;
 }
 
+/**
+ * Leave the heap and the memory under it to the end of the process
+ *
+ * For -EBUSY from the uio open and close: Bus Master could not be cleared on a controller that
+ * did not disable, so it may still DMA into the admin queue.
+ */
+static void
+nvme_keep_memory(struct nvme *nvme)
+{
+	printf("# the controller may still DMA into the admin queue; keeping its memory\n");
+	nvme->heap_alive = 0;
+	nvme->dmem_alive = 0;
+	nvme->hp_alive = 0;
+}
+
 static void
 nvme_term(struct nvme *nvme)
 {
@@ -252,6 +267,9 @@ nvme_open_uio(struct nvme *nvme, const char *bdf)
 
 	nvme_dmamem_uio_ctx_init(&nvme->attach.uio);
 	err = nvme_controller_open_dmamem_uio(&nvme->ctrlr, &nvme->attach.uio, &nvme->heap, bdf);
+	if (err == -EBUSY) {
+		nvme_keep_memory(nvme);
+	}
 	if (err) {
 		printf("FAILED: nvme_controller_open_dmamem_uio(%s); err(%d)\n", bdf, err);
 		return err;
