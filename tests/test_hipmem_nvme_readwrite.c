@@ -185,6 +185,119 @@ nvme_term(struct nvme *nvme, struct rte *rte)
 	nvme_controller_close_dmamem_uio(&nvme->ctrlr, &nvme->ctx, &rte->host_heap);
 }
 
+/**
+ * Read into a small buffer of the caller's own, registered with the dmamem
+ *
+ * ROCm packs allocations below 2 MiB into a shared buffer object one after the
+ * other, so a buffer behind another one does not start where its dma-buf does.
+ * The read reaches it only when the registry places it at its offset in the
+ * object.
+ */
+static int
+packed_read(struct nvme *nvme, struct rte *rte, const char *expected, size_t nbytes,
+	    size_t packed_nbytes)
+{
+	void *packed = NULL;
+	char *actual = NULL;
+	int registered = 0;
+	int err;
+
+	actual = calloc(1, nbytes);
+	if (!actual) {
+		err = errno;
+		printf("FAILED: calloc(actual); err(%d)\n", err);
+		return err;
+	}
+
+	err = hipMalloc(&packed, packed_nbytes);
+	if (err) {
+		printf("FAILED: hipMalloc(%zu); err(%d)\n", packed_nbytes, err);
+		goto exit;
+	}
+	if (!((uint64_t)(uintptr_t)packed & (DMAMEM_HIP_REGISTRY_GRANULARITY - 1))) {
+		printf("FAILED: the buffer of %zu bytes starts its granule, so nothing is "
+		       "packed\n",
+		       packed_nbytes);
+		err = EINVAL;
+		goto exit;
+	}
+
+	err = dmamem_register(&rte->dmem, packed, packed_nbytes);
+	if (err) {
+		printf("FAILED: dmamem_register(%zu); err(%d)\n", packed_nbytes, err);
+		goto exit;
+	}
+	registered = 1;
+
+	err = hipMemcpyHtoD((hipDeviceptr_t)packed, actual, nbytes);
+	if (err) {
+		printf("FAILED: hipMemcpyHtoD(actual -> packed); err(%d)\n", err);
+		goto exit;
+	}
+
+	err = nvme_io(nvme, &rte->dmem, 0x2, packed, nbytes);
+	if (err) {
+		printf("FAILED: nvme_io(read into packed); err(%d)\n", err);
+		goto exit;
+	}
+
+	err = hipMemcpyDtoH(actual, (hipDeviceptr_t)packed, nbytes);
+	if (err) {
+		printf("FAILED: hipMemcpyDtoH(packed -> actual); err(%d)\n", err);
+		goto exit;
+	}
+
+	if (memcmp(expected, actual, nbytes)) {
+		printf("FAILED: written data != data read into the buffer of %zu bytes\n",
+		       packed_nbytes);
+		printf("Wrote: %.*s\n", (int)nbytes, expected);
+		printf("Read: %.*s\n", (int)nbytes, actual);
+		err = EIO;
+		goto exit;
+	}
+	printf("SUCCESS: written data == data read into the buffer of %zu bytes\n", packed_nbytes);
+
+exit:
+	if (registered) {
+		int uerr = dmamem_unregister(&rte->dmem, packed);
+
+		if (uerr) {
+			printf("FAILED: dmamem_unregister(%zu); err(%d)\n", packed_nbytes, uerr);
+			err = err ? err : uerr;
+		}
+	}
+	hipFree(packed);
+	free(actual);
+
+	return err;
+}
+
+/**
+ * Read into buffers packed behind a spacer: one of whole pages, and one whose
+ * size the export has to round up
+ */
+static int
+packed_reads(struct nvme *nvme, struct rte *rte, const char *expected, size_t nbytes)
+{
+	const size_t sizes[] = {32768, 5000};
+	void *spacer = NULL;
+	int err;
+
+	err = hipMalloc(&spacer, 4096);
+	if (err) {
+		printf("FAILED: hipMalloc(spacer); err(%d)\n", err);
+		return err;
+	}
+
+	for (size_t i = 0; !err && (i < (sizeof(sizes) / sizeof(*sizes))); ++i) {
+		err = packed_read(nvme, rte, expected, nbytes, sizes[i]);
+	}
+
+	hipFree(spacer);
+
+	return err;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -286,6 +399,8 @@ main(int argc, char **argv)
 		}
 	}
 	printf("SUCCESS: written data == read data\n");
+
+	err = packed_reads(&nvme, &rte, expected, buffer_size);
 
 exit:
 	hipmem_dma_free(&rte.hip_heap, write_buf);
