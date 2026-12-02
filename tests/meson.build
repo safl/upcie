@@ -33,7 +33,6 @@ test_sources = files(
   'test_nvme_cplane.c',
   'test_nvme_cplane_msg.c',
   'test_upcie_ipc.c',
-  'test_upcie_server.c',
   'test_upcie_server_nvme.c',
   'test_dmamem_iommu_map_pa_unwind.c',
   'test_nvme_fatal.c',
@@ -51,7 +50,6 @@ hwfree_tests = [
   'test_nvme_mmio_doorbell',
   'test_nvme_cplane_msg',
   'test_upcie_ipc',
-  'test_upcie_server',
   'test_dmamem_iommu_map_pa_unwind',
   'test_nvme_fatal',
 ]
@@ -62,6 +60,7 @@ foreach src : test_sources
     bin_name,
     src,
     include_directories: incdir,
+    dependencies: threads_dep,
     install: true,
   )
   if hwfree_tests.contains(bin_name)
@@ -72,6 +71,7 @@ endforeach
 # Pure host-memory tests needing threads
 thread_test_sources = files(
   'test_nvme_admin_timeout.c',
+  'test_upcie_server.c',
   'test_nvme_shutdown.c',
 )
 foreach src : thread_test_sources
@@ -79,7 +79,7 @@ foreach src : thread_test_sources
     fs.stem(src),
     src,
     include_directories: incdir,
-    dependencies: dependency('threads'),
+    dependencies: threads_dep,
     install: true,
   )
   test(fs.stem(src), exe)

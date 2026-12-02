@@ -1,7 +1,7 @@
 # Device servers on a shared uPCIe layer
 
-Status: a plan. Of it, the protocol of section 3 and the synchronous server
-base of section 4 are implemented. Every name this plan introduces
+Status: a plan. Of it, the protocol of section 3 and the server base of
+section 4 are implemented. Every name this plan introduces
 is marked "(proposed)" where it first appears. Every other identifier was
 read in the code at these revisions: uPCIe `main` at 9f6780c and the branch
 `pci-dmamem` at 6e780f4, xNVMe `main` at e6b6b4ed3, urdma `main` at 2c60436,
@@ -320,20 +320,25 @@ sets `UPCIE_IPC_STATUS_FLAG_MAPS_CUT`.
 disconnected or died and frees its heap allocations, since a queue has to be
 deleted before the memory under it is unmapped.
 `xnvme_be_upcie_cplane_serve_conn_release()` keeps this order today.
-`tests/test_upcie_server.c` runs the base against clients in another process
-on a memfd heap with no device.
-
-Two parts of the plan are not built. Each callback is answered at once, but
 HOMI runs its queue and admin operations, registration and the release of a
 client on the controller's thread (`cplane_serve_admin_main()`), which owns
-the admin queue. For HOMI, a callback that returns `-EINPROGRESS` will owe
-the base an answer, which the domain gives with `upcie_server_send()` or
-`upcie_server_done()` (proposed) from any thread, under the base's lock;
-while an answer is owed, `upcie_server_pollfds()` leaves that connection out
-and the base frees nothing of it, as HOMI does today with `conn->owed`. And
-a NIC domain needs to create a memory region on each mapping, through
-`registered` and `unregistering` callbacks (proposed) that run after the base
-maps and before it unmaps.
+the admin queue. So `handle`, `region_info`, `reset` and `release` may return
+`-EINPROGRESS`, and the domain answers later with `upcie_server_send()` or
+`upcie_server_done()` from any thread. The callbacks run under the base's
+lock, which those two take. While an answer is owed,
+`upcie_server_pollfds()` leaves that connection out and the base frees
+nothing of it, as HOMI does today with `conn->owed`; a pipe in the poll set
+wakes the loop when the answer has gone. `upcie_server_term()` waits for
+owed answers, so the domain's thread runs until it returns.
+
+`tests/test_upcie_server.c` runs the base against clients in another process
+on a memfd heap with no device, with a domain that defers an answer and a
+release to a thread of its own. `tests/test_upcie_server_nvme.c` serves an
+NVMe controller in the guests, under `uio_pci_generic` and under `vfio-pci`.
+
+One part of the plan is not built. A NIC domain needs to create a memory
+region on each mapping, through `registered` and `unregistering` callbacks
+(proposed) that run after the base maps and before it unmaps.
 
 The base is C only, and this plan has no Rust implementation of it.
 
@@ -659,8 +664,8 @@ different xNVMe releases work together until then.
 8. uPCIe: DMA memory with owners, tested on the `edu` device.
 9. uPCIe: the server base, with a minimal server under `tests/` whose domain
    echoes its payload, on memory from `dmamem_memfd`, so the base is tested
-   in uPCIe's CI without a device. The synchronous base and its test exist;
-   the answers owed from another thread do not. `upcie servers` is added, and tested
+   in uPCIe's CI without a device. The base and its test exist.
+   `upcie servers` is added, and tested
    against that server. The second program of the tutorial is added.
 10. xNVMe: HOMI rebuilt on the base. The registry is written, and the socket
     moves to `/run/upcie/`.

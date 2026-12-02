@@ -64,6 +64,7 @@ extern "C" {
 #include <sys/types.h>
 #include <sys/un.h>
 #include <poll.h>
+#include <pthread.h>
 #include <time.h>
 #include <unistd.h>
 
