@@ -689,6 +689,13 @@ No step above depends on a GPU server adopting the protocol.
 
 1. Do limits per uid on pinned memory belong in the base, which owns the
    registrations, or in each domain?
+2. When does the protocol need a model checker? Today it cannot deadlock by
+   construction: one command per connection waits for a reply, the server
+   never waits for a client, and a client handles notices while it waits.
+   ThreadSanitizer, in CI's concurrency job, covers the server base's threads.
+   A model, as in SPIN's Promela, earns its upkeep once the protocol has several
+   commands outstanding on a connection, commands from the server that want a
+   reply, or servers that are clients of other servers.
 
 ## 10. What was not verified
 
