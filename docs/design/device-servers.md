@@ -1,6 +1,7 @@
 # Device servers on a shared uPCIe layer
 
-Status: a plan. Of it, only the protocol of section 3 is implemented. Every name this plan introduces
+Status: a plan. Of it, the protocol of section 3 and the synchronous server
+base of section 4 are implemented. Every name this plan introduces
 is marked "(proposed)" where it first appears. Every other identifier was
 read in the code at these revisions: uPCIe `main` at 9f6780c and the branch
 `pci-dmamem` at 6e780f4, xNVMe `main` at e6b6b4ed3, urdma `main` at 2c60436,
@@ -288,62 +289,51 @@ memory was not tried.
 
 ## 4. The server base
 
-The server base, in `include/upcie/upcie_server.h` beside the helpers that
-exist, is library code. uPCIe ships no server program. Each server keeps its own `main()`, its
-threads and its systemd unit, and drives the base from its own loop. The base
-has no thread and no loop. It exposes the descriptors to poll and a step
-function that does not block:
+`struct upcie_server` in `include/upcie/upcie_server.h` is the server base. It
+is library code; uPCIe ships no server program. Each server keeps its own
+`main()`, its threads and its systemd unit, and drives the base from its own
+loop. The base has no thread and no loop. `upcie_server_listen()` opens the
+socket, `upcie_server_pollfds()` gives the descriptors to poll, and
+`upcie_server_step()` accepts a connection or reads and answers one message,
+without waiting for a client: a reply the client's socket cannot take ends
+the connection. `upcie_server_adopt()` takes a socket connected by other
+means.
 
-```c
-/* proposed */
-int upcie_server_listen(struct upcie_server *srv, const char *path);
-int upcie_server_pollfds(struct upcie_server *srv, struct pollfd *fds, int max);
-int upcie_server_step(struct upcie_server *srv, int fd, short revents);
-int upcie_server_send(struct upcie_server *srv, struct upcie_server_conn *conn,
-		      const void *msg, size_t nbytes, const int *fds, uint32_t nfds);
-int upcie_server_done(struct upcie_server *srv, struct upcie_server_conn *conn, int err);
-```
-
-`upcie_server_step()` accepts a connection or reads one message. It answers
-the protocol's operations itself and passes `UPCIE_IPC_OP_DOMAIN` to the
-domain. `upcie_server_notify()`, which exists, sends a notice.
-
-A server gives the base one domain:
-
-```c
-struct upcie_server_domain {                         /* proposed */
-	const char *name; /* "xnvme-homi 1", sent in reply to UPCIE_IPC_OP_VERSION */
-	int (*handle)(struct upcie_server_conn *conn, const void *msg, size_t nbytes,
-		      int *fds, uint32_t nfds);
-	int (*release)(struct upcie_server_conn *conn);
-	size_t (*status)(struct upcie_server *srv, void *buf, size_t nbytes);
-	int (*registered)(struct upcie_server_conn *conn, struct upcie_server_map *map);
-	int (*unregistering)(struct upcie_server_conn *conn, struct upcie_server_map *map);
-};
-```
-
-`release` runs before the base frees the memory of a client that
-disconnected or died, since a queue has to be deleted before the memory under
-it is unmapped. `xnvme_be_upcie_cplane_serve_conn_release()` keeps this order
-today. `status` fills the domain blob of the status. `registered`
-runs when the base has made a registration, and lets a NIC domain create a
-memory region on it; `unregistering` runs before the base removes it. Each
+The server fills in what it opened: the devices, with their status entries
+and `struct vfio_device_info`, the address space, the descriptor of the
+address space to pass to clients, the heap and its description, and two sets
+of callbacks. `struct upcie_server_aspace_ops` maps and unmaps memory passed
+in `UPCIE_IPC_OP_DMA_MAP`; the base checks the command, the overlap and the
+owner. `struct upcie_server_domain` holds the domain's name and its
+callbacks: `handle` for `UPCIE_IPC_OP_DOMAIN`, `region_info` and `reset` for
+the device messages, `release`, and `status` for the domain's blob. Each
 connection carries one pointer for the domain's state.
 
-Each callback but `status` may finish its work on another thread, since HOMI
-runs its queue and admin operations, registration and the release of a
-client on the controller's thread (`cplane_serve_admin_main()`), which owns the admin
-queue. A callback that returns `-EINPROGRESS` owes the base an answer. The
-domain answers a command of its own with `upcie_server_send()`, and finishes
-a step of the protocol's (a mapping, an unmapping or a release) with
-`upcie_server_done()`, after which the base sends the reply or frees the
-client's memory. When `registered` fails, with a negative value at once or
-through `upcie_server_done()`, the base removes the registration without
-calling `unregistering` and replies with that value. While an answer is owed
-on a connection, `upcie_server_pollfds()` leaves that connection out, and the
-base frees nothing of it, as HOMI does today with `conn->owed`.
-`upcie_server_send()` and `upcie_server_done()` may be called from any thread
-and take the base's lock.
+The base answers the other operations itself. It checks `dev_index`, refuses
+region information and reset to a client not attached to the device, and
+refuses reset while another client is attached. It keeps each client's heap
+allocations, mappings and reported mappings, and lists them in the status;
+when a status message cannot hold every mapping it lists part of them and
+sets `UPCIE_IPC_STATUS_FLAG_MAPS_CUT`.
+
+`release` runs before the base unmaps the memory of a client that
+disconnected or died and frees its heap allocations, since a queue has to be
+deleted before the memory under it is unmapped.
+`xnvme_be_upcie_cplane_serve_conn_release()` keeps this order today.
+`tests/test_upcie_server.c` runs the base against clients in another process
+on a memfd heap with no device.
+
+Two parts of the plan are not built. Each callback is answered at once, but
+HOMI runs its queue and admin operations, registration and the release of a
+client on the controller's thread (`cplane_serve_admin_main()`), which owns
+the admin queue. For HOMI, a callback that returns `-EINPROGRESS` will owe
+the base an answer, which the domain gives with `upcie_server_send()` or
+`upcie_server_done()` (proposed) from any thread, under the base's lock;
+while an answer is owed, `upcie_server_pollfds()` leaves that connection out
+and the base frees nothing of it, as HOMI does today with `conn->owed`. And
+a NIC domain needs to create a memory region on each mapping, through
+`registered` and `unregistering` callbacks (proposed) that run after the base
+maps and before it unmaps.
 
 The base is C only, and this plan has no Rust implementation of it.
 
@@ -669,7 +659,8 @@ different xNVMe releases work together until then.
 8. uPCIe: DMA memory with owners, tested on the `edu` device.
 9. uPCIe: the server base, with a minimal server under `tests/` whose domain
    echoes its payload, on memory from `dmamem_memfd`, so the base is tested
-   in uPCIe's CI without a device. `upcie servers` is added, and tested
+   in uPCIe's CI without a device. The synchronous base and its test exist;
+   the answers owed from another thread do not. `upcie servers` is added, and tested
    against that server. The second program of the tutorial is added.
 10. xNVMe: HOMI rebuilt on the base. The registry is written, and the socket
     moves to `/run/upcie/`.
@@ -691,8 +682,9 @@ No step above depends on a GPU server adopting the protocol.
 
 ## 10. What was not verified
 
-Of the plan, only the protocol of section 3 was built and run, by
-`tests/test_upcie_ipc.c` against a test server. No real server speaks it.
+Of the plan, only the protocol of section 3 and the synchronous server base
+of section 4 were built and run, by `tests/test_upcie_ipc.c` and
+`tests/test_upcie_server.c`, with no device. No real server uses them.
 
 The HOMI functions cited were read on xNVMe `main`. The division of HOMI's
 code into layer and domain was done by reading, not by moving code, and the
