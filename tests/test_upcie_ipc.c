@@ -1,0 +1,966 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Copyright (c) Simon Andreas Frimann Lund <os@safl.dk>
+
+/**
+ * Run the protocol of upcie_ipc.h against a server in another process
+ * ===================================================================
+ *
+ * The server is forked onto one end of a socketpair and serves the domain
+ * "upcie-test 1", whose messages it echoes, descriptors included. It presents
+ * one device, whose BAR0 is a memfd, and keeps the mappings of DMA_MAP. It
+ * runs in one of three modes: as a server of this version, as one that admits
+ * the client only as an observer, and as one of another major version. No
+ * device is needed.
+ */
+#define _GNU_SOURCE
+#include <upcie/upcie.h>
+#include <sys/wait.h>
+
+#define SERVER_MSG_NBYTES_MAX (16 * 1024)
+#define SERVER_FDS_MAX 4
+#define SERVER_PGSIZES 0x40201000ULL
+#define SERVER_BAR0_NBYTES (1024 * 1024)
+#define SERVER_DOMAIN "upcie-test 1"
+#define SERVER_BLOB "upcie-test blob"
+#define SERVER_MAPS_MAX 8
+#define REGION_INFO_NBYTES                                                                   \
+	(sizeof(struct vfio_region_info) + sizeof(struct vfio_region_info_cap_sparse_mmap) + \
+	 sizeof(struct vfio_region_sparse_mmap_area))
+#define DOMAIN_NOTICE_FIRST 'N'
+#define NOTICE_NBYTES 96
+#define DOMAIN_WRONG_MSG_ID 'W'
+
+enum serve_mode {
+	SERVE_CURRENT = 0,
+	SERVE_OBSERVER = 1,
+	SERVE_OTHER_VERSION = 2,
+};
+
+static int
+nfds_open(void)
+{
+	struct dirent *ent;
+	DIR *dir;
+	int count = 0;
+
+	dir = opendir("/proc/self/fd");
+	assert(dir);
+	while ((ent = readdir(dir))) {
+		if (ent->d_name[0] != '.') {
+			count++;
+		}
+	}
+	closedir(dir);
+
+	return count;
+}
+
+static int
+serve_status(uint8_t *buf, size_t buf_nbytes, const struct upcie_ipc_map_report *maps, int nmaps)
+{
+	struct upcie_ipc_status *status = (void *)(buf + sizeof(struct upcie_ipc_hdr));
+	struct upcie_ipc_status_dev *dev;
+	struct upcie_ipc_status_aspace *aspace;
+	struct upcie_ipc_status_map *heap;
+	struct upcie_ipc_status_client *client;
+	size_t avail = buf_nbytes - sizeof(struct upcie_ipc_hdr);
+	int err;
+
+	err = upcie_ipc_status_init(status, avail, 1, 1, 1 + nmaps, 1);
+	if (err) {
+		return err;
+	}
+	status->pid = getpid();
+
+	dev = upcie_ipc_status_entry(status, UPCIE_IPC_STATUS_PART_DEV, 0);
+	aspace = upcie_ipc_status_entry(status, UPCIE_IPC_STATUS_PART_ASPACE, 0);
+	heap = upcie_ipc_status_entry(status, UPCIE_IPC_STATUS_PART_MAP, 0);
+	client = upcie_ipc_status_entry(status, UPCIE_IPC_STATUS_PART_CLIENT, 0);
+	if (!dev || !aspace || !heap || !client) {
+		return -EPROTO;
+	}
+
+	snprintf(dev->bdf, sizeof(dev->bdf), "0000:00:00.0");
+	dev->vendor_id = 0x1234;
+	dev->device_id = 0x11e8;
+	dev->backend = UPCIE_IPC_BACKEND_VFIO_CDEV;
+	dev->iommu_group = -1;
+	dev->bars[0].nbytes = 1024 * 1024;
+	dev->bars[0].mapped = 1;
+
+	aspace->kind = UPCIE_IPC_ASPACE_KIND_IOMMUFD;
+	aspace->iova_policy = UPCIE_IPC_IOVA_POLICY_VA;
+	aspace->ndevs = 1;
+	aspace->heap_nbytes = 2 * 1024 * 1024;
+
+	heap->kind = UPCIE_IPC_MAP_KIND_HEAP;
+
+	client->id = 1;
+	for (int i = 0; i < nmaps; ++i) {
+		struct upcie_ipc_status_map *map =
+			upcie_ipc_status_entry(status, UPCIE_IPC_STATUS_PART_MAP, 1 + i);
+
+		map->iova = maps[i].iova;
+		map->nbytes = maps[i].nbytes;
+		map->kind = maps[i].kind;
+		map->client = client->id;
+		client->nmaps[maps[i].kind] += 1;
+		client->map_nbytes[maps[i].kind] += maps[i].nbytes;
+	}
+
+	if (status->nbytes + sizeof(SERVER_BLOB) > avail) {
+		return -EMSGSIZE;
+	}
+	memcpy((uint8_t *)status + status->nbytes, SERVER_BLOB, sizeof(SERVER_BLOB));
+	status->domain_nbytes = sizeof(SERVER_BLOB);
+
+	return sizeof(struct upcie_ipc_hdr) + status->nbytes + status->domain_nbytes;
+}
+
+static int
+serve_map_report(struct upcie_ipc_map_report *maps, int *nmaps,
+		 const struct upcie_ipc_map_report *rep)
+{
+	if (!rep->removed) {
+		if (*nmaps == SERVER_MAPS_MAX) {
+			return -ENOSPC;
+		}
+		maps[(*nmaps)++] = *rep;
+		return 0;
+	}
+	for (int i = 0; i < *nmaps; ++i) {
+		if ((maps[i].iova == rep->iova) && (maps[i].nbytes == rep->nbytes)) {
+			maps[i] = maps[--(*nmaps)];
+			return 0;
+		}
+	}
+
+	return -ENOENT;
+}
+
+static int
+serve_dma_map(struct upcie_ipc_dma_map *dma, int *ndma, struct upcie_ipc_dma_map *cmd,
+	      uint32_t nfds)
+{
+	if ((nfds != 1) || !cmd->size) {
+		return -EINVAL;
+	}
+	for (int i = 0; i < *ndma; ++i) {
+		if ((cmd->address < dma[i].address + dma[i].size) &&
+		    (dma[i].address < cmd->address + cmd->size)) {
+			return -EEXIST;
+		}
+	}
+	if (*ndma == SERVER_MAPS_MAX) {
+		return -ENOSPC;
+	}
+	cmd->desc_offset = 4096 * (uint64_t)(*ndma);
+	dma[(*ndma)++] = *cmd;
+
+	return 0;
+}
+
+static int
+serve_dma_unmap(struct upcie_ipc_dma_map *dma, int *ndma, const struct upcie_ipc_dma_unmap *cmd)
+{
+	for (int i = 0; i < *ndma; ++i) {
+		if ((dma[i].address == cmd->address) && (dma[i].size == cmd->size)) {
+			dma[i] = dma[--(*ndma)];
+			return 0;
+		}
+	}
+
+	return -ENOENT;
+}
+
+/**
+ * Fill the reply to DEVICE_GET_REGION_INFO for BAR0, with a sparse mmap
+ * capability of one area, and return its length
+ */
+static size_t
+serve_region_info(struct upcie_ipc_region_info *msg)
+{
+	struct vfio_region_info_cap_sparse_mmap *sparse = (void *)((uint8_t *)msg + sizeof(*msg));
+	uint32_t argsz = msg->info.argsz;
+
+	memset(&msg->info, 0, sizeof(msg->info));
+	msg->info.argsz = REGION_INFO_NBYTES;
+	msg->info.flags = VFIO_REGION_INFO_FLAG_READ | VFIO_REGION_INFO_FLAG_WRITE |
+			  VFIO_REGION_INFO_FLAG_MMAP | VFIO_REGION_INFO_FLAG_CAPS;
+	msg->info.index = VFIO_PCI_BAR0_REGION_INDEX;
+	msg->info.size = SERVER_BAR0_NBYTES;
+	if (argsz < REGION_INFO_NBYTES) {
+		return sizeof(*msg);
+	}
+
+	msg->info.cap_offset = sizeof(msg->info);
+	memset(sparse, 0, REGION_INFO_NBYTES - sizeof(msg->info));
+	sparse->header.id = VFIO_REGION_INFO_CAP_SPARSE_MMAP;
+	sparse->header.version = 1;
+	sparse->nr_areas = 1;
+	sparse->areas[0].offset = 0x2000;
+	sparse->areas[0].size = SERVER_BAR0_NBYTES - 0x2000;
+
+	return sizeof(msg->hdr) + REGION_INFO_NBYTES;
+}
+
+static void
+serve_reply(struct upcie_ipc_hdr *msg, const struct upcie_ipc_hdr *cmd, uint32_t nbytes, int err)
+{
+	if (err) {
+		upcie_server_reply_error(msg, cmd, err);
+	} else {
+		upcie_server_reply_init(msg, cmd, nbytes);
+	}
+}
+
+/**
+ * Answer commands until the client goes; never returns
+ */
+static void
+serve(int sock, enum serve_mode mode)
+{
+	static uint8_t buf[SERVER_MSG_NBYTES_MAX];
+	struct upcie_ipc_map_report maps[SERVER_MAPS_MAX];
+	struct upcie_ipc_dma_map dma[SERVER_MAPS_MAX];
+	uint32_t agreed = UPCIE_IPC_MSG_NBYTES_BASE, agreed_fds = UPCIE_IPC_FDS_BASE;
+	int version_done = 0, nmaps = 0, ndma = 0;
+	int bar0;
+
+	bar0 = memfd_create("upcie-test-bar0", MFD_CLOEXEC);
+	if ((bar0 < 0) || ftruncate(bar0, SERVER_BAR0_NBYTES)) {
+		_exit(1);
+	}
+
+	for (;;) {
+		struct upcie_ipc_hdr *msg = (void *)buf;
+		struct upcie_ipc_hdr req;
+		int fds[UPCIE_IPC_FDS_MAX];
+		uint32_t nfds = 0, reply_nfds = 0;
+		int err, close_after = 0, reply_bar0 = 0;
+
+		err = upcie_ipc_recv(sock, msg, agreed, fds, &nfds, 0);
+		if (err) {
+			_exit(err == -ENOTCONN ? 0 : 1);
+		}
+		req = *msg;
+
+		if (req.op == UPCIE_IPC_OP_VERSION) {
+			struct upcie_ipc_version *version = (void *)buf;
+
+			if (mode == SERVE_OTHER_VERSION) {
+				version->major = UPCIE_IPC_VERSION_MAJOR + 1;
+			}
+			err = upcie_server_version_reply(
+				version, SERVER_MSG_NBYTES_MAX, SERVER_FDS_MAX, SERVER_PGSIZES,
+				SERVER_DOMAIN,
+				(mode == SERVE_OBSERVER) ? UPCIE_IPC_VERSION_FLAG_OBSERVER : 0,
+				version, &agreed, &agreed_fds);
+			if (mode == SERVE_OTHER_VERSION) {
+				version->major = UPCIE_IPC_VERSION_MAJOR + 1;
+			}
+			version_done = !err;
+			close_after = (err == -EPROTONOSUPPORT);
+		} else if (!version_done) {
+			upcie_server_reply_error(msg, &req, -EPROTO);
+			close_after = 1;
+		} else if ((mode == SERVE_OBSERVER) && !upcie_ipc_op_observable(req.op)) {
+			upcie_server_reply_error(msg, &req, -EPERM);
+		} else if ((req.op != UPCIE_IPC_OP_STATUS) && (req.op != UPCIE_IPC_OP_DOMAIN) &&
+			   (req.op != UPCIE_IPC_OP_DMA_MAP) &&
+			   (req.op != UPCIE_IPC_OP_DMA_UNMAP) &&
+			   (req.op != UPCIE_IPC_OP_MAP_REPORT) && req.dev_index) {
+			upcie_server_reply_error(msg, &req, -ENODEV);
+		} else {
+			switch (req.op) {
+			case UPCIE_IPC_OP_DEVICE_GET_INFO: {
+				struct upcie_ipc_device_info *info = (void *)buf;
+
+				memset(&info->info, 0, sizeof(info->info));
+				info->info.argsz = sizeof(info->info);
+				info->info.flags = VFIO_DEVICE_FLAGS_PCI | VFIO_DEVICE_FLAGS_RESET;
+				info->info.num_regions = VFIO_PCI_NUM_REGIONS;
+				info->info.num_irqs = VFIO_PCI_NUM_IRQS;
+				upcie_server_reply_init(msg, &req, sizeof(*info));
+				break;
+			}
+
+			case UPCIE_IPC_OP_DEVICE_GET_REGION_INFO: {
+				struct upcie_ipc_region_info *ri = (void *)buf;
+				size_t n;
+
+				if (ri->info.index != VFIO_PCI_BAR0_REGION_INDEX) {
+					upcie_server_reply_error(msg, &req, -EINVAL);
+					break;
+				}
+				n = serve_region_info(ri);
+				reply_bar0 = (ri->info.cap_offset != 0);
+				upcie_server_reply_init(msg, &req, n);
+				break;
+			}
+
+			case UPCIE_IPC_OP_DEVICE_RESET:
+				upcie_server_reply_init(msg, &req, sizeof(*msg));
+				break;
+
+			case UPCIE_IPC_OP_DMA_MAP: {
+				struct upcie_ipc_dma_map *cmd = (void *)buf;
+
+				err = serve_dma_map(dma, &ndma, cmd, nfds);
+				serve_reply(msg, &req, sizeof(*cmd), err);
+				break;
+			}
+
+			case UPCIE_IPC_OP_DMA_UNMAP:
+				err = serve_dma_unmap(dma, &ndma, (void *)buf);
+				serve_reply(msg, &req, sizeof(*msg), err);
+				break;
+
+			case UPCIE_IPC_OP_MAP_REPORT:
+				err = serve_map_report(maps, &nmaps, (void *)buf);
+				serve_reply(msg, &req, sizeof(*msg), err);
+				break;
+
+			case UPCIE_IPC_OP_STATUS: {
+				int n = serve_status(buf, agreed, maps, nmaps);
+
+				serve_reply(msg, &req, (uint32_t)n, (n < 0) ? n : 0);
+				break;
+			}
+
+			case UPCIE_IPC_OP_DOMAIN: {
+				uint8_t first =
+					(req.nbytes > sizeof(*msg)) ? buf[sizeof(*msg)] : 0;
+
+				if (first == DOMAIN_NOTICE_FIRST) {
+					// Longer than the reply the client makes room for
+					uint8_t note[NOTICE_NBYTES] = {0};
+					struct upcie_ipc_hdr *notice = (void *)note;
+
+					notice->op = UPCIE_IPC_OP_DOMAIN;
+					notice->nbytes = sizeof(note);
+					if (upcie_server_notify(sock, notice)) {
+						_exit(1);
+					}
+				}
+				upcie_server_reply_init(msg, &req, req.nbytes);
+				if (first == DOMAIN_WRONG_MSG_ID) {
+					msg->msg_id += 1;
+				}
+				reply_nfds = nfds;
+				break;
+			}
+
+			default:
+				upcie_server_reply_error(msg, &req, -ENOSYS);
+				break;
+			}
+		}
+
+		if (reply_bar0) {
+			msg->nfds = 1;
+			err = upcie_ipc_send(sock, msg, &bar0, 0);
+		} else {
+			msg->nfds = reply_nfds;
+			err = upcie_ipc_send(sock, msg, reply_nfds ? fds : NULL, 0);
+		}
+		upcie_ipc_fds_close(fds, &nfds);
+		if (err) {
+			_exit(1);
+		}
+		if (close_after) {
+			_exit(0);
+		}
+	}
+}
+
+struct session {
+	int sock;
+	pid_t pid;
+};
+
+static void
+session_start(struct session *s, enum serve_mode mode)
+{
+	int sv[2];
+
+	assert(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv));
+
+	s->pid = fork();
+	assert(s->pid >= 0);
+	if (!s->pid) {
+		close(sv[0]);
+		serve(sv[1], mode);
+	}
+	close(sv[1]);
+	s->sock = sv[0];
+}
+
+static int
+session_open(struct session *s, struct upcie_ipc_conn *conn, enum serve_mode mode)
+{
+	int err;
+
+	session_start(s, mode);
+	err = upcie_ipc_conn_open_sock(conn, s->sock);
+	if (err) {
+		printf("# FAILED: upcie_ipc_conn_open_sock(); err(%d)\n", err);
+	}
+
+	return err;
+}
+
+static int
+session_end(struct session *s)
+{
+	int status = 0;
+
+	close(s->sock);
+	assert(waitpid(s->pid, &status, 0) == s->pid);
+
+	return (WIFEXITED(status) && !WEXITSTATUS(status)) ? 0 : -1;
+}
+
+static int
+test_version_agrees_on_the_smaller_limits(void)
+{
+	struct upcie_ipc_conn conn;
+	struct session s;
+
+	if (session_open(&s, &conn, SERVE_CURRENT)) {
+		return -1;
+	}
+	if ((conn.msg_nbytes_max != SERVER_MSG_NBYTES_MAX) || (conn.fds_max != SERVER_FDS_MAX) ||
+	    (conn.major != UPCIE_IPC_VERSION_MAJOR) || (conn.minor != UPCIE_IPC_VERSION_MINOR) ||
+	    (conn.pgsizes != SERVER_PGSIZES) || strcmp(conn.domain_name, SERVER_DOMAIN) ||
+	    conn.flags) {
+		printf("# FAILED: version gave max(%u) fds(%u) %u.%u pgsizes(0x%" PRIx64
+		       ") domain(%s) flags(0x%x)\n",
+		       conn.msg_nbytes_max, conn.fds_max, conn.major, conn.minor, conn.pgsizes,
+		       conn.domain_name, conn.flags);
+		return -1;
+	}
+
+	return session_end(&s);
+}
+
+static int
+test_another_major_version_is_refused(void)
+{
+	struct upcie_ipc_conn conn;
+	struct session s;
+	int err;
+
+	session_start(&s, SERVE_OTHER_VERSION);
+
+	err = upcie_ipc_conn_open_sock(&conn, s.sock);
+	if ((err != -EPROTONOSUPPORT) || (conn.major != UPCIE_IPC_VERSION_MAJOR + 1)) {
+		printf("# FAILED: version to another major; err(%d) major(%u)\n", err, conn.major);
+		return -1;
+	}
+
+	return session_end(&s);
+}
+
+static int
+test_command_before_version_is_refused(void)
+{
+	struct upcie_ipc_hdr msg = {.op = UPCIE_IPC_OP_STATUS, .nbytes = sizeof(msg)};
+	struct upcie_ipc_conn conn = {.msg_nbytes_max = UPCIE_IPC_MSG_NBYTES_BASE,
+				      .fds_max = UPCIE_IPC_FDS_BASE,
+				      .msg_id_next = 1};
+	struct session s;
+	int err;
+
+	session_start(&s, SERVE_CURRENT);
+	conn.sock = s.sock;
+
+	err = upcie_ipc_conn_request(&conn, &msg, sizeof(msg), NULL, 0, NULL, NULL);
+	if (err != -EPROTO) {
+		printf("# FAILED: a command before version; err(%d)\n", err);
+		return -1;
+	}
+
+	return session_end(&s);
+}
+
+static int
+test_status_lists_reported_mappings(void)
+{
+	static uint8_t buf[UPCIE_IPC_MSG_NBYTES_MAX];
+	struct upcie_ipc_map_report rep = {.kind = UPCIE_IPC_MAP_KIND_HOST};
+	struct upcie_ipc_status *status = NULL;
+	struct upcie_ipc_status_dev *dev;
+	struct upcie_ipc_status_client *client;
+	struct upcie_ipc_status_map *map;
+	struct upcie_ipc_conn conn;
+	size_t status_nbytes = 0;
+	struct session s;
+	int err;
+
+	if (session_open(&s, &conn, SERVE_CURRENT)) {
+		return -1;
+	}
+
+	for (int i = 0; i < 2; ++i) {
+		rep.iova = 0x100000000ULL + i * 0x200000ULL;
+		rep.nbytes = 0x200000ULL;
+		err = upcie_ipc_conn_map_report(&conn, &rep);
+		if (err) {
+			printf("# FAILED: upcie_ipc_conn_map_report(); err(%d)\n", err);
+			return -1;
+		}
+	}
+	rep.iova = 0x100000000ULL;
+	rep.removed = 1;
+	err = upcie_ipc_conn_map_report(&conn, &rep);
+	if (err) {
+		printf("# FAILED: upcie_ipc_conn_map_report(removed); err(%d)\n", err);
+		return -1;
+	}
+	err = upcie_ipc_conn_map_report(&conn, &rep);
+	if (err != -ENOENT) {
+		printf("# FAILED: removing a mapping twice; err(%d)\n", err);
+		return -1;
+	}
+
+	err = upcie_ipc_conn_status(&conn, buf, sizeof(buf), &status, &status_nbytes);
+	if (err) {
+		printf("# FAILED: upcie_ipc_conn_status(); err(%d)\n", err);
+		return -1;
+	}
+	if ((status->ndevs != 1) || (status->naspaces != 1) || (status->nmaps != 2) ||
+	    (status->nclients != 1) || (status->pid != s.pid)) {
+		printf("# FAILED: status has ndevs(%u) naspaces(%u) nmaps(%u) nclients(%u) "
+		       "pid(%d)\n",
+		       status->ndevs, status->naspaces, status->nmaps, status->nclients,
+		       status->pid);
+		return -1;
+	}
+
+	dev = upcie_ipc_status_entry(status, UPCIE_IPC_STATUS_PART_DEV, 0);
+	map = upcie_ipc_status_entry(status, UPCIE_IPC_STATUS_PART_MAP, 1);
+	client = upcie_ipc_status_entry(status, UPCIE_IPC_STATUS_PART_CLIENT, 0);
+	if (strcmp(dev->bdf, "0000:00:00.0") || (dev->device_id != 0x11e8) ||
+	    (map->kind != UPCIE_IPC_MAP_KIND_HOST) || (map->iova != 0x100200000ULL) ||
+	    (map->client != client->id) || (client->nmaps[UPCIE_IPC_MAP_KIND_HOST] != 1) ||
+	    (client->map_nbytes[UPCIE_IPC_MAP_KIND_HOST] != 0x200000ULL)) {
+		printf("# FAILED: status entries do not match what was reported\n");
+		return -1;
+	}
+	if (upcie_ipc_status_entry(status, UPCIE_IPC_STATUS_PART_MAP, 2)) {
+		printf("# FAILED: an entry past nmaps\n");
+		return -1;
+	}
+	if ((status->domain_nbytes != sizeof(SERVER_BLOB)) ||
+	    memcmp((uint8_t *)status + status->nbytes, SERVER_BLOB, sizeof(SERVER_BLOB))) {
+		printf("# FAILED: the domain blob did not follow the entries\n");
+		return -1;
+	}
+
+	upcie_ipc_conn_close(&conn);
+	s.sock = -1;
+	return session_end(&s);
+}
+
+static int
+test_domain_echoes_long_messages_and_fds(void)
+{
+	static uint8_t buf[UPCIE_IPC_MSG_NBYTES_MAX];
+	const size_t nbytes = 8000;
+	struct upcie_ipc_hdr *msg = (void *)buf;
+	int pipefd[2], fds[UPCIE_IPC_FDS_MAX];
+	struct upcie_ipc_conn conn;
+	uint32_t nfds = 0;
+	struct session s;
+	char c = 0;
+	int err;
+
+	if (session_open(&s, &conn, SERVE_CURRENT)) {
+		return -1;
+	}
+	assert(!pipe(pipefd));
+
+	memset(buf, 0, sizeof(buf));
+	msg->op = UPCIE_IPC_OP_DOMAIN;
+	msg->nbytes = nbytes;
+	for (size_t i = sizeof(*msg); i < nbytes; ++i) {
+		buf[i] = (uint8_t)(i * 7);
+	}
+
+	err = upcie_ipc_conn_request(&conn, msg, sizeof(buf), &pipefd[1], 1, fds, &nfds);
+	if (err || (msg->nbytes != nbytes) || (nfds != 1)) {
+		printf("# FAILED: domain echo; err(%d) nbytes(%u) nfds(%u)\n", err, msg->nbytes,
+		       nfds);
+		return -1;
+	}
+	for (size_t i = sizeof(*msg); i < nbytes; ++i) {
+		if (buf[i] != (uint8_t)(i * 7)) {
+			printf("# FAILED: domain echo differs at byte %zu\n", i);
+			return -1;
+		}
+	}
+	if ((write(fds[0], "x", 1) != 1) || (read(pipefd[0], &c, 1) != 1) || (c != 'x')) {
+		printf("# FAILED: the echoed descriptor is not the pipe that was sent\n");
+		return -1;
+	}
+	upcie_ipc_fds_close(fds, &nfds);
+	close(pipefd[0]);
+	close(pipefd[1]);
+
+	memset(msg, 0, sizeof(*msg));
+	msg->op = UPCIE_IPC_OP_DOMAIN;
+	msg->nbytes = conn.msg_nbytes_max + 1;
+	err = upcie_ipc_conn_request(&conn, msg, sizeof(buf), NULL, 0, NULL, NULL);
+	if (err != -EMSGSIZE) {
+		printf("# FAILED: a command longer than agreed; err(%d)\n", err);
+		return -1;
+	}
+	msg->nbytes = sizeof(*msg);
+	err = upcie_ipc_conn_request(&conn, msg, sizeof(buf), fds, SERVER_FDS_MAX + 1, NULL, NULL);
+	if (err != -EMSGSIZE) {
+		printf("# FAILED: more descriptors than agreed; err(%d)\n", err);
+		return -1;
+	}
+
+	return session_end(&s);
+}
+
+static int
+test_reply_to_another_command_is_refused(void)
+{
+	uint8_t buf[sizeof(struct upcie_ipc_hdr) + 8] = {0};
+	struct upcie_ipc_hdr *msg = (void *)buf;
+	struct upcie_ipc_conn conn;
+	struct session s;
+	int err;
+
+	if (session_open(&s, &conn, SERVE_CURRENT)) {
+		return -1;
+	}
+
+	msg->op = UPCIE_IPC_OP_DOMAIN;
+	msg->nbytes = sizeof(buf);
+	buf[sizeof(*msg)] = DOMAIN_WRONG_MSG_ID;
+	err = upcie_ipc_conn_request(&conn, msg, sizeof(buf), NULL, 0, NULL, NULL);
+	if (err != -EPROTO) {
+		printf("# FAILED: a reply with another msg_id; err(%d)\n", err);
+		return -1;
+	}
+
+	return session_end(&s);
+}
+
+struct notices {
+	int count;
+	uint32_t flags;
+	uint32_t msg_id;
+	uint32_t nbytes;
+};
+
+static void
+notice_count(void *arg, const struct upcie_ipc_hdr *msg)
+{
+	struct notices *n = arg;
+
+	n->count += 1;
+	n->flags = msg->flags;
+	n->msg_id = msg->msg_id;
+	n->nbytes = msg->nbytes;
+}
+
+static int
+test_notice_arrives_before_the_reply(void)
+{
+	uint8_t buf[sizeof(struct upcie_ipc_hdr) + 8] = {0};
+	struct upcie_ipc_hdr *msg = (void *)buf;
+	struct upcie_ipc_conn conn;
+	struct notices n = {0};
+	struct session s;
+	int err;
+
+	if (session_open(&s, &conn, SERVE_CURRENT)) {
+		return -1;
+	}
+	conn.notice = notice_count;
+	conn.notice_arg = &n;
+
+	msg->op = UPCIE_IPC_OP_DOMAIN;
+	msg->nbytes = sizeof(buf);
+	buf[sizeof(*msg)] = DOMAIN_NOTICE_FIRST;
+	err = upcie_ipc_conn_request(&conn, msg, sizeof(buf), NULL, 0, NULL, NULL);
+	if (err || (n.count != 1) ||
+	    (n.flags != (UPCIE_IPC_HDR_TYPE_COMMAND | UPCIE_IPC_HDR_FLAG_NO_REPLY)) || n.msg_id ||
+	    (n.nbytes != NOTICE_NBYTES) || (msg->flags != UPCIE_IPC_HDR_TYPE_REPLY)) {
+		printf("# FAILED: notice; err(%d) count(%d) flags(0x%x) msg_id(%u) nbytes(%u)\n",
+		       err, n.count, n.flags, n.msg_id, n.nbytes);
+		return -1;
+	}
+
+	return session_end(&s);
+}
+
+static int
+test_observer_reads_and_changes_nothing(void)
+{
+	static uint8_t buf[UPCIE_IPC_MSG_NBYTES_MAX];
+	struct upcie_ipc_heap_alloc alloc = {
+		.hdr = {.op = UPCIE_IPC_OP_HEAP_ALLOC, .nbytes = sizeof(alloc)},
+		.nbytes = 4096,
+	};
+	struct upcie_ipc_status *status = NULL;
+	struct upcie_ipc_conn conn;
+	size_t status_nbytes = 0;
+	struct session s;
+	int err;
+
+	if (session_open(&s, &conn, SERVE_OBSERVER)) {
+		return -1;
+	}
+	if (!(conn.flags & UPCIE_IPC_VERSION_FLAG_OBSERVER)) {
+		printf("# FAILED: version did not say observer; flags(0x%x)\n", conn.flags);
+		return -1;
+	}
+
+	err = upcie_ipc_conn_request(&conn, &alloc.hdr, sizeof(alloc), NULL, 0, NULL, NULL);
+	if (err != -EPERM) {
+		printf("# FAILED: an observer allocated; err(%d)\n", err);
+		return -1;
+	}
+	err = upcie_ipc_conn_status(&conn, buf, sizeof(buf), &status, &status_nbytes);
+	if (err) {
+		printf("# FAILED: an observer read no status; err(%d)\n", err);
+		return -1;
+	}
+
+	return session_end(&s);
+}
+
+static int
+test_device_info_and_unknown_device(void)
+{
+	struct vfio_device_info info = {0};
+	struct upcie_ipc_conn conn;
+	struct session s;
+	int err;
+
+	if (session_open(&s, &conn, SERVE_CURRENT)) {
+		return -1;
+	}
+
+	err = upcie_ipc_conn_device_info(&conn, 0, &info);
+	if (err || (info.num_regions != VFIO_PCI_NUM_REGIONS) ||
+	    (info.num_irqs != VFIO_PCI_NUM_IRQS) || !(info.flags & VFIO_DEVICE_FLAGS_PCI)) {
+		printf("# FAILED: device info; err(%d) regions(%u) irqs(%u) flags(0x%x)\n", err,
+		       info.num_regions, info.num_irqs, info.flags);
+		return -1;
+	}
+	err = upcie_ipc_conn_device_info(&conn, 1, &info);
+	if (err != -ENODEV) {
+		printf("# FAILED: info of a device the server lacks; err(%d)\n", err);
+		return -1;
+	}
+	err = upcie_ipc_conn_device_reset(&conn, 0);
+	if (err) {
+		printf("# FAILED: reset; err(%d)\n", err);
+		return -1;
+	}
+
+	return session_end(&s);
+}
+
+/**
+ * Region information that does not fit says how much room it needs; asked
+ * again with that room, it carries the sparse mmap capability and the BAR's
+ * descriptor
+ */
+static int
+test_region_info_grows_to_argsz(void)
+{
+	uint8_t buf[REGION_INFO_NBYTES] = {0};
+	struct vfio_region_info *info = (void *)buf;
+	struct vfio_region_info_cap_sparse_mmap *sparse;
+	struct upcie_ipc_conn conn;
+	struct session s;
+	struct stat st;
+	int err, fd;
+
+	if (session_open(&s, &conn, SERVE_CURRENT)) {
+		return -1;
+	}
+
+	err = upcie_ipc_conn_region_info(&conn, 0, VFIO_PCI_BAR0_REGION_INDEX, info, sizeof(*info),
+					 &fd);
+	if ((err != -ENOSPC) || (info->argsz != REGION_INFO_NBYTES) || (fd != -1)) {
+		printf("# FAILED: short region info; err(%d) argsz(%u) fd(%d)\n", err, info->argsz,
+		       fd);
+		return -1;
+	}
+
+	err = upcie_ipc_conn_region_info(&conn, 0, VFIO_PCI_BAR0_REGION_INDEX, info, info->argsz,
+					 &fd);
+	if (err || (fd < 0) || !(info->flags & VFIO_REGION_INFO_FLAG_MMAP) ||
+	    (info->size != SERVER_BAR0_NBYTES) || (info->cap_offset != sizeof(*info))) {
+		printf("# FAILED: region info; err(%d) fd(%d) flags(0x%x) cap_offset(%u)\n", err,
+		       fd, info->flags, info->cap_offset);
+		return -1;
+	}
+	sparse = (void *)(buf + info->cap_offset);
+	if ((sparse->header.id != VFIO_REGION_INFO_CAP_SPARSE_MMAP) || (sparse->nr_areas != 1) ||
+	    (sparse->areas[0].offset != 0x2000)) {
+		printf("# FAILED: the sparse mmap capability did not arrive\n");
+		return -1;
+	}
+	if (fstat(fd, &st) || (st.st_size != SERVER_BAR0_NBYTES)) {
+		printf("# FAILED: the descriptor is not the BAR\n");
+		return -1;
+	}
+	close(fd);
+
+	return session_end(&s);
+}
+
+/**
+ * DMA_MAP refuses a range that overlaps a mapping, and DMA_UNMAP removes only
+ * a mapping named by its exact address and size
+ */
+static int
+test_dma_map_overlap_and_exact_unmap(void)
+{
+	struct upcie_ipc_dma_map map = {
+		.flags = UPCIE_IPC_DMA_MAP_FLAG_READ | UPCIE_IPC_DMA_MAP_FLAG_WRITE,
+		.address = 0x200000,
+		.size = 0x200000,
+		.page_size = 4096,
+	};
+	struct upcie_ipc_conn conn;
+	struct session s;
+	int err, memfd;
+
+	if (session_open(&s, &conn, SERVE_CURRENT)) {
+		return -1;
+	}
+	memfd = memfd_create("upcie-test-dma", MFD_CLOEXEC);
+	assert((memfd >= 0) && !ftruncate(memfd, 0x400000));
+
+	err = upcie_ipc_conn_dma_map(&conn, &map, memfd);
+	if (err) {
+		printf("# FAILED: dma map; err(%d)\n", err);
+		return -1;
+	}
+	map.address = 0x300000;
+	err = upcie_ipc_conn_dma_map(&conn, &map, memfd);
+	if (err != -EEXIST) {
+		printf("# FAILED: an overlapping dma map; err(%d)\n", err);
+		return -1;
+	}
+	err = upcie_ipc_conn_dma_unmap(&conn, 0x200000, 0x100000);
+	if (err != -ENOENT) {
+		printf("# FAILED: unmap of part of a mapping; err(%d)\n", err);
+		return -1;
+	}
+	err = upcie_ipc_conn_dma_unmap(&conn, 0x200000, 0x200000);
+	if (err) {
+		printf("# FAILED: unmap; err(%d)\n", err);
+		return -1;
+	}
+	err = upcie_ipc_conn_dma_map(&conn, &map, memfd);
+	if (err) {
+		printf("# FAILED: dma map after the unmap; err(%d)\n", err);
+		return -1;
+	}
+	close(memfd);
+
+	return session_end(&s);
+}
+
+/**
+ * A status from a later version, with every entry and the header 8 bytes
+ * longer, reads by the lengths it gives; one with a shorter entry is refused
+ */
+static int
+test_status_of_another_version(void)
+{
+	static uint8_t buf[4096];
+	struct upcie_ipc_status *status = (void *)buf;
+	struct upcie_ipc_status_map *map;
+	size_t nbytes;
+
+	memset(buf, 0, sizeof(buf));
+	status->hdr_nbytes = sizeof(*status) + 8;
+	status->dev_nbytes = sizeof(struct upcie_ipc_status_dev) + 8;
+	status->aspace_nbytes = sizeof(struct upcie_ipc_status_aspace) + 8;
+	status->map_nbytes = sizeof(struct upcie_ipc_status_map) + 8;
+	status->client_nbytes = sizeof(struct upcie_ipc_status_client) + 8;
+	status->ndevs = 1;
+	status->naspaces = 1;
+	status->nmaps = 2;
+	status->nclients = 1;
+	status->nbytes = status->hdr_nbytes + status->dev_nbytes + status->aspace_nbytes +
+			 2 * status->map_nbytes + status->client_nbytes;
+	nbytes = status->nbytes;
+
+	map = (void *)(buf + status->hdr_nbytes + status->dev_nbytes + status->aspace_nbytes +
+		       status->map_nbytes);
+	map->iova = 0xfeed000;
+
+	if (upcie_ipc_status_check(status, nbytes)) {
+		printf("# FAILED: a status with longer entries was refused\n");
+		return -1;
+	}
+	map = upcie_ipc_status_entry(status, UPCIE_IPC_STATUS_PART_MAP, 1);
+	if (map->iova != 0xfeed000) {
+		printf("# FAILED: the second mapping read 0x%" PRIx64 "\n", map->iova);
+		return -1;
+	}
+	if (!upcie_ipc_status_check(status, nbytes - 1)) {
+		printf("# FAILED: a status cut short was accepted\n");
+		return -1;
+	}
+	status->map_nbytes = sizeof(struct upcie_ipc_status_map) - 8;
+	if (!upcie_ipc_status_check(status, nbytes)) {
+		printf("# FAILED: a status with shorter entries was accepted\n");
+		return -1;
+	}
+
+	return 0;
+}
+
+int
+main(void)
+{
+	struct {
+		const char *name;
+		int (*fn)(void);
+	} tests[] = {
+		{"version_agrees_on_the_smaller_limits",
+		 test_version_agrees_on_the_smaller_limits},
+		{"another_major_version_is_refused", test_another_major_version_is_refused},
+		{"command_before_version_is_refused", test_command_before_version_is_refused},
+		{"status_lists_reported_mappings", test_status_lists_reported_mappings},
+		{"domain_echoes_long_messages_and_fds", test_domain_echoes_long_messages_and_fds},
+		{"reply_to_another_command_is_refused", test_reply_to_another_command_is_refused},
+		{"notice_arrives_before_the_reply", test_notice_arrives_before_the_reply},
+		{"observer_reads_and_changes_nothing", test_observer_reads_and_changes_nothing},
+		{"device_info_and_unknown_device", test_device_info_and_unknown_device},
+		{"region_info_grows_to_argsz", test_region_info_grows_to_argsz},
+		{"dma_map_overlap_and_exact_unmap", test_dma_map_overlap_and_exact_unmap},
+		{"status_of_another_version", test_status_of_another_version},
+	};
+	int nfailed = 0;
+
+	for (size_t i = 0; i < sizeof(tests) / sizeof(*tests); ++i) {
+		int before = nfds_open();
+		int err = tests[i].fn();
+		int after = nfds_open();
+
+		if (!err && (after != before)) {
+			printf("# FAILED: %d descriptors open before, %d after\n", before, after);
+			err = -1;
+		}
+		printf("%s - %s\n", err ? "not ok" : "ok", tests[i].name);
+		nfailed += err ? 1 : 0;
+	}
+
+	return nfailed ? 1 : 0;
+}

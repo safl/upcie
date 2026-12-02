@@ -62,6 +62,7 @@ extern "C" {
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 // Linux UAPI
@@ -103,6 +104,8 @@ extern "C" {
 #include <upcie/dmamem_vaddr.h>
 #include <upcie/dmamem_hostmem.h>
 #include <upcie/dmamem_heap.h>
+#include <upcie/upcie_ipc.h>
+#include <upcie/upcie_server.h>
 
 // uPCIe NVMe libraries
 #ifdef _UPCIE_WITH_NVME
