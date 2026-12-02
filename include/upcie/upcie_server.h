@@ -5,7 +5,10 @@
  * The server's end of the protocol of upcie_ipc.h
  *
  * Helpers for answering clients: who is connected, the reply to
- * UPCIE_IPC_OP_VERSION, replies and failures, and notices.
+ * UPCIE_IPC_OP_VERSION, replies and failures, and notices. On them, the
+ * server base, struct upcie_server, answers the protocol's operations for a
+ * server, keeps what each client holds and releases it when the client goes,
+ * and hands the rest to the server's domain.
  *
  * @file upcie_server.h
  * @version 0.13.0
@@ -163,6 +166,929 @@ upcie_server_notify(int sock, struct upcie_ipc_hdr *msg)
 	msg->nfds = 0;
 
 	return upcie_ipc_send(sock, msg, NULL, MSG_DONTWAIT);
+}
+
+#define UPCIE_SERVER_CONNS_MAX 64  ///< Connections a server holds at once, observers included
+#define UPCIE_SERVER_DEVS_MAX 64   ///< Devices a server serves, a bit each in a client's devs
+#define UPCIE_SERVER_MAPS_MAX 1024 ///< Mappings and heap allocations, of all clients
+
+/**
+ * What a server makes of a connecting peer
+ */
+enum upcie_server_admit {
+	UPCIE_SERVER_ADMIT_REFUSE = 0,   ///< Close the connection
+	UPCIE_SERVER_ADMIT_FULL = 1,     ///< A client
+	UPCIE_SERVER_ADMIT_OBSERVER = 2, ///< An observer; see upcie_ipc_op_observable()
+};
+
+/**
+ * A connection of the server base
+ */
+struct upcie_server_conn {
+	int sock;                ///< -1 when the slot is free
+	uint32_t id;             ///< The client's id in the status, from 1
+	struct ucred cred;       ///< From SO_PEERCRED at connect
+	char comm[16];           ///< The peer's command name at connect
+	uint64_t connected_s;    ///< When it connected, in seconds since the epoch
+	uint64_t devs;           ///< The devices it attached to, a bit per device index
+	uint32_t msg_nbytes_max; ///< Agreed in UPCIE_IPC_OP_VERSION
+	uint32_t fds_max;        ///< Agreed in UPCIE_IPC_OP_VERSION
+	int observer;            ///< Admitted as an observer
+	int version_done;        ///< UPCIE_IPC_OP_VERSION succeeded
+	void *domain; ///< The domain's state for the connection; the base does not touch it
+};
+
+/**
+ * A mapping or a heap allocation the base keeps for a client
+ */
+struct upcie_server_map {
+	struct upcie_ipc_status_map status; ///< As the status lists it
+	uint64_t heap_offset;               ///< UPCIE_IPC_MAP_KIND_HEAP: offset in the heap
+	int reported;                       ///< Made by the client, from UPCIE_IPC_OP_MAP_REPORT
+	int used;                           ///< 0 when the slot is free
+};
+
+/**
+ * A device the server serves, as the server opened it
+ */
+struct upcie_server_dev {
+	struct upcie_ipc_status_dev status; ///< As the status lists it
+	struct vfio_device_info info;       ///< The reply to UPCIE_IPC_OP_DEVICE_GET_INFO
+};
+
+/**
+ * How the server maps memory passed in UPCIE_IPC_OP_DMA_MAP
+ *
+ * The base checks the command, the overlap and the ownership; these map and
+ * unmap. The base closes the descriptor after dma_map returns, so a mapping
+ * has to hold the memory by other means, as IOMMU_IOAS_MAP_FILE does.
+ */
+struct upcie_server_aspace_ops {
+	/**
+	 * Map fd as cmd says; set *iova unless the address space takes
+	 * UPCIE_IPC_IOVA_POLICY_VA, and *desc_offset; return 0 or a negative
+	 * errno, -ERANGE for an IOVA the address space does not allow
+	 */
+	int (*dma_map)(void *arg, int fd, const struct upcie_ipc_dma_map *cmd, uint64_t *iova,
+		       uint64_t *desc_offset);
+	int (*dma_unmap)(void *arg, uint64_t iova, uint64_t size); ///< Remove what dma_map made
+	void *arg;                                                 ///< Passed to both
+};
+
+/**
+ * The server's domain, which the base hands what is not the protocol's
+ */
+struct upcie_server_domain {
+	const char *name; ///< As in "xnvme-homi 1", sent in reply to UPCIE_IPC_OP_VERSION
+	void *arg;        ///< Passed to every callback
+
+	/**
+	 * Answer UPCIE_IPC_OP_DOMAIN: msg holds the command, buf_nbytes long;
+	 * write the reply's payload after the header and return the reply's
+	 * nbytes, or a negative errno. Keep a received descriptor by setting
+	 * its slot in fds to -1; the base closes the rest. Descriptors put in
+	 * reply_fds are sent and not closed
+	 */
+	int (*handle)(void *arg, struct upcie_server_conn *conn, struct upcie_ipc_hdr *msg,
+		      size_t buf_nbytes, int *fds, uint32_t nfds, int *reply_fds,
+		      uint32_t *reply_nfds);
+
+	/**
+	 * Fill a region's information, info_nbytes of room, as
+	 * VFIO_DEVICE_GET_REGION_INFO; return the bytes of info filled, or a
+	 * negative errno; set *fd to the region's descriptor, which is sent
+	 * and not closed, or -1
+	 */
+	int (*region_info)(void *arg, uint32_t dev_index, struct vfio_region_info *info,
+			   size_t info_nbytes, int *fd);
+
+	int (*reset)(void *arg, uint32_t dev_index); ///< Reset a device; 0 or a negative errno
+
+	/**
+	 * Called when a client goes, before the base removes its mappings and
+	 * frees its heap memory, so the domain can stop the device using them
+	 */
+	void (*release)(void *arg, struct upcie_server_conn *conn);
+
+	/**
+	 * Write the domain's blob of the status, nbytes of room; return its
+	 * bytes, or a negative errno
+	 */
+	int (*status)(void *arg, void *buf, size_t nbytes);
+};
+
+/**
+ * The server base: connections, admission, the protocol's operations, status
+ *
+ * The base has no thread and no loop. A server polls the descriptors
+ * upcie_server_pollfds() gives and calls upcie_server_step() with each that
+ * is ready. It answers each command before it reads the next and never waits
+ * for a client: a reply that the client's socket cannot take ends the
+ * connection.
+ *
+ * The server sets ndevs and devs, the address space in aspace, aspace_fd,
+ * heap, heap_desc_offset, ops, domain and admit, after
+ * upcie_server_init() and before the first step.
+ */
+struct upcie_server {
+	int sock;                ///< The listening socket, -1 when there is none
+	char path[108];          ///< Where it listens
+	uint32_t msg_nbytes_max; ///< The longest message the server accepts, at most
+				 ///< UPCIE_IPC_MSG_NBYTES_MAX
+	uint32_t fds_max;        ///< The most descriptors per message it accepts, at most
+				 ///< UPCIE_IPC_FDS_MAX
+	uint64_t pgsizes;        ///< The IOMMU page sizes, a bit per size, 0 without one
+	uint64_t started_s;      ///< When upcie_server_init() ran
+	uint32_t client_id_next;
+
+	struct upcie_server_dev devs[UPCIE_SERVER_DEVS_MAX];
+	uint32_t ndevs;
+
+	struct upcie_ipc_status_aspace
+		aspace;            ///< kind, iova_policy, ioas_id; the base counts the rest
+	int aspace_fd;             ///< Passed in ATTACH to clients when >= 0
+	struct dmamem_heap *heap;  ///< Shared with clients, NULL for none
+	uint64_t heap_desc_offset; ///< The heap's description, in the heap
+	struct upcie_server_aspace_ops ops; ///< NULL dma_map refuses UPCIE_IPC_OP_DMA_MAP
+	struct upcie_server_domain domain;
+
+	/**
+	 * Decide what a peer is, from its credentials; NULL admits the
+	 * server's own uid as a client and refuses every other
+	 */
+	enum upcie_server_admit (*admit)(void *arg, const struct ucred *cred);
+	void *admit_arg; ///< Passed to admit
+
+	struct upcie_server_conn conns[UPCIE_SERVER_CONNS_MAX];
+	struct upcie_server_map maps[UPCIE_SERVER_MAPS_MAX];
+	uint8_t buf[UPCIE_IPC_MSG_NBYTES_MAX];
+};
+
+/**
+ * Initialize a server base with no devices, no heap, no domain and no socket
+ */
+static inline void
+upcie_server_init(struct upcie_server *srv)
+{
+	memset(srv, 0, sizeof(*srv));
+	srv->sock = -1;
+	srv->aspace_fd = -1;
+	srv->msg_nbytes_max = UPCIE_IPC_MSG_NBYTES_MAX;
+	srv->fds_max = UPCIE_IPC_FDS_MAX;
+	srv->started_s = (uint64_t)time(NULL);
+	srv->client_id_next = 1;
+	srv->aspace.kind = UPCIE_IPC_ASPACE_KIND_NONE;
+	srv->aspace.iova_policy = UPCIE_IPC_IOVA_POLICY_PHYS;
+	for (int i = 0; i < UPCIE_SERVER_CONNS_MAX; ++i) {
+		srv->conns[i].sock = -1;
+	}
+}
+
+static inline struct upcie_server_map *
+upcie_server_map_add(struct upcie_server *srv, const struct upcie_server_conn *conn, uint8_t kind,
+		     uint64_t iova, uint64_t nbytes)
+{
+	for (int i = 0; i < UPCIE_SERVER_MAPS_MAX; ++i) {
+		struct upcie_server_map *map = &srv->maps[i];
+
+		if (map->used) {
+			continue;
+		}
+		memset(map, 0, sizeof(*map));
+		map->used = 1;
+		map->status.client = conn->id;
+		map->status.kind = kind;
+		map->status.iova = iova;
+		map->status.nbytes = nbytes;
+
+		return map;
+	}
+
+	return NULL;
+}
+
+static inline struct upcie_server_map *
+upcie_server_map_find(struct upcie_server *srv, const struct upcie_server_conn *conn, uint8_t kind,
+		      uint64_t iova, uint64_t nbytes)
+{
+	for (int i = 0; i < UPCIE_SERVER_MAPS_MAX; ++i) {
+		struct upcie_server_map *map = &srv->maps[i];
+
+		if (map->used && (map->status.client == conn->id) && (map->status.kind == kind) &&
+		    (map->status.iova == iova) && (map->status.nbytes == nbytes)) {
+			return map;
+		}
+	}
+
+	return NULL;
+}
+
+static inline int
+upcie_server_map_overlaps(const struct upcie_server *srv, uint64_t iova, uint64_t nbytes)
+{
+	for (int i = 0; i < UPCIE_SERVER_MAPS_MAX; ++i) {
+		const struct upcie_server_map *map = &srv->maps[i];
+
+		// A reported mapping is the client's word only; the kernel refuses a
+		// real collision in the address space
+		if (map->used && !map->reported &&
+		    (iova < map->status.iova + map->status.nbytes) &&
+		    (map->status.iova < iova + nbytes)) {
+			return 1;
+		}
+	}
+
+	return 0;
+}
+
+/**
+ * End a connection and release what its client held
+ *
+ * The domain's release runs first, then the base unmaps the client's
+ * UPCIE_IPC_OP_DMA_MAP mappings, frees its heap memory and forgets the
+ * mappings it reported.
+ */
+static inline void
+upcie_server_release(struct upcie_server *srv, struct upcie_server_conn *conn)
+{
+	if (conn->sock < 0) {
+		return;
+	}
+	if (srv->domain.release && !conn->observer) {
+		srv->domain.release(srv->domain.arg, conn);
+	}
+
+	for (int i = 0; i < UPCIE_SERVER_MAPS_MAX; ++i) {
+		struct upcie_server_map *map = &srv->maps[i];
+
+		if (!map->used || (map->status.client != conn->id)) {
+			continue;
+		}
+		switch (map->status.kind) {
+		case UPCIE_IPC_MAP_KIND_HOST_FD:
+		case UPCIE_IPC_MAP_KIND_DMABUF:
+			if (!map->reported && srv->ops.dma_unmap) {
+				srv->ops.dma_unmap(srv->ops.arg, map->status.iova,
+						   map->status.nbytes);
+			}
+			break;
+		case UPCIE_IPC_MAP_KIND_HEAP:
+			dmamem_heap_free(srv->heap, map->heap_offset);
+			break;
+		default:
+			break;
+		}
+		map->used = 0;
+	}
+
+	close(conn->sock);
+	conn->sock = -1;
+	conn->domain = NULL;
+}
+
+/**
+ * Add a connected socket as a connection, after admitting its peer
+ *
+ * @return 0 on success, -EPERM when the peer is refused, -EMFILE when the
+ *         server holds UPCIE_SERVER_CONNS_MAX connections, negative errno on
+ *         error; on error sock is closed
+ */
+static inline int
+upcie_server_adopt(struct upcie_server *srv, int sock)
+{
+	enum upcie_server_admit admit;
+	struct upcie_server_conn *conn = NULL;
+	struct ucred cred;
+	char path[64];
+	FILE *fp;
+	int err;
+
+	err = upcie_server_peer_cred(sock, &cred);
+	if (err) {
+		close(sock);
+		return err;
+	}
+	if (srv->admit) {
+		admit = srv->admit(srv->admit_arg, &cred);
+	} else {
+		admit = (cred.uid == geteuid()) ? UPCIE_SERVER_ADMIT_FULL
+						: UPCIE_SERVER_ADMIT_REFUSE;
+	}
+	if (admit == UPCIE_SERVER_ADMIT_REFUSE) {
+		close(sock);
+		return -EPERM;
+	}
+
+	for (int i = 0; i < UPCIE_SERVER_CONNS_MAX; ++i) {
+		if (srv->conns[i].sock < 0) {
+			conn = &srv->conns[i];
+			break;
+		}
+	}
+	if (!conn) {
+		close(sock);
+		return -EMFILE;
+	}
+
+	memset(conn, 0, sizeof(*conn));
+	conn->sock = sock;
+	conn->id = srv->client_id_next++;
+	conn->cred = cred;
+	conn->connected_s = (uint64_t)time(NULL);
+	conn->observer = (admit == UPCIE_SERVER_ADMIT_OBSERVER);
+	conn->msg_nbytes_max = UPCIE_IPC_MSG_NBYTES_BASE;
+	conn->fds_max = UPCIE_IPC_FDS_BASE;
+
+	snprintf(path, sizeof(path), "/proc/%d/comm", (int)cred.pid);
+	fp = fopen(path, "r");
+	if (fp) {
+		if (fgets(conn->comm, sizeof(conn->comm), fp)) {
+			conn->comm[strcspn(conn->comm, "\n")] = '\0';
+		}
+		fclose(fp);
+	}
+
+	return 0;
+}
+
+/**
+ * Listen for clients on a unix socket at path, replacing a stale one
+ *
+ * @return 0 on success, negative errno on error
+ */
+static inline int
+upcie_server_listen(struct upcie_server *srv, const char *path)
+{
+	struct sockaddr_un addr = {.sun_family = AF_UNIX};
+	int sock, err;
+
+	if (!path || (strlen(path) >= sizeof(addr.sun_path)) || (srv->sock >= 0)) {
+		return -EINVAL;
+	}
+
+	sock = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+	if (sock < 0) {
+		return -errno;
+	}
+	snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
+	unlink(path);
+	if (bind(sock, (struct sockaddr *)&addr, sizeof(addr)) || listen(sock, 16)) {
+		err = -errno;
+		close(sock);
+		return err;
+	}
+
+	srv->sock = sock;
+	snprintf(srv->path, sizeof(srv->path), "%s", path);
+
+	return 0;
+}
+
+/**
+ * Release every client, and stop listening
+ */
+static inline void
+upcie_server_term(struct upcie_server *srv)
+{
+	for (int i = 0; i < UPCIE_SERVER_CONNS_MAX; ++i) {
+		upcie_server_release(srv, &srv->conns[i]);
+	}
+	if (srv->sock >= 0) {
+		close(srv->sock);
+		unlink(srv->path);
+		srv->sock = -1;
+	}
+}
+
+/**
+ * Fill the descriptors to poll: the listening socket and every connection
+ *
+ * @return How many were filled, at most max
+ */
+static inline int
+upcie_server_pollfds(struct upcie_server *srv, struct pollfd *fds, int max)
+{
+	int n = 0;
+
+	if ((srv->sock >= 0) && (n < max)) {
+		fds[n++] = (struct pollfd){.fd = srv->sock, .events = POLLIN};
+	}
+	for (int i = 0; (i < UPCIE_SERVER_CONNS_MAX) && (n < max); ++i) {
+		if (srv->conns[i].sock >= 0) {
+			fds[n++] = (struct pollfd){.fd = srv->conns[i].sock, .events = POLLIN};
+		}
+	}
+
+	return n;
+}
+
+static inline int
+upcie_server_status_fill(struct upcie_server *srv, struct upcie_ipc_hdr *msg, size_t buf_nbytes)
+{
+	struct upcie_ipc_status *status = (void *)((uint8_t *)msg + sizeof(*msg));
+	size_t avail = buf_nbytes - sizeof(*msg);
+	uint16_t nmaps = 0, nclients = 0, nmaps_fit;
+	uint64_t heap_used = 0;
+	int err, n;
+
+	for (int i = 0; i < UPCIE_SERVER_MAPS_MAX; ++i) {
+		nmaps += srv->maps[i].used ? 1 : 0;
+		if (srv->maps[i].used && (srv->maps[i].status.kind == UPCIE_IPC_MAP_KIND_HEAP)) {
+			heap_used += srv->maps[i].status.nbytes;
+		}
+	}
+	for (int i = 0; i < UPCIE_SERVER_CONNS_MAX; ++i) {
+		nclients += (srv->conns[i].sock >= 0) ? 1 : 0;
+	}
+
+	nmaps_fit = nmaps;
+	for (;;) {
+		err = upcie_ipc_status_init(status, avail, srv->ndevs, 1, nmaps_fit, nclients);
+		if (!err || !nmaps_fit) {
+			break;
+		}
+		nmaps_fit /= 2;
+	}
+	if (err) {
+		return err;
+	}
+	status->pid = getpid();
+	status->started_s = srv->started_s;
+	if (nmaps_fit < nmaps) {
+		status->flags |= UPCIE_IPC_STATUS_FLAG_MAPS_CUT;
+	}
+
+	for (uint32_t d = 0; d < srv->ndevs; ++d) {
+		struct upcie_ipc_status_dev *dev =
+			upcie_ipc_status_entry(status, UPCIE_IPC_STATUS_PART_DEV, d);
+
+		*dev = srv->devs[d].status;
+		dev->aspace = 0;
+	}
+
+	{
+		struct upcie_ipc_status_aspace *aspace =
+			upcie_ipc_status_entry(status, UPCIE_IPC_STATUS_PART_ASPACE, 0);
+
+		*aspace = srv->aspace;
+		aspace->ndevs = (uint16_t)srv->ndevs;
+		aspace->heap_nbytes = srv->heap ? srv->heap->dmem->size : 0;
+		aspace->heap_used = heap_used;
+	}
+
+	n = 0;
+	for (int i = 0; (i < UPCIE_SERVER_MAPS_MAX) && (n < nmaps_fit); ++i) {
+		struct upcie_ipc_status_map *map;
+
+		if (!srv->maps[i].used) {
+			continue;
+		}
+		map = upcie_ipc_status_entry(status, UPCIE_IPC_STATUS_PART_MAP, n++);
+		*map = srv->maps[i].status;
+	}
+
+	n = 0;
+	for (int i = 0; i < UPCIE_SERVER_CONNS_MAX; ++i) {
+		const struct upcie_server_conn *conn = &srv->conns[i];
+		struct upcie_ipc_status_client *client;
+
+		if (conn->sock < 0) {
+			continue;
+		}
+		client = upcie_ipc_status_entry(status, UPCIE_IPC_STATUS_PART_CLIENT, n++);
+		client->id = conn->id;
+		client->pid = conn->cred.pid;
+		client->uid = conn->cred.uid;
+		client->flags = conn->observer ? UPCIE_IPC_CLIENT_FLAG_OBSERVER : 0;
+		memcpy(client->comm, conn->comm, sizeof(client->comm));
+		client->connected_s = conn->connected_s;
+		client->devs = conn->devs;
+		for (int m = 0; m < UPCIE_SERVER_MAPS_MAX; ++m) {
+			const struct upcie_server_map *map = &srv->maps[m];
+
+			if (map->used && (map->status.client == conn->id) &&
+			    (map->status.kind < UPCIE_IPC_MAP_KIND_COUNT)) {
+				client->nmaps[map->status.kind] += 1;
+				client->map_nbytes[map->status.kind] += map->status.nbytes;
+			}
+		}
+	}
+
+	if (srv->domain.status) {
+		n = srv->domain.status(srv->domain.arg, (uint8_t *)status + status->nbytes,
+				       avail - status->nbytes);
+		if (n < 0) {
+			return n;
+		}
+		status->domain_nbytes = (uint32_t)n;
+	}
+
+	return (int)(sizeof(*msg) + status->nbytes + status->domain_nbytes);
+}
+
+/**
+ * Answer one command of a client; return the reply's nbytes or a negative errno
+ */
+static inline int
+upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
+		      struct upcie_ipc_hdr *msg, int *fds, uint32_t nfds, int *reply_fds,
+		      uint32_t *reply_nfds)
+{
+	struct upcie_ipc_hdr cmd = *msg;
+	size_t buf_nbytes = conn->msg_nbytes_max;
+
+	if ((cmd.op == UPCIE_IPC_OP_DEVICE_GET_INFO) || (cmd.op == UPCIE_IPC_OP_DEVICE_RESET) ||
+	    (cmd.op == UPCIE_IPC_OP_DEVICE_GET_REGION_INFO) || (cmd.op == UPCIE_IPC_OP_ATTACH)) {
+		if (cmd.dev_index >= srv->ndevs) {
+			return -ENODEV;
+		}
+		if ((cmd.op != UPCIE_IPC_OP_DEVICE_GET_INFO) && (cmd.op != UPCIE_IPC_OP_ATTACH) &&
+		    !(conn->devs & (1ULL << cmd.dev_index))) {
+			return -EPERM;
+		}
+	}
+
+	switch (cmd.op) {
+	case UPCIE_IPC_OP_DEVICE_GET_INFO: {
+		struct upcie_ipc_device_info *info = (void *)msg;
+
+		if (cmd.nbytes < sizeof(*info)) {
+			return -EINVAL;
+		}
+		info->info = srv->devs[cmd.dev_index].info;
+		info->info.argsz = sizeof(info->info);
+		return sizeof(*info);
+	}
+
+	case UPCIE_IPC_OP_DEVICE_GET_REGION_INFO: {
+		struct upcie_ipc_region_info *ri = (void *)msg;
+		size_t room;
+		int fd = -1, n;
+
+		if (!srv->domain.region_info) {
+			return -ENOSYS;
+		}
+		if ((cmd.nbytes < sizeof(*ri)) || (ri->info.argsz < sizeof(ri->info))) {
+			return -EINVAL;
+		}
+		room = buf_nbytes - sizeof(*msg);
+		if (ri->info.argsz < room) {
+			room = ri->info.argsz;
+		}
+		n = srv->domain.region_info(srv->domain.arg, cmd.dev_index, &ri->info, room, &fd);
+		if (n < 0) {
+			return n;
+		}
+		if (fd >= 0) {
+			reply_fds[(*reply_nfds)++] = fd;
+		}
+		return (int)sizeof(*msg) + n;
+	}
+
+	case UPCIE_IPC_OP_DEVICE_RESET:
+		for (int i = 0; i < UPCIE_SERVER_CONNS_MAX; ++i) {
+			const struct upcie_server_conn *other = &srv->conns[i];
+
+			if ((other != conn) && (other->sock >= 0) &&
+			    (other->devs & (1ULL << cmd.dev_index))) {
+				return -EBUSY;
+			}
+		}
+		if (!srv->domain.reset) {
+			return -ENOSYS;
+		}
+		{
+			int err = srv->domain.reset(srv->domain.arg, cmd.dev_index);
+
+			return err ? err : (int)sizeof(*msg);
+		}
+
+	case UPCIE_IPC_OP_ATTACH: {
+		struct upcie_ipc_attach *attach = (void *)msg;
+
+		memset((uint8_t *)attach + sizeof(*msg), 0, sizeof(*attach) - sizeof(*msg));
+		conn->devs |= 1ULL << cmd.dev_index;
+		attach->ioas_id = srv->aspace.ioas_id;
+		attach->aspace_kind = srv->aspace.kind;
+		attach->iova_policy = srv->aspace.iova_policy;
+		snprintf(attach->bdf, sizeof(attach->bdf), "%s",
+			 srv->devs[cmd.dev_index].status.bdf);
+		if (srv->heap) {
+			attach->heap_nbytes = srv->heap->dmem->size;
+			attach->heap_desc_offset = srv->heap_desc_offset;
+			reply_fds[(*reply_nfds)++] = srv->heap->dmem->fd;
+		}
+		if (srv->aspace_fd >= 0) {
+			attach->aspace_fd = 1;
+			reply_fds[(*reply_nfds)++] = srv->aspace_fd;
+		}
+		if (*reply_nfds > conn->fds_max) {
+			*reply_nfds = 0;
+			conn->devs &= ~(1ULL << cmd.dev_index);
+			return -EMSGSIZE;
+		}
+		return sizeof(*attach);
+	}
+
+	case UPCIE_IPC_OP_HEAP_ALLOC:
+	case UPCIE_IPC_OP_HEAP_FREE: {
+		struct upcie_ipc_heap_alloc *alloc = (void *)msg;
+		struct upcie_server_map *map;
+
+		if (!srv->heap) {
+			return -EOPNOTSUPP;
+		}
+		if (cmd.nbytes < sizeof(*alloc)) {
+			return -EINVAL;
+		}
+		if (cmd.op == UPCIE_IPC_OP_HEAP_FREE) {
+			for (int i = 0; i < UPCIE_SERVER_MAPS_MAX; ++i) {
+				map = &srv->maps[i];
+				if (map->used && (map->status.client == conn->id) &&
+				    (map->status.kind == UPCIE_IPC_MAP_KIND_HEAP) &&
+				    (map->heap_offset == alloc->offset)) {
+					dmamem_heap_free(srv->heap, map->heap_offset);
+					map->used = 0;
+					return sizeof(*msg);
+				}
+			}
+			return -ENOENT;
+		}
+		{
+			size_t offset = 0, nbytes;
+			int err;
+
+			if (!alloc->nbytes || (alloc->align & (alloc->align - 1))) {
+				return -EINVAL;
+			}
+			if (alloc->nbytes > srv->heap->dmem->size) {
+				return -ENOMEM;
+			}
+			err = dmamem_heap_alloc_aligned(
+				srv->heap, alloc->nbytes,
+				alloc->align ? alloc->align : srv->heap->alignment, &offset);
+			if (err) {
+				return err;
+			}
+			nbytes = ((alloc->nbytes + srv->heap->alignment - 1) /
+				  srv->heap->alignment) *
+				 srv->heap->alignment;
+			map = upcie_server_map_add(srv, conn, UPCIE_IPC_MAP_KIND_HEAP,
+						   dmamem_heap_at_iova(srv->heap, offset), nbytes);
+			if (!map) {
+				dmamem_heap_free(srv->heap, offset);
+				return -ENOSPC;
+			}
+			map->heap_offset = offset;
+			alloc->offset = offset;
+			return sizeof(*alloc);
+		}
+	}
+
+	case UPCIE_IPC_OP_DMA_MAP: {
+		struct upcie_ipc_dma_map *dma = (void *)msg;
+		struct upcie_server_map *map;
+		uint64_t iova, desc_offset = 0;
+		struct stat st = {0};
+		int err;
+
+		if (!srv->ops.dma_map) {
+			return -EOPNOTSUPP;
+		}
+		if ((cmd.nbytes < sizeof(*dma)) ||
+		    (dma->argsz < sizeof(*dma) - sizeof(dma->hdr)) || (nfds != 1) || !dma->size ||
+		    (dma->address + dma->size < dma->address)) {
+			return -EINVAL;
+		}
+		iova = dma->address;
+		if ((srv->aspace.iova_policy == UPCIE_IPC_IOVA_POLICY_VA) &&
+		    upcie_server_map_overlaps(srv, iova, dma->size)) {
+			return -EEXIST;
+		}
+		if ((dma->flags & UPCIE_IPC_DMA_MAP_FLAG_DMABUF) && fstat(fds[0], &st)) {
+			return -errno;
+		}
+		map = upcie_server_map_add(srv, conn,
+					   (dma->flags & UPCIE_IPC_DMA_MAP_FLAG_DMABUF)
+						   ? UPCIE_IPC_MAP_KIND_DMABUF
+						   : UPCIE_IPC_MAP_KIND_HOST_FD,
+					   iova, dma->size);
+		if (!map) {
+			return -ENOSPC;
+		}
+		err = srv->ops.dma_map(srv->ops.arg, fds[0], dma, &iova, &desc_offset);
+		if (err) {
+			map->used = 0;
+			return err;
+		}
+		map->status.iova = iova;
+		map->status.st_dev = (uint64_t)st.st_dev;
+		map->status.st_ino = (uint64_t)st.st_ino;
+		dma->address = iova;
+		dma->desc_offset = desc_offset;
+		return sizeof(*dma);
+	}
+
+	case UPCIE_IPC_OP_DMA_UNMAP: {
+		struct upcie_ipc_dma_unmap *unmap = (void *)msg;
+		struct upcie_server_map *map;
+		int err;
+
+		if ((cmd.nbytes < sizeof(*unmap)) ||
+		    (unmap->argsz < sizeof(*unmap) - sizeof(unmap->hdr))) {
+			return -EINVAL;
+		}
+		map = upcie_server_map_find(srv, conn, UPCIE_IPC_MAP_KIND_HOST_FD, unmap->address,
+					    unmap->size);
+		if (!map || map->reported) {
+			map = upcie_server_map_find(srv, conn, UPCIE_IPC_MAP_KIND_DMABUF,
+						    unmap->address, unmap->size);
+		}
+		if (map && map->reported) {
+			map = NULL;
+		}
+		if (!map) {
+			return -ENOENT;
+		}
+		err = srv->ops.dma_unmap
+			      ? srv->ops.dma_unmap(srv->ops.arg, unmap->address, unmap->size)
+			      : 0;
+		if (err) {
+			return err;
+		}
+		map->used = 0;
+		return sizeof(*msg);
+	}
+
+	case UPCIE_IPC_OP_MAP_REPORT: {
+		struct upcie_ipc_map_report *rep = (void *)msg;
+		struct upcie_server_map *map;
+
+		if (srv->aspace_fd < 0) {
+			return -EOPNOTSUPP;
+		}
+		if ((cmd.nbytes < sizeof(*rep)) || !rep->nbytes ||
+		    (rep->nbytes > UINT64_MAX - rep->iova) ||
+		    ((rep->kind != UPCIE_IPC_MAP_KIND_HOST) &&
+		     (rep->kind != UPCIE_IPC_MAP_KIND_DMABUF))) {
+			return -EINVAL;
+		}
+		if (rep->removed) {
+			for (int i = 0; i < UPCIE_SERVER_MAPS_MAX; ++i) {
+				map = &srv->maps[i];
+				if (map->used && (map->status.client == conn->id) &&
+				    (map->status.kind == rep->kind) &&
+				    (map->status.iova == rep->iova) &&
+				    (map->status.nbytes == rep->nbytes) && map->reported) {
+					map->used = 0;
+					return sizeof(*msg);
+				}
+			}
+			return -ENOENT;
+		}
+		map = upcie_server_map_add(srv, conn, (uint8_t)rep->kind, rep->iova, rep->nbytes);
+		if (!map) {
+			return -ENOSPC;
+		}
+		map->status.st_dev = rep->st_dev;
+		map->status.st_ino = rep->st_ino;
+		map->reported = 1;
+		return sizeof(*msg);
+	}
+
+	case UPCIE_IPC_OP_STATUS:
+		return upcie_server_status_fill(srv, msg, buf_nbytes);
+
+	case UPCIE_IPC_OP_DOMAIN:
+		if (!srv->domain.handle) {
+			return -ENOSYS;
+		}
+		return srv->domain.handle(srv->domain.arg, conn, msg, buf_nbytes, fds, nfds,
+					  reply_fds, reply_nfds);
+
+	default:
+		return -ENOSYS;
+	}
+}
+
+/**
+ * Accept a connection, or read and answer one message of a connection
+ *
+ * @param srv The server
+ * @param fd A descriptor from upcie_server_pollfds() that poll() found ready
+ * @param revents What poll() found
+ *
+ * @return 0 on success, also when a connection ended, negative errno when
+ *         accepting failed; the server goes on either way
+ */
+static inline int
+upcie_server_step(struct upcie_server *srv, int fd, short revents)
+{
+	struct upcie_ipc_hdr *msg = (void *)srv->buf;
+	struct upcie_server_conn *conn = NULL;
+	int fds[UPCIE_IPC_FDS_MAX], reply_fds[UPCIE_IPC_FDS_MAX];
+	uint32_t nfds = 0, reply_nfds = 0;
+	struct upcie_ipc_hdr cmd;
+	int n, err, close_after = 0;
+
+	if (fd == srv->sock) {
+		int sock = accept4(srv->sock, NULL, NULL, SOCK_CLOEXEC);
+
+		if (sock < 0) {
+			return ((errno == EAGAIN) || (errno == EINTR)) ? 0 : -errno;
+		}
+		err = upcie_server_adopt(srv, sock);
+		return (err == -EPERM) ? 0 : err;
+	}
+
+	for (int i = 0; i < UPCIE_SERVER_CONNS_MAX; ++i) {
+		if (srv->conns[i].sock == fd) {
+			conn = &srv->conns[i];
+			break;
+		}
+	}
+	if (!conn) {
+		return -ENOENT;
+	}
+	if (!(revents & POLLIN)) {
+		upcie_server_release(srv, conn);
+		return 0;
+	}
+
+	err = upcie_ipc_recv(conn->sock, msg, conn->msg_nbytes_max, fds, &nfds, MSG_DONTWAIT);
+	if (err == -EAGAIN) {
+		return 0;
+	}
+	if (err) {
+		upcie_server_release(srv, conn);
+		return 0;
+	}
+	cmd = *msg;
+
+	if ((cmd.flags & UPCIE_IPC_HDR_TYPE_MASK) != UPCIE_IPC_HDR_TYPE_COMMAND) {
+		n = -EPROTO;
+		close_after = 1;
+	} else if ((cmd.op == UPCIE_IPC_OP_VERSION) && conn->version_done) {
+		n = -EPROTO;
+		close_after = 1;
+	} else if (cmd.op == UPCIE_IPC_OP_VERSION) {
+		struct upcie_ipc_version *version = (void *)msg;
+
+		if (cmd.nbytes < sizeof(*version)) {
+			n = -EINVAL;
+			close_after = 1;
+		} else {
+			uint32_t nbytes_max = (srv->msg_nbytes_max < sizeof(srv->buf))
+						      ? srv->msg_nbytes_max
+						      : (uint32_t)sizeof(srv->buf);
+			uint32_t fds_max = (srv->fds_max < UPCIE_IPC_FDS_MAX) ? srv->fds_max
+									      : UPCIE_IPC_FDS_MAX;
+
+			err = upcie_server_version_reply(
+				version, nbytes_max, fds_max, srv->pgsizes,
+				srv->domain.name ? srv->domain.name : "",
+				conn->observer ? UPCIE_IPC_VERSION_FLAG_OBSERVER : 0, version,
+				&conn->msg_nbytes_max, &conn->fds_max);
+			conn->version_done = !err;
+			close_after = (err != 0);
+			n = (int)version->hdr.nbytes;
+			upcie_ipc_fds_close(fds, &nfds);
+			goto send;
+		}
+	} else if (!conn->version_done) {
+		n = -EPROTO;
+		close_after = 1;
+	} else if (conn->observer && !upcie_ipc_op_observable(cmd.op)) {
+		n = -EPERM;
+	} else {
+		n = upcie_server_dispatch(srv, conn, msg, fds, nfds, reply_fds, &reply_nfds);
+		if ((n >= 0) && (reply_nfds > conn->fds_max)) {
+			n = -EMSGSIZE;
+		}
+	}
+
+	for (uint32_t i = 0; i < nfds; ++i) {
+		if (fds[i] >= 0) {
+			close(fds[i]);
+		}
+	}
+	nfds = 0;
+
+	if (n < 0) {
+		upcie_server_reply_error(msg, &cmd, n);
+		reply_nfds = 0;
+	} else {
+		upcie_server_reply_init(msg, &cmd, (uint32_t)n);
+	}
+
+send:
+	msg->nfds = reply_nfds;
+	err = upcie_ipc_send(conn->sock, msg, reply_nfds ? reply_fds : NULL, MSG_DONTWAIT);
+	if (err || close_after) {
+		upcie_server_release(srv, conn);
+	}
+
+	return 0;
 }
 
 #endif /* __UPCIE_SERVER_H */
