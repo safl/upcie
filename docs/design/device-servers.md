@@ -1,6 +1,6 @@
 # Device servers on a shared uPCIe layer
 
-Status: a plan. Nothing in it is implemented. Every name this plan introduces
+Status: a plan. Of it, only the protocol of section 3 is implemented. Every name this plan introduces
 is marked "(proposed)" where it first appears. Every other identifier was
 read in the code at these revisions: uPCIe `main` at 9f6780c and the branch
 `pci-dmamem` at 6e780f4, xNVMe `main` at e6b6b4ed3, urdma `main` at 2c60436,
@@ -171,166 +171,178 @@ registrations when the client disconnects or dies.
 `dmamem_from_memfd_at()` and `dmamem_from_vaddr()`, which the second way
 needs, are on the branch `pci-dmamem`.
 
-## 3. The core protocol
+## 3. The protocol
 
-`include/upcie/pcie_cplane.h` (proposed, prefix `pcie_cplane_`) defines the
-protocol between a client and any device server. The protocol defines no
-domains. Its core operations are the PCIe and memory work of section 2:
+`include/upcie/upcie_ipc.h` (prefix `upcie_ipc_`) defines the protocol
+between a client and any device server, and `include/upcie/upcie_server.h`
+(prefix `upcie_server_`) the helpers for the server's end. The protocol
+defines no domains. Messages travel on a `SOCK_SEQPACKET` unix socket, one
+message per packet, with descriptors passed by `SCM_RIGHTS`.
 
-* attaching to a device of the server;
-* the address space, and DMA memory allocation and release;
-* host memory registration, of memory the client mapped and of memory passed
-  as a descriptor;
-* dma-buf import;
-* IOVA map and unmap;
-* status;
-* observers.
+### What it takes from vfio-user
 
-Everything domain-specific travels in one core operation,
-`PCIE_CPLANE_OP_DOMAIN` (proposed). It carries a payload of any length and
-descriptors. The server base hands the payload unread to the server's one
-domain handler. The domain defines what is inside: its own operation
-numbers, its version and its structures. How much a domain sends this way is
-its own choice. A fully mediating server, such as a GPU server, can send
+vfio-user is the protocol by which QEMU talks to a PCI device emulated in
+another process. `upcie_ipc.h` takes its shape where the two do the same
+work:
+
+* the header: a 16-bit message id that the reply returns, a type that tells
+  a command from a reply, a flag for a command that wants no reply, and a
+  flag with a positive errno for a failed command;
+* version negotiation: a major version that must match, a minor version that
+  only adds, the longest message and the most descriptors each end accepts,
+  and the IOMMU page sizes, as binary fields rather than vfio-user's JSON;
+* `UPCIE_IPC_OP_DEVICE_GET_INFO`, `_DEVICE_GET_REGION_INFO` and
+  `_DEVICE_RESET`, whose payloads are the structures of `<linux/vfio.h>`,
+  with the argsz convention: a requester gives the room it has, and a reply
+  that does not fit carries the argsz it needs;
+* `UPCIE_IPC_OP_DMA_MAP` and `_DMA_UNMAP` for memory a client passes as a
+  memfd or a dma-buf, with an unmap that must name one mapping exactly.
+
+Operation numbers are its own. A message's layout follows vfio-user's, but
+neither end speaks vfio-user. vfio-user's interrupt messages and its region
+reads and writes are left out until a server implements them, since
+vfio-user specified messages before implementing them and had to remove
+them. Its JSON capabilities, its DMA reads and writes, and its migration
+messages are left out.
+
+### What it learns from vfio-user
+
+vfio-user's review threads and issues name the mistakes `upcie_ipc.h`
+avoids. A server's command that waited for a reply from the client
+deadlocked against a client's command in flight, and vfio-user added a
+second socket in 2023 to fix it; here a server sends only notices, which
+want no reply. Writes sent without a reply lost their errors and were not
+ordered against access through a mapped BAR; here every client command
+wants a reply. An error reply could carry no payload; here an operation may
+say that its error reply carries one, as `UPCIE_IPC_OP_VERSION` does. The
+device id that vfio-user's first draft had in its header was removed because
+a client could name another client's device; here `dev_index` stays, and the
+server base of section 4 checks it against what the connection attached to. Interrupts and
+reset were defined for one client per device; here a server resets a device
+only for its only user.
+
+### What it adds
+
+In vfio-user the server emulates a device for one client, and the client
+owns the memory and the IOMMU. Here the server holds physical devices and the
+IOMMU's address space and serves several clients, so `upcie_ipc.h` adds:
+
+* `dev_index` in the header, since a server may hold more than one device;
+* `UPCIE_IPC_OP_ATTACH`, which records the client as a user of a device and
+  passes the heap and, where the client may map memory itself, the iommufd
+  or type1 container of the address space;
+* `UPCIE_IPC_OP_HEAP_ALLOC` and `_HEAP_FREE`, for DMA memory from the
+  server's heap, and a description of each mapping in the heap, which
+  without an IOMMU is a table of physical addresses;
+* `UPCIE_IPC_OP_MAP_REPORT`, by which a client reports a mapping it made
+  through a passed iommufd, which the server cannot see;
+* `UPCIE_IPC_OP_STATUS` and observers, of section 4;
+* `UPCIE_IPC_OP_DOMAIN`, of the next section;
+* notices, commands from the server with no reply wanted, which a client
+  handles while it waits for a reply.
+
+Under `vfio-pci` the descriptor of a region a client may map is the vfio
+device's own, which also reaches the other regions, the interrupts and reset.
+A server passes it only to a client it trusts with the whole device, such as
+a client of its own uid in the storage arrangement. A descriptor of the
+region alone, a dma-buf of the BAR, cannot be mmapped at fd179f8a05be, as the
+networking arrangement of section 1 describes.
+
+### Domains
+
+Everything domain-specific travels in `UPCIE_IPC_OP_DOMAIN`. It carries a
+payload of any length up to the negotiated limit, and descriptors. The
+server base hands the payload unread to the server's one domain handler. The
+domain defines what is inside: its own operation numbers, its version and
+its structures. A fully mediating server, such as a GPU server, can send
 every operation through it, batches of work included. NVMe sends admin
 commands and queue allocation, and keeps I/O in the client.
 
-At attach, the server reports its domain's name and version as a string,
-for example `xnvme-homi 2` (proposed). The client checks the string, and
+The reply to `UPCIE_IPC_OP_VERSION` names the server's domain and its
+version, for example `xnvme-homi 1`. The client checks the string, and
 uPCIe passes it along without interpreting it. uPCIe assigns no domain ids.
+What two domains both need moves into the protocol in a minor version. A
+sub-range grant of a BAR is the first candidate.
 
-Message size comes from `SOCK_SEQPACKET`, which delivers each message whole.
-A domain-level mismatch does not close the connection. Today
-`cplane_serve_dispatch()` in HOMI replies `-EPROTO` to a client whose
-`version` is not `NVME_CPLANE_VERSION` and closes the connection, because
-the client's messages may be of another size.
+### Phasing in upcie_ipc
 
-`PCIE_CPLANE_VERSION` (proposed) versions the core protocol. What two domains
-both need moves into the core at a version bump. A sub-range grant of a BAR
-is the first candidate. A server serving two domains demultiplexes inside its
-own payload.
+`upcie_ipc.h` shares nothing with `nvme_cplane.h`: not the header, not the
+operation numbers, not the socket. A server serves both, each on a socket of
+its own, while its clients move to `upcie_ipc.h`, and `nvme_cplane.h` stays
+unchanged until no client uses it. xNVMe ships its client and server
+together, so HOMI's clients move in one xNVMe release, and HOMI serves the
+old socket for one release more for clients built against the release
+before.
 
-### Compatibility with nvme_cplane.h
+### Serving a virtual machine
 
-Version 2 of `nvme_cplane.h` has messages of exactly 104 bytes: a 24-byte
-header and an 80-byte payload. `nvme_cplane_msg_recv_flags()` returns
-`-EPROTO` for a message of any other size, and HOMI then closes the
-connection. Core version 2 keeps that frame.
-
-In core version 2, `pcie_cplane.h` defines the 24-byte header, the transport,
-the operation numbers 1, 5, 6, 7, 8 and 9 (`NVME_CPLANE_OP_INIT_CONNECTION`,
-`_ALLOC_BUF`, `_FREE_BUF`, `_STATUS`, `_REGISTER_MEM`, `_UNREGISTER_MEM`),
-and the payloads that hold no NVMe type, as `struct pcie_cplane_buf` and
-`struct pcie_cplane_mem` (proposed). `nvme_cplane.h` includes
-`pcie_cplane.h`, keeps `struct nvme_cplane_buf` and `struct nvme_cplane_mem`
-as aliases of them, and keeps `struct nvme_cplane_init_connection` and
-`struct nvme_cplane_status`, which hold NVMe fields
-(`struct nvme_controller_base ctrlr`; `nqueues`, `nsq_total`, `ncq_total`),
-and operations 2, 3, 4 and 10 (`_ALLOC_IOQPAIR`, `_FREE_IOQPAIR`,
-`_ADMIN_CMD`, `_ALLOC_IOQPAIR_AT`). xNVMe builds unchanged.
-
-Two core operations are new in version 2, in 104-byte messages, and take
-numbers from 11: `PCIE_CPLANE_OP_HELLO` (proposed), and
-`PCIE_CPLANE_OP_MAP_REPORT` (proposed), by which a client reports the IOVA
-and length of a mapping it made. A server that does not know one of them
-answers `-ENOSYS` from the `default:` case of `cplane_serve_dispatch()`,
-provided the request carries version 2 and `index` 0, since that function
-checks the version and the index first.
-
-The request and the reply of `PCIE_CPLANE_OP_HELLO` each carry the largest
-message that end accepts, since a `SOCK_SEQPACKET` receiver sizes its buffer
-before `recvmsg()` and a longer message arrives cut short. The reply also
-carries the server's core version and its domain string. From then on, both
-ends of that connection may send messages up to the smaller of the two
-sizes: `PCIE_CPLANE_OP_STATUS_RECORD` (proposed), whose reply is the status
-record of section 4, `PCIE_CPLANE_OP_DOMAIN`, and registration of memory from
-a descriptor. Operation 7 keeps its 104-byte reply. `PCIE_CPLANE_OP_HELLO`
-and `PCIE_CPLANE_OP_STATUS_RECORD` keep their layout in every core version,
-and a server answers both whatever `version` the request carries, so that a
-`upcie` of one release reads a server built against another.
-
-A client that never sends `PCIE_CPLANE_OP_HELLO` receives only 104-byte
-replies. A server sends a message no request asked for only on a connection
-that sent `PCIE_CPLANE_OP_HELLO`, and sets a flag in the header's reserved
-field, so the client can tell it from a reply: the header has no request
-id, and `nvme_cplane_request_with()` takes the next message as the reply.
-
-In core version 3 the NVMe operations become messages inside HOMI's domain
-payload, and the NVMe fields of `struct nvme_cplane_init_connection` and
-`struct nvme_cplane_status` are removed and sent in the domain payload.
-xNVMe ships its client and server together, so the change lands in one xNVMe
-release.
-
-`nvme_cplane.h` stays in `include/upcie/nvme/` until step 13 of section 8,
-where uPCIe's NVMe driver moves to xNVMe together with HOMI's domain
-messages, and uPCIe keeps the PCIe layer and the core protocol. The move has
-to account for the users of uPCIe's NVMe driver outside xNVMe: uPCIe's own
-`test_nvme_*` tests, and programs outside xNVMe and uPCIe that call
-`nvme_controller_open_dmamem_vfio()` and the `io_qpair_dmamem` functions.
+A server could also serve a guest of QEMU, as a device emulated over
+vfio-user. That is a separate program: a vfio-user server that presents a
+paravirtual device to the guest and is itself a client of a device server
+over `upcie_ipc.h`. QEMU passes the guest's memory to it as descriptors in
+vfio-user's `DMA_MAP`, which that program can forward in
+`UPCIE_IPC_OP_DMA_MAP` unchanged, since the two share the layout. For a GPU
+server this would give a guest every card the server drives, through one
+paravirtual device. Whether `IOMMU_IOAS_MAP_FILE` accepts QEMU's guest
+memory was not tried.
 
 ## 4. The server base
 
-`include/upcie/pcie_server.h` (proposed, prefix `pcie_server_`) is library
-code. uPCIe ships no server program. Each server keeps its own `main()`, its
+The server base, in `include/upcie/upcie_server.h` beside the helpers that
+exist, is library code. uPCIe ships no server program. Each server keeps its own `main()`, its
 threads and its systemd unit, and drives the base from its own loop. The base
 has no thread and no loop. It exposes the descriptors to poll and a step
 function that does not block:
 
 ```c
 /* proposed */
-int pcie_server_listen(struct pcie_server *srv, const char *path);
-int pcie_server_pollfds(struct pcie_server *srv, struct pollfd *fds, int max);
-int pcie_server_step(struct pcie_server *srv, int fd, short revents);
-int pcie_server_reply(struct pcie_server *srv, struct pcie_conn *conn,
+int upcie_server_listen(struct upcie_server *srv, const char *path);
+int upcie_server_pollfds(struct upcie_server *srv, struct pollfd *fds, int max);
+int upcie_server_step(struct upcie_server *srv, int fd, short revents);
+int upcie_server_send(struct upcie_server *srv, struct upcie_server_conn *conn,
 		      const void *msg, size_t nbytes, const int *fds, uint32_t nfds);
-int pcie_server_done(struct pcie_server *srv, struct pcie_conn *conn, int err);
-int pcie_server_notify(struct pcie_server *srv, struct pcie_conn *conn,
-		       const void *msg, size_t nbytes);
+int upcie_server_done(struct upcie_server *srv, struct upcie_server_conn *conn, int err);
 ```
 
-`pcie_server_step()` accepts a connection or reads one message. It answers a
-core operation itself and passes `PCIE_CPLANE_OP_DOMAIN` to the domain. While
-the core version is 2, it also passes to the domain every operation number
-the core does not define, which carries HOMI's operations 2, 3, 4 and 10
-until step 11, and passes operations 1 and 7 to the domain whole, since their
-version-2 payloads hold NVMe fields that the base cannot fill.
-`pcie_server_notify()` sends a message no request asked for.
+`upcie_server_step()` accepts a connection or reads one message. It answers
+the protocol's operations itself and passes `UPCIE_IPC_OP_DOMAIN` to the
+domain. `upcie_server_notify()`, which exists, sends a notice.
 
 A server gives the base one domain:
 
 ```c
-struct pcie_server_domain {                          /* proposed */
-	const char *name; /* "xnvme-homi 2", sent in reply to PCIE_CPLANE_OP_HELLO */
-	int (*handle)(struct pcie_conn *conn, const void *msg, size_t nbytes,
+struct upcie_server_domain {                         /* proposed */
+	const char *name; /* "xnvme-homi 1", sent in reply to UPCIE_IPC_OP_VERSION */
+	int (*handle)(struct upcie_server_conn *conn, const void *msg, size_t nbytes,
 		      int *fds, uint32_t nfds);
-	int (*release)(struct pcie_conn *conn);
-	size_t (*status)(struct pcie_server *srv, void *buf, size_t nbytes);
-	int (*registered)(struct pcie_conn *conn, struct pcie_reg *reg);
-	int (*unregistering)(struct pcie_conn *conn, struct pcie_reg *reg);
+	int (*release)(struct upcie_server_conn *conn);
+	size_t (*status)(struct upcie_server *srv, void *buf, size_t nbytes);
+	int (*registered)(struct upcie_server_conn *conn, struct upcie_server_map *map);
+	int (*unregistering)(struct upcie_server_conn *conn, struct upcie_server_map *map);
 };
 ```
 
 `release` runs before the base frees the memory of a client that
 disconnected or died, since a queue has to be deleted before the memory under
 it is unmapped. `xnvme_be_upcie_cplane_serve_conn_release()` keeps this order
-today. `status` fills the domain blob of the status record. `registered`
+today. `status` fills the domain blob of the status. `registered`
 runs when the base has made a registration, and lets a NIC domain create a
 memory region on it; `unregistering` runs before the base removes it. Each
 connection carries one pointer for the domain's state.
 
 Each callback but `status` may finish its work on another thread, since HOMI
-runs operations 2, 3, 4 and 10, registration and the release of a client on
-the controller's thread (`cplane_serve_admin_main()`), which owns the admin
+runs its queue and admin operations, registration and the release of a
+client on the controller's thread (`cplane_serve_admin_main()`), which owns the admin
 queue. A callback that returns `-EINPROGRESS` owes the base an answer. The
-domain answers a request of its own with `pcie_server_reply()`, and finishes
-a core step (a registration, an unregistration or a release) with
-`pcie_server_done()`, after which the base sends the core reply or frees the
+domain answers a command of its own with `upcie_server_send()`, and finishes
+a step of the protocol's (a mapping, an unmapping or a release) with
+`upcie_server_done()`, after which the base sends the reply or frees the
 client's memory. When `registered` fails, with a negative value at once or
-through `pcie_server_done()`, the base removes the registration without
+through `upcie_server_done()`, the base removes the registration without
 calling `unregistering` and replies with that value. While an answer is owed
-on a connection, `pcie_server_pollfds()` leaves that connection out, and the
+on a connection, `upcie_server_pollfds()` leaves that connection out, and the
 base frees nothing of it, as HOMI does today with `conn->owed`.
-`pcie_server_reply()` and `pcie_server_done()` may be called from any thread
+`upcie_server_send()` and `upcie_server_done()` may be called from any thread
 and take the base's lock.
 
 The base is C only, and this plan has no Rust implementation of it.
@@ -339,16 +351,18 @@ The base is C only, and this plan has no Rust implementation of it.
 
 The base admits by socket credentials (`SO_PEERCRED`). A connection is
 either a client with full access or an observer. An observer may send
-`PCIE_CPLANE_OP_HELLO`, operation 7 and `PCIE_CPLANE_OP_STATUS_RECORD` only,
-and is never sent a descriptor. HOMI will admit its own uid with full access,
+`UPCIE_IPC_OP_VERSION`, `UPCIE_IPC_OP_STATUS` and
+`UPCIE_IPC_OP_DEVICE_GET_INFO` only (`upcie_ipc_op_observable()`), and is
+never sent a descriptor. HOMI will admit its own uid with full access,
 root as an observer always, and the members of a group as observers when
 started with `--observe <group>` (proposed). A GPU server has to admit more
 than one uid with full access.
 
 ### Status
 
-The reply to `PCIE_CPLANE_OP_STATUS_RECORD` is a generic record followed by
-an opaque domain blob.
+The reply to `UPCIE_IPC_OP_STATUS` is a generic record followed by an opaque
+domain blob. Each kind of entry has its length in the record, so a reader of
+one minor version steps over fields a later one appends.
 
 The generic record describes what the layer owns. Per device: the BDF, vendor
 and device id, backend, IOMMU group, command register, and the BARs with size
@@ -472,8 +486,8 @@ All are proposed. Each prints its result as YAML, as `xnvme list`,
 * `upcie hugepages`: prints the hugepage pools, reserves hugepages of a size
   on a NUMA node, and mounts hugetlbfs.
 * `upcie servers`: every server in `/run/upcie/`, with the generic status
-  record of each. `upcie` sends only `PCIE_CPLANE_OP_HELLO` and
-  `PCIE_CPLANE_OP_STATUS_RECORD`. A server that closes the connection is
+  record of each. `upcie` sends only `UPCIE_IPC_OP_VERSION` and
+  `UPCIE_IPC_OP_STATUS`. A server that closes the connection is
   listed from its registry entry, with its status as not readable. `upcie`
   prints each server's domain blob as bytes, since it does not know the
   domain. It pairs dma-buf exports and imports by inode into peer-to-peer
@@ -610,7 +624,7 @@ The first program is a driver in one process. It follows these steps:
 
 The second program turns the driver into a device server on the base of
 section 4. Its domain, `edu 1` (proposed), takes two messages in
-`PCIE_CPLANE_OP_DOMAIN`: compute a factorial, and copy a buffer the client
+`UPCIE_IPC_OP_DOMAIN`: compute a factorial, and copy a buffer the client
 registered. A client registers memory as a memfd and never holds the device
 or the address space, so the program shows the fully mediated arrangement.
 `upcie servers` lists the server and its
@@ -619,9 +633,9 @@ clients while the example runs.
 ## 8. Order of work
 
 Each uPCIe step is merged and released before the step in xNVMe or urdma
-that uses it, and each xNVMe step bumps `subprojects/upcie.wrap`. Steps 5 to
-10 only add to the wire, so HOMI clients and servers of different xNVMe
-releases work together until step 11.
+that uses it, and each xNVMe step bumps `subprojects/upcie.wrap`. HOMI
+serves `nvme_cplane.h` until step 11, so HOMI clients and servers of
+different xNVMe releases work together until then.
 
 1. uPCIe: merge `pci-dmamem` and `refenv`, and release.
 2. uPCIe: `upcie` with its front-end, and the built-in `perf`. Test: the
@@ -639,18 +653,16 @@ releases work together until step 11.
    6 as `upcie-test-<name>` programs, run by the uPCIe test-suite in CI on
    that rig and on every backend, and the first program of the tutorial of
    section 7, with its page.
-5. uPCIe: `pcie_cplane.h` with the header, the transport, the core
-   operations under the numbers of `nvme_cplane.h`,
-   `PCIE_CPLANE_OP_HELLO`, `PCIE_CPLANE_OP_MAP_REPORT`,
-   `PCIE_CPLANE_OP_STATUS_RECORD`, observers and `PCIE_CPLANE_OP_DOMAIN`. `nvme_cplane.h` includes it. Test:
-   `tests/test_nvme_cplane_msg.c` extended with static asserts that every
-   structure `nvme_cplane.h` keeps has its present size and offsets.
-6. xNVMe: HOMI keeps each client's credentials, answers
-   `PCIE_CPLANE_OP_HELLO` and `PCIE_CPLANE_OP_STATUS_RECORD`, and admits
-   observers. The client reports the mappings it makes with
-   `PCIE_CPLANE_OP_MAP_REPORT`. Test: in xNVMe's `test_homi.py`, a
-   client holding a queue is listed with its pid, and its mappings are gone
-   after it is killed.
+5. uPCIe: `upcie_ipc.h` and the helpers of `upcie_server.h`, beside
+   `nvme_cplane.h`, which is unchanged. Test: `tests/test_upcie_ipc.c`, a
+   client against a server forked onto a socketpair.
+6. xNVMe: HOMI serves `upcie_ipc.h` on a second socket, with its queue and
+   admin operations in `UPCIE_IPC_OP_DOMAIN`, keeps each client's
+   credentials, and admits observers. The client moves to `upcie_ipc.h` and
+   reports the mappings it makes with `UPCIE_IPC_OP_MAP_REPORT`. Test: in
+   xNVMe's `test_homi.py`, a client holding a queue is listed with its pid,
+   its mappings are gone after it is killed, and a client of the previous
+   release still runs over `nvme_cplane.h`.
 7. uPCIe: association and the address space as library objects. xNVMe
    replaces `xnvme_be_upcie_resolve_vfio_cdev()` and the device halves of its
    runtime set-up.
@@ -661,28 +673,26 @@ releases work together until step 11.
    against that server. The second program of the tutorial is added.
 10. xNVMe: HOMI rebuilt on the base. The registry is written, and the socket
     moves to `/run/upcie/`.
-11. uPCIe and xNVMe: core version 3, with the NVMe operations moved into
-    HOMI's domain payload, in one xNVMe release.
+11. xNVMe and uPCIe: HOMI stops serving `nvme_cplane.h`, and uPCIe removes
+    it and its tests.
 12. urdma: the ionic driver on `vfio-pci`, in one process, on the
     association, address-space and DMA-memory parts of steps 7 and 8. A NIC
     server follows, on the base, in the storage arrangement.
-13. uPCIe's NVMe driver, `nvme_cplane.h` and the NVMe tests move to xNVMe.
+13. uPCIe's NVMe driver and the NVMe tests move to xNVMe.
     uPCIe's CI then tests its layers on the `edu` device, on NVMe
     controllers as PCIe devices, and on the emulated GPU and RDMA NIC.
 
-No step above depends on a GPU server adopting the core protocol.
+No step above depends on a GPU server adopting the protocol.
 
 ## 9. Open questions
 
-1. Is `PCIE_CPLANE_OP_HELLO` the way into messages of any length while the
-   core version is 2, or do the status record and `PCIE_CPLANE_OP_DOMAIN`
-   wait for core version 3?
-2. Do limits per uid on pinned memory belong in the base, which owns the
+1. Do limits per uid on pinned memory belong in the base, which owns the
    registrations, or in each domain?
 
 ## 10. What was not verified
 
-Nothing was built or run.
+Of the plan, only the protocol of section 3 was built and run, by
+`tests/test_upcie_ipc.c` against a test server. No real server speaks it.
 
 The HOMI functions cited were read on xNVMe `main`. The division of HOMI's
 code into layer and domain was done by reading, not by moving code, and the
