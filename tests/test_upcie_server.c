@@ -1123,6 +1123,40 @@ test_send_refuses_an_oversized_reply(void)
 	return 0;
 }
 
+/**
+ * Every operation refuses a command shorter than upcie_ipc_op_cmd_nbytes()
+ * gives, and the connection goes on
+ */
+static int
+test_short_commands_are_refused(void)
+{
+	static uint8_t buf[SERVER_MSG_NBYTES_MAX];
+	struct upcie_ipc_conn conn;
+
+	if (conn_open(&conn)) {
+		return -1;
+	}
+	for (uint32_t op = UPCIE_IPC_OP_VERSION + 1; op <= UPCIE_IPC_OP_DOMAIN; ++op) {
+		struct upcie_ipc_hdr msg = {.op = (uint16_t)op, .nbytes = sizeof(msg)};
+		int err;
+
+		if (upcie_ipc_op_cmd_nbytes(op) <= sizeof(msg)) {
+			continue;
+		}
+		err = upcie_ipc_conn_request(&conn, &msg, sizeof(msg), NULL, 0, NULL, NULL);
+		if (err != -EINVAL) {
+			printf("# FAILED: op(%u) with the header alone; err(%d)\n", op, err);
+			return -1;
+		}
+	}
+	if (!conn_status(&conn, buf, sizeof(buf))) {
+		return -1;
+	}
+	upcie_ipc_conn_close(&conn);
+
+	return 0;
+}
+
 static int
 conn_raw(void)
 {
@@ -1231,6 +1265,7 @@ main(void)
 		 test_reported_mappings_do_not_block_dma_map},
 		{"send_refuses_an_oversized_reply", test_send_refuses_an_oversized_reply},
 		{"failed_version_closes", test_failed_version_closes},
+		{"short_commands_are_refused", test_short_commands_are_refused},
 		{"status_says_when_maps_are_cut", test_status_says_when_maps_are_cut},
 	};
 	char dir[] = "/tmp/upcie-test-server-XXXXXX";

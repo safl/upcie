@@ -177,8 +177,13 @@ needs, are on the branch `pci-dmamem`.
 `include/upcie/upcie_ipc.h` (prefix `upcie_ipc_`) defines the protocol
 between a client and any device server, and `include/upcie/upcie_server.h`
 (prefix `upcie_server_`) the helpers for the server's end. The protocol
-defines no domains. Messages travel on a `SOCK_SEQPACKET` unix socket, one
-message per packet, with descriptors passed by `SCM_RIGHTS`.
+defines no domains. Its specification is `docs/src/upcie_ipc.md`. The
+messages are C structures in `include/upcie/upcie_ipc_msg.h`, as the kernel's
+UAPI headers define vfio and iommufd, and the specification includes them
+from that header. The header asserts every size and offset, and switches over
+every operation so that the compiler checks the operations' values.
+Messages travel on a `SOCK_SEQPACKET` unix socket, one message per packet,
+with descriptors passed by `SCM_RIGHTS`.
 
 ### What it takes from vfio-user
 
