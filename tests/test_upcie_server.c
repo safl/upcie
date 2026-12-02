@@ -1,0 +1,934 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Copyright (c) Simon Andreas Frimann Lund <os@safl.dk>
+
+/**
+ * Run the server base of upcie_server.h against clients in another process
+ * ========================================================================
+ *
+ * A server is forked that serves one device with no hardware behind it: its
+ * heap is a memfd without an IOMMU, its BAR0 a memfd, and its mapper records
+ * what it is asked to map. Its domain, "upcie-test 1", echoes messages,
+ * admits the next client as an observer when asked, counts resets and
+ * releases, and reports the counts as the status's domain blob. The clients
+ * connect to it by path, as clients of a real server do.
+ */
+#define _GNU_SOURCE
+#include <upcie/upcie.h>
+#include <sys/wait.h>
+
+#define SERVER_MSG_NBYTES_MAX (16 * 1024)
+#define SERVER_DOMAIN "upcie-test 1"
+#define SERVER_HEAP_NBYTES (2 * 1024 * 1024)
+#define SERVER_BAR0_NBYTES (1024 * 1024)
+#define SERVER_IOAS_ID 7
+#define DOMAIN_ADMIT_OBSERVER 'O'
+#define DOMAIN_QUIT 'Q'
+
+struct counts {
+	int maps;
+	int unmaps;
+	int resets;
+	int releases;
+	int held_at_release; ///< Releases that found the client's mappings still there
+};
+
+static struct upcie_server g_srv;
+static struct counts g_counts;
+static int g_admit_observer;
+static int g_quit;
+static int g_bar0 = -1;
+static int g_held[UPCIE_IPC_FDS_MAX];
+static uint32_t g_nheld;
+static char g_path[108];
+
+static enum upcie_server_admit
+test_admit(void *UPCIE_UNUSED(arg), const struct ucred *UPCIE_UNUSED(cred))
+{
+	if (g_admit_observer) {
+		g_admit_observer = 0;
+		return UPCIE_SERVER_ADMIT_OBSERVER;
+	}
+
+	return UPCIE_SERVER_ADMIT_FULL;
+}
+
+static int
+test_dma_map(void *UPCIE_UNUSED(arg), int UPCIE_UNUSED(fd),
+	     const struct upcie_ipc_dma_map *UPCIE_UNUSED(cmd), uint64_t *UPCIE_UNUSED(iova),
+	     uint64_t *desc_offset)
+{
+	g_counts.maps += 1;
+	*desc_offset = 0;
+
+	return 0;
+}
+
+static int
+test_dma_unmap(void *UPCIE_UNUSED(arg), uint64_t UPCIE_UNUSED(iova), uint64_t UPCIE_UNUSED(size))
+{
+	g_counts.unmaps += 1;
+
+	return 0;
+}
+
+static int
+test_handle(void *UPCIE_UNUSED(arg), struct upcie_server_conn *UPCIE_UNUSED(conn),
+	    struct upcie_ipc_hdr *msg, size_t UPCIE_UNUSED(buf_nbytes), int *fds, uint32_t nfds,
+	    int *reply_fds, uint32_t *reply_nfds)
+{
+	uint8_t first = (msg->nbytes > sizeof(*msg)) ? ((uint8_t *)msg)[sizeof(*msg)] : 0;
+
+	upcie_ipc_fds_close(g_held, &g_nheld);
+
+	if (first == DOMAIN_ADMIT_OBSERVER) {
+		g_admit_observer = 1;
+	} else if (first == DOMAIN_QUIT) {
+		g_quit = 1;
+	}
+	for (uint32_t i = 0; i < nfds; ++i) {
+		g_held[g_nheld++] = fds[i];
+		reply_fds[(*reply_nfds)++] = fds[i];
+		fds[i] = -1;
+	}
+
+	return (int)msg->nbytes;
+}
+
+static int
+test_region_info(void *UPCIE_UNUSED(arg), uint32_t UPCIE_UNUSED(dev_index),
+		 struct vfio_region_info *info, size_t UPCIE_UNUSED(info_nbytes), int *fd)
+{
+	if (info->index != VFIO_PCI_BAR0_REGION_INDEX) {
+		return -EINVAL;
+	}
+	memset(info, 0, sizeof(*info));
+	info->argsz = sizeof(*info);
+	info->index = VFIO_PCI_BAR0_REGION_INDEX;
+	info->flags = VFIO_REGION_INFO_FLAG_READ | VFIO_REGION_INFO_FLAG_WRITE |
+		      VFIO_REGION_INFO_FLAG_MMAP;
+	info->size = SERVER_BAR0_NBYTES;
+	*fd = g_bar0;
+
+	return sizeof(*info);
+}
+
+static int
+test_reset(void *UPCIE_UNUSED(arg), uint32_t UPCIE_UNUSED(dev_index))
+{
+	g_counts.resets += 1;
+
+	return 0;
+}
+
+static void
+test_release(void *UPCIE_UNUSED(arg), struct upcie_server_conn *conn)
+{
+	g_counts.releases += 1;
+	for (int i = 0; i < UPCIE_SERVER_MAPS_MAX; ++i) {
+		if (g_srv.maps[i].used && (g_srv.maps[i].status.client == conn->id)) {
+			g_counts.held_at_release += 1;
+			break;
+		}
+	}
+}
+
+static int
+test_status(void *UPCIE_UNUSED(arg), void *buf, size_t nbytes)
+{
+	if (nbytes < sizeof(g_counts)) {
+		return -EMSGSIZE;
+	}
+	memcpy(buf, &g_counts, sizeof(g_counts));
+
+	return sizeof(g_counts);
+}
+
+/**
+ * Set up the server and serve until a client sends DOMAIN_QUIT; never returns
+ */
+static void
+serve(void)
+{
+	static struct dmamem dmem;
+	static struct dmamem_heap heap;
+	struct upcie_server *srv = &g_srv;
+	struct upcie_server_dev *dev;
+	size_t desc_offset = 0;
+
+	upcie_server_init(srv);
+	srv->msg_nbytes_max = SERVER_MSG_NBYTES_MAX;
+
+	if (dmamem_from_memfd(&dmem, NULL, SERVER_HEAP_NBYTES, 4096) ||
+	    dmamem_heap_init(&heap, &dmem, 4096) ||
+	    dmamem_heap_alloc(&heap, hostmem_shared_desc_nbytes(0), &desc_offset) ||
+	    hostmem_shared_desc_fill_arithmetic(dmamem_heap_at_va(&heap, desc_offset),
+						SERVER_HEAP_NBYTES, dmem.base_iova)) {
+		_exit(2);
+	}
+	srv->heap = &heap;
+	srv->heap_desc_offset = desc_offset;
+
+	g_bar0 = memfd_create("upcie-test-bar0", MFD_CLOEXEC);
+	srv->aspace_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+	if ((g_bar0 < 0) || ftruncate(g_bar0, SERVER_BAR0_NBYTES) || (srv->aspace_fd < 0)) {
+		_exit(2);
+	}
+	srv->aspace.kind = UPCIE_IPC_ASPACE_KIND_IOMMUFD;
+	srv->aspace.iova_policy = UPCIE_IPC_IOVA_POLICY_VA;
+	srv->aspace.ioas_id = SERVER_IOAS_ID;
+
+	dev = &srv->devs[0];
+	snprintf(dev->status.bdf, sizeof(dev->status.bdf), "0000:00:00.0");
+	dev->status.vendor_id = 0x1234;
+	dev->status.device_id = 0x11e8;
+	dev->status.backend = UPCIE_IPC_BACKEND_VFIO_CDEV;
+	dev->status.iommu_group = -1;
+	dev->info.flags = VFIO_DEVICE_FLAGS_PCI | VFIO_DEVICE_FLAGS_RESET;
+	dev->info.num_regions = VFIO_PCI_NUM_REGIONS;
+	dev->info.num_irqs = VFIO_PCI_NUM_IRQS;
+	srv->ndevs = 1;
+
+	srv->ops = (struct upcie_server_aspace_ops){.dma_map = test_dma_map,
+						    .dma_unmap = test_dma_unmap};
+	srv->domain = (struct upcie_server_domain){
+		.name = SERVER_DOMAIN,
+		.handle = test_handle,
+		.region_info = test_region_info,
+		.reset = test_reset,
+		.release = test_release,
+		.status = test_status,
+	};
+	srv->admit = test_admit;
+
+	if (upcie_server_listen(srv, g_path)) {
+		_exit(2);
+	}
+
+	while (!g_quit) {
+		struct pollfd pfds[UPCIE_SERVER_CONNS_MAX + 1];
+		int n = upcie_server_pollfds(srv, pfds, UPCIE_SERVER_CONNS_MAX + 1);
+
+		if (poll(pfds, n, -1) < 0) {
+			_exit(errno == EINTR ? 0 : 3);
+		}
+		for (int i = 0; i < n; ++i) {
+			if (pfds[i].revents &&
+			    upcie_server_step(srv, pfds[i].fd, pfds[i].revents)) {
+				_exit(4);
+			}
+		}
+	}
+
+	upcie_server_term(srv);
+	_exit(0);
+}
+
+static int
+conn_open(struct upcie_ipc_conn *conn)
+{
+	int err = upcie_ipc_conn_open(conn, g_path);
+
+	if (err) {
+		printf("# FAILED: upcie_ipc_conn_open(); err(%d)\n", err);
+	}
+
+	return err;
+}
+
+/**
+ * Read the status into buf; return it, or NULL on failure
+ */
+static struct upcie_ipc_status *
+conn_status(struct upcie_ipc_conn *conn, uint8_t *buf, size_t nbytes)
+{
+	struct upcie_ipc_status *status = NULL;
+	size_t status_nbytes = 0;
+	int err;
+
+	err = upcie_ipc_conn_status(conn, buf, nbytes, &status, &status_nbytes);
+	if (err) {
+		printf("# FAILED: upcie_ipc_conn_status(); err(%d)\n", err);
+		return NULL;
+	}
+
+	return status;
+}
+
+/**
+ * Wait until the server lists nclients clients, since it sees a disconnect
+ * only when it next polls
+ */
+static struct upcie_ipc_status *
+conn_status_clients(struct upcie_ipc_conn *conn, uint8_t *buf, size_t nbytes, uint16_t nclients)
+{
+	for (int i = 0; i < 1000; ++i) {
+		struct upcie_ipc_status *status = conn_status(conn, buf, nbytes);
+
+		if (!status || (status->nclients == nclients)) {
+			return status;
+		}
+		usleep(1000);
+	}
+
+	printf("# FAILED: the server did not come to %u clients\n", nclients);
+	return NULL;
+}
+
+static const struct counts *
+status_counts(const struct upcie_ipc_status *status)
+{
+	return (const void *)((const uint8_t *)status + status->nbytes);
+}
+
+static int
+test_version_names_the_domain(void)
+{
+	struct upcie_ipc_conn conn;
+
+	if (conn_open(&conn)) {
+		return -1;
+	}
+	if (strcmp(conn.domain_name, SERVER_DOMAIN) ||
+	    (conn.msg_nbytes_max != SERVER_MSG_NBYTES_MAX) || conn.flags) {
+		printf("# FAILED: version gave domain(%s) max(%u) flags(0x%x)\n", conn.domain_name,
+		       conn.msg_nbytes_max, conn.flags);
+		return -1;
+	}
+	upcie_ipc_conn_close(&conn);
+
+	return 0;
+}
+
+static int
+test_attach_passes_heap_and_aspace(void)
+{
+	struct upcie_ipc_attach attach;
+	const struct hostmem_shared_desc *desc;
+	struct upcie_ipc_conn conn;
+	int err, heap_fd, aspace_fd;
+	uint8_t *heap;
+
+	if (conn_open(&conn)) {
+		return -1;
+	}
+
+	err = upcie_ipc_conn_attach(&conn, 1, &attach, &heap_fd, &aspace_fd);
+	if (err != -ENODEV) {
+		printf("# FAILED: attach to a device the server lacks; err(%d)\n", err);
+		return -1;
+	}
+	err = upcie_ipc_conn_attach(&conn, 0, &attach, &heap_fd, &aspace_fd);
+	if (err || (heap_fd < 0) || (aspace_fd < 0) ||
+	    (attach.heap_nbytes != SERVER_HEAP_NBYTES) || (attach.ioas_id != SERVER_IOAS_ID) ||
+	    strcmp(attach.bdf, "0000:00:00.0") ||
+	    (attach.iova_policy != UPCIE_IPC_IOVA_POLICY_VA)) {
+		printf("# FAILED: attach; err(%d) heap_fd(%d) aspace_fd(%d) heap(%" PRIu64
+		       ") ioas(%u)\n",
+		       err, heap_fd, aspace_fd, attach.heap_nbytes, attach.ioas_id);
+		return -1;
+	}
+
+	heap = mmap(NULL, attach.heap_nbytes, PROT_READ, MAP_SHARED, heap_fd, 0);
+	if (heap == MAP_FAILED) {
+		printf("# FAILED: mmap() of the heap; errno(%d)\n", errno);
+		return -1;
+	}
+	desc = (const void *)(heap + attach.heap_desc_offset);
+	if ((desc->version != HOSTMEM_SHARED_DESC_VERSION) ||
+	    (desc->kind != HOSTMEM_SHARED_ARITHMETIC) || (desc->nbytes != SERVER_HEAP_NBYTES)) {
+		printf("# FAILED: the heap's description is not the server's\n");
+		return -1;
+	}
+	munmap(heap, attach.heap_nbytes);
+	close(heap_fd);
+	close(aspace_fd);
+	upcie_ipc_conn_close(&conn);
+
+	return 0;
+}
+
+static int
+test_heap_memory_belongs_to_its_client(void)
+{
+	struct upcie_ipc_conn a, b;
+	uint64_t offset = 0, other = 0;
+	int err;
+
+	if (conn_open(&a) || conn_open(&b)) {
+		return -1;
+	}
+
+	err = upcie_ipc_conn_heap_alloc(&a, 4096, 0, &offset);
+	if (err || !offset) {
+		printf("# FAILED: heap alloc; err(%d) offset(%" PRIu64 ")\n", err, offset);
+		return -1;
+	}
+	err = upcie_ipc_conn_heap_alloc(&b, 4096, 0, &other);
+	if (err || (other == offset)) {
+		printf("# FAILED: a second allocation; err(%d) offset(%" PRIu64 ")\n", err, other);
+		return -1;
+	}
+	err = upcie_ipc_conn_heap_free(&b, offset);
+	if (err != -ENOENT) {
+		printf("# FAILED: freeing another client's memory; err(%d)\n", err);
+		return -1;
+	}
+	err = upcie_ipc_conn_heap_free(&a, offset);
+	if (err) {
+		printf("# FAILED: heap free; err(%d)\n", err);
+		return -1;
+	}
+	err = upcie_ipc_conn_heap_free(&a, offset);
+	if (err != -ENOENT) {
+		printf("# FAILED: freeing twice; err(%d)\n", err);
+		return -1;
+	}
+
+	upcie_ipc_conn_close(&a);
+	upcie_ipc_conn_close(&b);
+
+	return 0;
+}
+
+static int
+test_region_needs_attach(void)
+{
+	struct vfio_region_info info = {0};
+	struct vfio_device_info dinfo = {0};
+	struct upcie_ipc_attach attach;
+	struct upcie_ipc_conn conn;
+	int err, fd, heap_fd, aspace_fd;
+	struct stat st;
+
+	if (conn_open(&conn)) {
+		return -1;
+	}
+
+	err = upcie_ipc_conn_device_info(&conn, 0, &dinfo);
+	if (err || (dinfo.num_regions != VFIO_PCI_NUM_REGIONS)) {
+		printf("# FAILED: device info before attach; err(%d)\n", err);
+		return -1;
+	}
+	err = upcie_ipc_conn_region_info(&conn, 0, VFIO_PCI_BAR0_REGION_INDEX, &info, sizeof(info),
+					 &fd);
+	if (err != -EPERM) {
+		printf("# FAILED: region info before attach; err(%d)\n", err);
+		return -1;
+	}
+
+	err = upcie_ipc_conn_attach(&conn, 0, &attach, &heap_fd, &aspace_fd);
+	if (err) {
+		printf("# FAILED: attach; err(%d)\n", err);
+		return -1;
+	}
+	close(heap_fd);
+	close(aspace_fd);
+
+	err = upcie_ipc_conn_region_info(&conn, 0, VFIO_PCI_BAR0_REGION_INDEX, &info, sizeof(info),
+					 &fd);
+	if (err || (fd < 0) || fstat(fd, &st) || (st.st_size != SERVER_BAR0_NBYTES)) {
+		printf("# FAILED: region info after attach; err(%d) fd(%d)\n", err, fd);
+		return -1;
+	}
+	close(fd);
+	upcie_ipc_conn_close(&conn);
+
+	return 0;
+}
+
+static int
+test_reset_waits_for_the_only_user(void)
+{
+	static uint8_t buf[SERVER_MSG_NBYTES_MAX];
+	struct upcie_ipc_attach attach;
+	struct upcie_ipc_conn a, b;
+	struct upcie_ipc_status *status;
+	int err, heap_fd, aspace_fd, resets;
+
+	if (conn_open(&a) || conn_open(&b)) {
+		return -1;
+	}
+	for (int i = 0; i < 2; ++i) {
+		err = upcie_ipc_conn_attach(i ? &b : &a, 0, &attach, &heap_fd, &aspace_fd);
+		if (err) {
+			printf("# FAILED: attach; err(%d)\n", err);
+			return -1;
+		}
+		close(heap_fd);
+		close(aspace_fd);
+	}
+
+	err = upcie_ipc_conn_device_reset(&a, 0);
+	if (err != -EBUSY) {
+		printf("# FAILED: reset of a shared device; err(%d)\n", err);
+		return -1;
+	}
+
+	upcie_ipc_conn_close(&b);
+	status = conn_status_clients(&a, buf, sizeof(buf), 1);
+	if (!status) {
+		return -1;
+	}
+	resets = status_counts(status)->resets;
+
+	err = upcie_ipc_conn_device_reset(&a, 0);
+	status = conn_status(&a, buf, sizeof(buf));
+	if (err || !status || (status_counts(status)->resets != resets + 1)) {
+		printf("# FAILED: reset by the only user; err(%d)\n", err);
+		return -1;
+	}
+	upcie_ipc_conn_close(&a);
+
+	return 0;
+}
+
+static int
+test_dma_maps_go_with_their_client(void)
+{
+	static uint8_t buf[SERVER_MSG_NBYTES_MAX];
+	struct upcie_ipc_dma_map map = {
+		.flags = UPCIE_IPC_DMA_MAP_FLAG_READ | UPCIE_IPC_DMA_MAP_FLAG_WRITE,
+		.address = 0x40000000,
+		.size = 0x200000,
+		.page_size = 4096,
+	};
+	struct upcie_ipc_status *status;
+	struct upcie_ipc_status_map *entry = NULL;
+	struct upcie_ipc_status_client *client;
+	struct upcie_ipc_conn a, b;
+	struct counts before;
+	int err, memfd;
+
+	if (conn_open(&a) || conn_open(&b)) {
+		return -1;
+	}
+	memfd = memfd_create("upcie-test-dma", MFD_CLOEXEC);
+	assert((memfd >= 0) && !ftruncate(memfd, 0x200000));
+
+	status = conn_status_clients(&b, buf, sizeof(buf), 2);
+	if (!status) {
+		return -1;
+	}
+	before = *status_counts(status);
+
+	err = upcie_ipc_conn_dma_map(&a, &map, memfd);
+	if (err) {
+		printf("# FAILED: dma map; err(%d)\n", err);
+		return -1;
+	}
+	map.address = 0x40100000;
+	err = upcie_ipc_conn_dma_map(&b, &map, memfd);
+	if (err != -EEXIST) {
+		printf("# FAILED: an overlapping dma map of another client; err(%d)\n", err);
+		return -1;
+	}
+	err = upcie_ipc_conn_dma_unmap(&b, 0x40000000, 0x200000);
+	if (err != -ENOENT) {
+		printf("# FAILED: unmap of another client's mapping; err(%d)\n", err);
+		return -1;
+	}
+	close(memfd);
+
+	status = conn_status(&b, buf, sizeof(buf));
+	if (!status) {
+		return -1;
+	}
+	for (uint16_t i = 0; i < status->nmaps; ++i) {
+		struct upcie_ipc_status_map *m =
+			upcie_ipc_status_entry(status, UPCIE_IPC_STATUS_PART_MAP, i);
+
+		if ((m->kind == UPCIE_IPC_MAP_KIND_HOST_FD) && (m->iova == 0x40000000)) {
+			entry = m;
+		}
+	}
+	client = NULL;
+	for (uint16_t i = 0; entry && (i < status->nclients); ++i) {
+		struct upcie_ipc_status_client *c =
+			upcie_ipc_status_entry(status, UPCIE_IPC_STATUS_PART_CLIENT, i);
+
+		if (c->id == entry->client) {
+			client = c;
+		}
+	}
+	if (!entry || !client || (entry->nbytes != 0x200000) ||
+	    (client->nmaps[UPCIE_IPC_MAP_KIND_HOST_FD] != 1) || (client->pid != getpid())) {
+		printf("# FAILED: the status does not list the mapping as the client's\n");
+		return -1;
+	}
+
+	upcie_ipc_conn_close(&a);
+	status = conn_status_clients(&b, buf, sizeof(buf), 1);
+	if (!status) {
+		return -1;
+	}
+	if (status->nmaps || (status_counts(status)->unmaps != before.unmaps + 1) ||
+	    (status_counts(status)->releases != before.releases + 1) ||
+	    (status_counts(status)->held_at_release != before.held_at_release + 1)) {
+		printf("# FAILED: after the client went, nmaps(%u) unmaps(%d) releases(%d) "
+		       "held(%d)\n",
+		       status->nmaps, status_counts(status)->unmaps,
+		       status_counts(status)->releases, status_counts(status)->held_at_release);
+		return -1;
+	}
+	upcie_ipc_conn_close(&b);
+
+	return 0;
+}
+
+static int
+test_reported_mappings_are_not_unmapped(void)
+{
+	struct upcie_ipc_map_report rep = {
+		.kind = UPCIE_IPC_MAP_KIND_HOST,
+		.iova = 0x80000000,
+		.nbytes = 0x1000,
+	};
+	struct upcie_ipc_conn conn;
+	int err;
+
+	if (conn_open(&conn)) {
+		return -1;
+	}
+	err = upcie_ipc_conn_map_report(&conn, &rep);
+	if (err) {
+		printf("# FAILED: map report; err(%d)\n", err);
+		return -1;
+	}
+	err = upcie_ipc_conn_dma_unmap(&conn, rep.iova, rep.nbytes);
+	if (err != -ENOENT) {
+		printf("# FAILED: DMA_UNMAP of a reported mapping; err(%d)\n", err);
+		return -1;
+	}
+	rep.removed = 1;
+	err = upcie_ipc_conn_map_report(&conn, &rep);
+	if (err) {
+		printf("# FAILED: report of the removal; err(%d)\n", err);
+		return -1;
+	}
+	err = upcie_ipc_conn_map_report(&conn, &rep);
+	if (err != -ENOENT) {
+		printf("# FAILED: report of a removal twice; err(%d)\n", err);
+		return -1;
+	}
+	upcie_ipc_conn_close(&conn);
+
+	return 0;
+}
+
+static int
+test_observer_reads_only(void)
+{
+	static uint8_t buf[SERVER_MSG_NBYTES_MAX];
+	uint8_t cmd[sizeof(struct upcie_ipc_hdr) + 1] = {0};
+	struct upcie_ipc_hdr *msg = (void *)cmd;
+	struct vfio_device_info dinfo = {0};
+	struct upcie_ipc_attach attach;
+	struct upcie_ipc_status *status;
+	struct upcie_ipc_conn a, obs;
+	int err, heap_fd, aspace_fd, found = 0;
+
+	if (conn_open(&a)) {
+		return -1;
+	}
+	msg->op = UPCIE_IPC_OP_DOMAIN;
+	msg->nbytes = sizeof(cmd);
+	cmd[sizeof(*msg)] = DOMAIN_ADMIT_OBSERVER;
+	err = upcie_ipc_conn_request(&a, msg, sizeof(cmd), NULL, 0, NULL, NULL);
+	if (err || conn_open(&obs)) {
+		printf("# FAILED: asking for an observer; err(%d)\n", err);
+		return -1;
+	}
+	if (!(obs.flags & UPCIE_IPC_VERSION_FLAG_OBSERVER)) {
+		printf("# FAILED: version did not say observer; flags(0x%x)\n", obs.flags);
+		return -1;
+	}
+
+	err = upcie_ipc_conn_attach(&obs, 0, &attach, &heap_fd, &aspace_fd);
+	if ((err != -EPERM) || (heap_fd != -1)) {
+		printf("# FAILED: an observer attached; err(%d)\n", err);
+		return -1;
+	}
+	err = upcie_ipc_conn_device_info(&obs, 0, &dinfo);
+	status = conn_status(&obs, buf, sizeof(buf));
+	if (err || !status) {
+		printf("# FAILED: an observer read nothing; err(%d)\n", err);
+		return -1;
+	}
+	for (uint16_t i = 0; i < status->nclients; ++i) {
+		struct upcie_ipc_status_client *c =
+			upcie_ipc_status_entry(status, UPCIE_IPC_STATUS_PART_CLIENT, i);
+
+		found += (c->flags & UPCIE_IPC_CLIENT_FLAG_OBSERVER) ? 1 : 0;
+	}
+	if (found != 1) {
+		printf("# FAILED: the status lists %d observers\n", found);
+		return -1;
+	}
+
+	upcie_ipc_conn_close(&obs);
+	upcie_ipc_conn_close(&a);
+
+	return 0;
+}
+
+/**
+ * More mappings than one status message holds are listed in part, and the
+ * status says so
+ */
+static int
+test_status_says_when_maps_are_cut(void)
+{
+	static uint8_t buf[SERVER_MSG_NBYTES_MAX];
+	struct upcie_ipc_map_report rep = {.kind = UPCIE_IPC_MAP_KIND_HOST, .nbytes = 0x1000};
+	struct upcie_ipc_status *status;
+	struct upcie_ipc_conn conn;
+	const int nreports = 500;
+	int err;
+
+	if (conn_open(&conn)) {
+		return -1;
+	}
+	for (int i = 0; i < nreports; ++i) {
+		rep.iova = 0x100000000ULL + (uint64_t)i * 0x1000;
+		err = upcie_ipc_conn_map_report(&conn, &rep);
+		if (err) {
+			printf("# FAILED: map report %d; err(%d)\n", i, err);
+			return -1;
+		}
+	}
+
+	status = conn_status(&conn, buf, sizeof(buf));
+	if (!status || !(status->flags & UPCIE_IPC_STATUS_FLAG_MAPS_CUT) ||
+	    (status->nmaps >= nreports) || !status->nmaps) {
+		printf("# FAILED: a status of %d mappings; flags(0x%x) nmaps(%u)\n", nreports,
+		       status ? status->flags : 0, status ? status->nmaps : 0);
+		return -1;
+	}
+	upcie_ipc_conn_close(&conn);
+
+	return 0;
+}
+
+static int
+test_heap_alignment_must_be_a_power_of_two(void)
+{
+	uint64_t offset = 0;
+	struct upcie_ipc_conn a;
+	int err;
+
+	if (conn_open(&a)) {
+		return -1;
+	}
+	err = upcie_ipc_conn_heap_alloc(&a, 8192, 3, &offset);
+	if (err != -EINVAL) {
+		printf("# FAILED: alignment 3; err(%d) offset(%" PRIu64 ")\n", err, offset);
+		return -1;
+	}
+	err = upcie_ipc_conn_heap_alloc(&a, 8192, UINT64_MAX, &offset);
+	if (err != -EINVAL) {
+		printf("# FAILED: alignment UINT64_MAX; err(%d) offset(%" PRIu64 ")\n", err,
+		       offset);
+		return -1;
+	}
+	upcie_ipc_conn_close(&a);
+
+	return 0;
+}
+
+/**
+ * The server does not verify what a client reports, so it does not refuse
+ * another client's DMA_MAP for it
+ */
+static int
+test_reported_mappings_do_not_block_dma_map(void)
+{
+	struct upcie_ipc_map_report rep = {
+		.kind = UPCIE_IPC_MAP_KIND_HOST,
+		.iova = 0,
+		.nbytes = UINT64_MAX,
+	};
+	struct upcie_ipc_dma_map map = {
+		.flags = UPCIE_IPC_DMA_MAP_FLAG_READ | UPCIE_IPC_DMA_MAP_FLAG_WRITE,
+		.address = 0x100000,
+		.size = 0x200000,
+		.page_size = 4096,
+	};
+	struct upcie_ipc_conn a, b;
+	int err, memfd;
+
+	if (conn_open(&a) || conn_open(&b)) {
+		return -1;
+	}
+	err = upcie_ipc_conn_map_report(&a, &rep);
+	if (err) {
+		printf("# FAILED: report of all IOVAs; err(%d)\n", err);
+		return -1;
+	}
+	memfd = memfd_create("upcie-test-dma", MFD_CLOEXEC);
+	assert((memfd >= 0) && !ftruncate(memfd, 0x200000));
+	err = upcie_ipc_conn_dma_map(&b, &map, memfd);
+	close(memfd);
+	if (err) {
+		printf("# FAILED: DMA_MAP beside a reported mapping; err(%d)\n", err);
+		return -1;
+	}
+	rep.iova = 0x1000;
+	err = upcie_ipc_conn_map_report(&a, &rep);
+	if (err != -EINVAL) {
+		printf("# FAILED: report of a range that wraps; err(%d)\n", err);
+		return -1;
+	}
+	upcie_ipc_conn_close(&a);
+	upcie_ipc_conn_close(&b);
+
+	return 0;
+}
+
+static int
+conn_raw(void)
+{
+	struct timeval timeout = {.tv_sec = 5};
+	struct sockaddr_un addr = {.sun_family = AF_UNIX};
+	int sock;
+
+	sock = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+	assert(sock >= 0);
+	snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", g_path);
+	assert(!connect(sock, (struct sockaddr *)&addr, sizeof(addr)));
+	assert(!setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)));
+
+	return sock;
+}
+
+/**
+ * Send VERSION proposing msg_nbytes_max; return 0 or the errno of the reply
+ */
+static int
+version_raw(int sock, uint32_t msg_nbytes_max)
+{
+	struct upcie_ipc_version version = {
+		.hdr = {.op = UPCIE_IPC_OP_VERSION, .nbytes = sizeof(version)},
+		.major = UPCIE_IPC_VERSION_MAJOR,
+		.minor = UPCIE_IPC_VERSION_MINOR,
+		.msg_nbytes_max = msg_nbytes_max,
+		.fds_max = UPCIE_IPC_FDS_MAX,
+	};
+	int err;
+
+	err = upcie_ipc_send(sock, &version.hdr, NULL, 0);
+	if (!err) {
+		err = upcie_ipc_recv(sock, &version.hdr, sizeof(version), NULL, NULL, 0);
+	}
+	if (err) {
+		return err;
+	}
+
+	return (version.hdr.flags & UPCIE_IPC_HDR_FLAG_ERROR) ? -(int)version.hdr.error : 0;
+}
+
+static int
+closed_by_server(int sock)
+{
+	struct upcie_ipc_hdr msg;
+
+	return upcie_ipc_recv(sock, &msg, sizeof(msg), NULL, NULL, 0) == -ENOTCONN;
+}
+
+/**
+ * A failed VERSION, and a VERSION after the version is settled, end the
+ * connection
+ */
+static int
+test_failed_version_closes(void)
+{
+	int sock, err;
+
+	sock = conn_raw();
+	err = version_raw(sock, 100);
+	if ((err != -EINVAL) || !closed_by_server(sock)) {
+		printf("# FAILED: VERSION with too small a limit; err(%d)\n", err);
+		return -1;
+	}
+	close(sock);
+
+	sock = conn_raw();
+	err = version_raw(sock, SERVER_MSG_NBYTES_MAX);
+	if (err) {
+		printf("# FAILED: VERSION; err(%d)\n", err);
+		return -1;
+	}
+	err = version_raw(sock, SERVER_MSG_NBYTES_MAX);
+	if ((err != -EPROTO) || !closed_by_server(sock)) {
+		printf("# FAILED: a second VERSION; err(%d)\n", err);
+		return -1;
+	}
+	close(sock);
+
+	return 0;
+}
+
+int
+main(void)
+{
+	struct {
+		const char *name;
+		int (*fn)(void);
+	} tests[] = {
+		{"version_names_the_domain", test_version_names_the_domain},
+		{"attach_passes_heap_and_aspace", test_attach_passes_heap_and_aspace},
+		{"heap_memory_belongs_to_its_client", test_heap_memory_belongs_to_its_client},
+		{"region_needs_attach", test_region_needs_attach},
+		{"reset_waits_for_the_only_user", test_reset_waits_for_the_only_user},
+		{"dma_maps_go_with_their_client", test_dma_maps_go_with_their_client},
+		{"reported_mappings_are_not_unmapped", test_reported_mappings_are_not_unmapped},
+		{"observer_reads_only", test_observer_reads_only},
+		{"heap_alignment_must_be_a_power_of_two",
+		 test_heap_alignment_must_be_a_power_of_two},
+		{"reported_mappings_do_not_block_dma_map",
+		 test_reported_mappings_do_not_block_dma_map},
+		{"failed_version_closes", test_failed_version_closes},
+		{"status_says_when_maps_are_cut", test_status_says_when_maps_are_cut},
+	};
+	char dir[] = "/tmp/upcie-test-server-XXXXXX";
+	uint8_t cmd[sizeof(struct upcie_ipc_hdr) + 1] = {0};
+	struct upcie_ipc_hdr *msg = (void *)cmd;
+	struct upcie_ipc_conn conn = {.sock = -1};
+	int nfailed = 0, status = 0;
+	pid_t pid;
+
+	assert(mkdtemp(dir));
+	snprintf(g_path, sizeof(g_path), "%s/server.sock", dir);
+
+	pid = fork();
+	assert(pid >= 0);
+	if (!pid) {
+		serve();
+	}
+	for (int i = 0; (i < 1000) && access(g_path, F_OK); ++i) {
+		usleep(1000);
+	}
+
+	for (size_t i = 0; i < sizeof(tests) / sizeof(*tests); ++i) {
+		int err = tests[i].fn();
+
+		printf("%s - %s\n", err ? "not ok" : "ok", tests[i].name);
+		nfailed += err ? 1 : 0;
+	}
+
+	msg->op = UPCIE_IPC_OP_DOMAIN;
+	msg->nbytes = sizeof(cmd);
+	cmd[sizeof(*msg)] = DOMAIN_QUIT;
+	if (conn_open(&conn) ||
+	    upcie_ipc_conn_request(&conn, msg, sizeof(cmd), NULL, 0, NULL, NULL)) {
+		kill(pid, SIGTERM);
+	}
+	upcie_ipc_conn_close(&conn);
+	assert(waitpid(pid, &status, 0) == pid);
+	if (!WIFEXITED(status) || WEXITSTATUS(status)) {
+		printf("# FAILED: the server exited with status(0x%x)\n", status);
+		nfailed += 1;
+	}
+	rmdir(dir);
+
+	return nfailed ? 1 : 0;
+}

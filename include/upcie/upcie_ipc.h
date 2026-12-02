@@ -185,8 +185,10 @@ enum upcie_ipc_iova_policy {
  * UPCIE_IPC_IOVA_POLICY_VA the client gives the IOVA in address; under
  * UPCIE_IPC_IOVA_POLICY_ALLOC and UPCIE_IPC_IOVA_POLICY_PHYS the server
  * chooses it and returns it there. A range overlapping a mapping is refused
- * with EEXIST. The reply names the mapping's description in the heap, which
- * without an IOMMU is a table of physical addresses, one per granule.
+ * with EEXIST, and one the address space does not allow with ERANGE; a client
+ * that chooses IOVAs learns the allowed ranges only from that refusal. The reply names the
+ * mapping's description in the heap, which without an IOMMU is a table of physical addresses, one
+ * per granule.
  */
 struct upcie_ipc_dma_map {
 	struct upcie_ipc_hdr hdr;
@@ -298,12 +300,14 @@ struct upcie_ipc_status {
 	uint16_t naspaces;
 	uint16_t nmaps;
 	uint16_t nclients;
-	uint16_t _rsvd;
+	uint16_t flags;     ///< UPCIE_IPC_STATUS_FLAG_*
 	int32_t pid;        ///< The server's
 	uint64_t started_s; ///< When the server started, in seconds since the epoch
 };
 
 UPCIE_STATIC_ASSERT(sizeof(struct upcie_ipc_status) == 40, "upcie_ipc_status changed size")
+
+#define UPCIE_IPC_STATUS_FLAG_MAPS_CUT (1U << 0) ///< The server holds more mappings than listed
 
 /**
  * How a device is bound
@@ -1087,6 +1091,100 @@ upcie_ipc_conn_dma_unmap(struct upcie_ipc_conn *conn, uint64_t address, uint64_t
 	};
 
 	return upcie_ipc_conn_request(conn, &unmap.hdr, sizeof(unmap), NULL, 0, NULL, NULL);
+}
+
+/**
+ * Attach to a device, and receive the heap and the address space
+ *
+ * @param conn The connection
+ * @param dev_index The device
+ * @param attach Filled from the reply
+ * @param heap_fd Set to the heap's memfd, or -1 when none came
+ * @param aspace_fd Set to the address space's descriptor, or -1 when none came
+ *
+ * @return 0 on success, -ENODEV for a device the server does not hold,
+ *         -EPROTO when the descriptors do not match the reply, negative errno
+ *         as upcie_ipc_conn_request(); on error no descriptor is left open
+ */
+static inline int
+upcie_ipc_conn_attach(struct upcie_ipc_conn *conn, uint32_t dev_index,
+		      struct upcie_ipc_attach *attach, int *heap_fd, int *aspace_fd)
+{
+	int fds[UPCIE_IPC_FDS_MAX];
+	uint32_t nfds = 0, want;
+	int err;
+
+	*heap_fd = -1;
+	*aspace_fd = -1;
+	memset(attach, 0, sizeof(*attach));
+	attach->hdr.op = UPCIE_IPC_OP_ATTACH;
+	attach->hdr.nbytes = sizeof(*attach);
+	attach->hdr.dev_index = dev_index;
+
+	err = upcie_ipc_conn_request(conn, &attach->hdr, sizeof(*attach), NULL, 0, fds, &nfds);
+	if (err) {
+		return err;
+	}
+	want = (attach->heap_nbytes ? 1 : 0) + (attach->aspace_fd ? 1 : 0);
+	if ((attach->hdr.nbytes < sizeof(*attach)) || (nfds != want)) {
+		upcie_ipc_fds_close(fds, &nfds);
+		return -EPROTO;
+	}
+	if (attach->heap_nbytes) {
+		*heap_fd = fds[0];
+	}
+	if (attach->aspace_fd) {
+		*aspace_fd = fds[nfds - 1];
+	}
+
+	return 0;
+}
+
+/**
+ * Allocate memory from the server's heap
+ *
+ * @param conn The connection
+ * @param nbytes How much
+ * @param align Alignment of the start, 0 for the heap's default
+ * @param offset Set to the allocation's offset in the heap
+ *
+ * @return 0 on success, -EOPNOTSUPP when the server has no heap, negative
+ *         errno as upcie_ipc_conn_request()
+ */
+static inline int
+upcie_ipc_conn_heap_alloc(struct upcie_ipc_conn *conn, uint64_t nbytes, uint64_t align,
+			  uint64_t *offset)
+{
+	struct upcie_ipc_heap_alloc alloc = {
+		.hdr = {.op = UPCIE_IPC_OP_HEAP_ALLOC, .nbytes = sizeof(alloc)},
+		.nbytes = nbytes,
+		.align = align,
+	};
+	int err;
+
+	err = upcie_ipc_conn_request(conn, &alloc.hdr, sizeof(alloc), NULL, 0, NULL, NULL);
+	if (!err) {
+		*offset = alloc.offset;
+	}
+
+	return err;
+}
+
+/**
+ * Hand memory from upcie_ipc_conn_heap_alloc() back
+ *
+ * @return 0 on success, -ENOENT when the client holds no allocation at
+ *         offset, negative errno as upcie_ipc_conn_request()
+ */
+static inline int
+upcie_ipc_conn_heap_free(struct upcie_ipc_conn *conn, uint64_t offset)
+{
+	struct upcie_ipc_heap_alloc alloc = {
+		.hdr = {.op = UPCIE_IPC_OP_HEAP_FREE, .nbytes = sizeof(alloc)},
+		.offset = offset,
+	};
+
+	return upcie_ipc_conn_request(conn, &alloc.hdr, sizeof(alloc), NULL, 0, NULL, NULL);
 }
 
 /**
