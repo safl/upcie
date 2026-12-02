@@ -307,6 +307,7 @@ struct upcie_server {
 	struct upcie_ipc_status_aspace
 		aspace;            ///< kind, iova_policy, ioas_id; the base counts the rest
 	int aspace_fd;             ///< Passed in ATTACH to clients when >= 0
+	struct iommufd *iommufd;   ///< Set by upcie_server_use_iommufd()
 	struct dmamem_heap *heap;  ///< Shared with clients, NULL for none
 	uint64_t heap_desc_offset; ///< The heap's description, in the heap
 	struct upcie_server_aspace_ops ops; ///< NULL dma_map refuses UPCIE_IPC_OP_DMA_MAP
@@ -1089,6 +1090,85 @@ send:
 	}
 
 	return 0;
+}
+
+/**
+ * Map memory passed in UPCIE_IPC_OP_DMA_MAP into the IOAS of srv->iommufd
+ *
+ * The dma_map of struct upcie_server_aspace_ops that upcie_server_use_iommufd()
+ * sets, with the server as arg. The IOAS holds the memory by the file, so the
+ * descriptor may be closed after.
+ */
+static inline int
+upcie_server_iommufd_dma_map(void *arg, int fd, const struct upcie_ipc_dma_map *cmd,
+			     uint64_t *iova, uint64_t *desc_offset)
+{
+#ifdef UPCIE_HAVE_IOMMUFD
+	struct upcie_server *srv = arg;
+	uint32_t flags = 0;
+
+	if (cmd->flags & UPCIE_IPC_DMA_MAP_FLAG_DMABUF) {
+		return -EOPNOTSUPP;
+	}
+	if (cmd->flags & UPCIE_IPC_DMA_MAP_FLAG_READ) {
+		flags |= IOMMU_IOAS_MAP_READABLE;
+	}
+	if (cmd->flags & UPCIE_IPC_DMA_MAP_FLAG_WRITE) {
+		flags |= IOMMU_IOAS_MAP_WRITEABLE;
+	}
+	if (!flags) {
+		return -EINVAL;
+	}
+	if (srv->aspace.iova_policy == UPCIE_IPC_IOVA_POLICY_VA) {
+		flags |= IOMMU_IOAS_MAP_FIXED_IOVA;
+		*iova = cmd->address;
+	}
+	*desc_offset = UPCIE_IPC_DMA_MAP_NO_DESC;
+
+	return iommufd_ioas_map_file(srv->iommufd, fd, cmd->offset, cmd->size, flags, iova);
+#else
+	(void)arg;
+	(void)fd;
+	(void)cmd;
+	(void)iova;
+	(void)desc_offset;
+
+	return -ENOTSUP;
+#endif
+}
+
+/**
+ * Remove a mapping made by upcie_server_iommufd_dma_map()
+ */
+static inline int
+upcie_server_iommufd_dma_unmap(void *arg, uint64_t iova, uint64_t size)
+{
+	struct upcie_server *srv = arg;
+
+	return iommufd_ioas_unmap(srv->iommufd, iova, size);
+}
+
+/**
+ * Serve the IOAS of an iommufd as the address space
+ *
+ * @param srv The server
+ * @param iommufd An iommufd with an allocated IOAS, which the devices are attached to
+ * @param iova_policy UPCIE_IPC_IOVA_POLICY_VA or UPCIE_IPC_IOVA_POLICY_ALLOC
+ * @param pass_fd 1 to pass the iommufd to clients in UPCIE_IPC_OP_ATTACH, so
+ *                they can map memory of their own and report it
+ */
+static inline void
+upcie_server_use_iommufd(struct upcie_server *srv, struct iommufd *iommufd,
+			 enum upcie_ipc_iova_policy iova_policy, int pass_fd)
+{
+	srv->iommufd = iommufd;
+	srv->aspace.kind = UPCIE_IPC_ASPACE_KIND_IOMMUFD;
+	srv->aspace.iova_policy = iova_policy;
+	srv->aspace.ioas_id = iommufd->ioas_id;
+	srv->aspace_fd = pass_fd ? iommufd->fd : -1;
+	srv->ops = (struct upcie_server_aspace_ops){.dma_map = upcie_server_iommufd_dma_map,
+						    .dma_unmap = upcie_server_iommufd_dma_unmap,
+						    .arg = srv};
 }
 
 #endif /* __UPCIE_SERVER_H */

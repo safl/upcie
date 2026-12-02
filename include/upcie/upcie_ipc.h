@@ -177,6 +177,7 @@ enum upcie_ipc_iova_policy {
 #define UPCIE_IPC_DMA_MAP_FLAG_READ (1U << 0)   ///< The device may read it
 #define UPCIE_IPC_DMA_MAP_FLAG_WRITE (1U << 1)  ///< The device may write it
 #define UPCIE_IPC_DMA_MAP_FLAG_DMABUF (1U << 2) ///< The descriptor is a dma-buf, not a memfd
+#define UPCIE_IPC_DMA_MAP_NO_DESC UINT64_MAX    ///< In desc_offset: the IOVA is all a client needs
 
 /**
  * UPCIE_IPC_OP_DMA_MAP: make memory passed as a descriptor reachable
@@ -197,7 +198,7 @@ struct upcie_ipc_dma_map {
 	uint64_t offset;      ///< Command: where in the descriptor the memory starts
 	uint64_t address;     ///< Command or reply: the IOVA, as above
 	uint64_t size;        ///< Command: how much
-	uint64_t desc_offset; ///< Reply: offset of the mapping's description in the heap
+	uint64_t desc_offset; ///< Reply: its description in the heap, or UPCIE_IPC_DMA_MAP_NO_DESC
 	uint32_t page_size;   ///< Command: granule, which a dma-buf does not say
 	uint32_t _rsvd;
 };
