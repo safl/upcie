@@ -116,6 +116,10 @@ if not get_option('skip-install')
     name: 'upcie',
     description: 'User-space PCIe device interaction, header-only',
     url: 'https://github.com/safl/upcie',
+    variables: [
+      'libexecdir=${prefix}' / get_option('libexecdir') / 'upcie',
+      'extensiondir=${prefix}' / get_option('datadir') / 'upcie' / 'extensions',
+    ],
   )
 endif
 
@@ -124,4 +128,5 @@ endif
 if not meson.is_subproject()
   subdir('example')
   subdir('tests')
+  subdir('tools')
 endif
