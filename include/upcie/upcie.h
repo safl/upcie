@@ -51,6 +51,7 @@ extern "C" {
 #include <fcntl.h>
 #include <inttypes.h>
 #include <linux/memfd.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -107,6 +108,7 @@ extern "C" {
 #include <upcie/dmamem_vaddr.h>
 #include <upcie/dmamem_hostmem.h>
 #include <upcie/dmamem_heap.h>
+#include <upcie/upcie_ipc_msg.h>
 #include <upcie/upcie_ipc.h>
 #include <upcie/upcie_server.h>
 
