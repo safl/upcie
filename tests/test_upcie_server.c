@@ -9,7 +9,9 @@
  * heap is a memfd without an IOMMU, its BAR0 a memfd, and its mapper records
  * what it is asked to map. Its domain, "upcie-test 1", echoes messages,
  * admits the next client as an observer when asked, counts resets and
- * releases, and reports the counts as the status's domain blob. The clients
+ * releases, and reports the counts as the status's domain blob. Asked to,
+ * it defers an echo, or the release of a client, to a thread of its own,
+ * which answers when another client says go. The clients
  * connect to it by path, as clients of a real server do.
  */
 #define _GNU_SOURCE
@@ -23,6 +25,10 @@
 #define SERVER_IOAS_ID 7
 #define DOMAIN_ADMIT_OBSERVER 'O'
 #define DOMAIN_QUIT 'Q'
+#define DOMAIN_DEFER 'D'
+#define DOMAIN_DEFER_RELEASE 'R'
+#define DOMAIN_GO 'G'
+#define DOMAIN_DONE_INLINE 'I'
 
 struct counts {
 	int maps;
@@ -30,6 +36,26 @@ struct counts {
 	int resets;
 	int releases;
 	int held_at_release; ///< Releases that found the client's mappings still there
+	int deferred;        ///< Answers and releases handed to the domain's thread
+};
+
+/**
+ * What the domain's thread owes: an echo, and a release
+ */
+struct owed {
+	pthread_mutex_t lock;
+	pthread_cond_t cond;
+	struct upcie_server_conn *echo_conn;
+	uint8_t echo[64];
+	uint32_t echo_nbytes;
+	struct upcie_server_conn *release_conn;
+	int go;
+	int stop;
+};
+
+static struct owed g_owed = {
+	.lock = PTHREAD_MUTEX_INITIALIZER,
+	.cond = PTHREAD_COND_INITIALIZER,
 };
 
 static struct upcie_server g_srv;
@@ -72,9 +98,9 @@ test_dma_unmap(void *UPCIE_UNUSED(arg), uint64_t UPCIE_UNUSED(iova), uint64_t UP
 }
 
 static int
-test_handle(void *UPCIE_UNUSED(arg), struct upcie_server_conn *UPCIE_UNUSED(conn),
-	    struct upcie_ipc_hdr *msg, size_t UPCIE_UNUSED(buf_nbytes), int *fds, uint32_t nfds,
-	    int *reply_fds, uint32_t *reply_nfds)
+test_handle(void *UPCIE_UNUSED(arg), struct upcie_server_conn *conn, struct upcie_ipc_hdr *msg,
+	    size_t UPCIE_UNUSED(buf_nbytes), int *fds, uint32_t nfds, int *reply_fds,
+	    uint32_t *reply_nfds)
 {
 	uint8_t first = (msg->nbytes > sizeof(*msg)) ? ((uint8_t *)msg)[sizeof(*msg)] : 0;
 
@@ -84,6 +110,25 @@ test_handle(void *UPCIE_UNUSED(arg), struct upcie_server_conn *UPCIE_UNUSED(conn
 		g_admit_observer = 1;
 	} else if (first == DOMAIN_QUIT) {
 		g_quit = 1;
+	} else if ((first == DOMAIN_DEFER) && (msg->nbytes <= sizeof(g_owed.echo))) {
+		pthread_mutex_lock(&g_owed.lock);
+		g_owed.echo_conn = conn;
+		g_owed.echo_nbytes = msg->nbytes;
+		memcpy(g_owed.echo, msg, msg->nbytes);
+		pthread_mutex_unlock(&g_owed.lock);
+		g_counts.deferred += 1;
+		return -EINPROGRESS;
+	} else if (first == DOMAIN_DEFER_RELEASE) {
+		conn->domain = &g_owed;
+	} else if (first == DOMAIN_DONE_INLINE) {
+		int err = upcie_server_done(&g_srv, conn, 0);
+
+		return (err == -EDEADLK) ? (int)msg->nbytes : -EPROTO;
+	} else if (first == DOMAIN_GO) {
+		pthread_mutex_lock(&g_owed.lock);
+		g_owed.go = 1;
+		pthread_cond_signal(&g_owed.cond);
+		pthread_mutex_unlock(&g_owed.lock);
 	}
 	for (uint32_t i = 0; i < nfds; ++i) {
 		g_held[g_nheld++] = fds[i];
@@ -120,7 +165,7 @@ test_reset(void *UPCIE_UNUSED(arg), uint32_t UPCIE_UNUSED(dev_index))
 	return 0;
 }
 
-static void
+static int
 test_release(void *UPCIE_UNUSED(arg), struct upcie_server_conn *conn)
 {
 	g_counts.releases += 1;
@@ -130,6 +175,54 @@ test_release(void *UPCIE_UNUSED(arg), struct upcie_server_conn *conn)
 			break;
 		}
 	}
+	if (conn->domain == &g_owed) {
+		pthread_mutex_lock(&g_owed.lock);
+		g_owed.release_conn = conn;
+		pthread_mutex_unlock(&g_owed.lock);
+		g_counts.deferred += 1;
+		return -EINPROGRESS;
+	}
+
+	return 0;
+}
+
+/**
+ * The domain's thread: once told to go, sends the owed echo and finishes the
+ * owed release
+ */
+static void *
+domain_main(void *UPCIE_UNUSED(arg))
+{
+	pthread_mutex_lock(&g_owed.lock);
+	for (;;) {
+		while (!g_owed.go && !g_owed.stop) {
+			pthread_cond_wait(&g_owed.cond, &g_owed.lock);
+		}
+		if (g_owed.stop) {
+			break;
+		}
+		g_owed.go = 0;
+		if (g_owed.echo_conn) {
+			struct upcie_server_conn *conn = g_owed.echo_conn;
+
+			g_owed.echo_conn = NULL;
+			pthread_mutex_unlock(&g_owed.lock);
+			upcie_server_send(&g_srv, conn, (void *)g_owed.echo, g_owed.echo_nbytes,
+					  NULL, 0);
+			pthread_mutex_lock(&g_owed.lock);
+		}
+		if (g_owed.release_conn) {
+			struct upcie_server_conn *conn = g_owed.release_conn;
+
+			g_owed.release_conn = NULL;
+			pthread_mutex_unlock(&g_owed.lock);
+			upcie_server_done(&g_srv, conn, 0);
+			pthread_mutex_lock(&g_owed.lock);
+		}
+	}
+	pthread_mutex_unlock(&g_owed.lock);
+
+	return NULL;
 }
 
 static int
@@ -154,8 +247,11 @@ serve(void)
 	struct upcie_server *srv = &g_srv;
 	struct upcie_server_dev *dev;
 	size_t desc_offset = 0;
+	pthread_t domain_thread;
 
-	upcie_server_init(srv);
+	if (upcie_server_init(srv) || pthread_create(&domain_thread, NULL, domain_main, NULL)) {
+		_exit(2);
+	}
 	srv->msg_nbytes_max = SERVER_MSG_NBYTES_MAX;
 
 	if (dmamem_from_memfd(&dmem, NULL, SERVER_HEAP_NBYTES, 4096) ||
@@ -220,6 +316,11 @@ serve(void)
 	}
 
 	upcie_server_term(srv);
+	pthread_mutex_lock(&g_owed.lock);
+	g_owed.stop = 1;
+	pthread_cond_signal(&g_owed.cond);
+	pthread_mutex_unlock(&g_owed.lock);
+	pthread_join(domain_thread, NULL);
 	_exit(0);
 }
 
@@ -671,6 +772,206 @@ test_observer_reads_only(void)
 	return 0;
 }
 
+static int
+domain_send(struct upcie_ipc_conn *conn, char what)
+{
+	uint8_t cmd[sizeof(struct upcie_ipc_hdr) + 1] = {0};
+	struct upcie_ipc_hdr *msg = (void *)cmd;
+
+	msg->op = UPCIE_IPC_OP_DOMAIN;
+	msg->nbytes = sizeof(cmd);
+	cmd[sizeof(*msg)] = (uint8_t)what;
+
+	return upcie_ipc_conn_request(conn, msg, sizeof(cmd), NULL, 0, NULL, NULL);
+}
+
+/**
+ * Wait until the domain has deferred n answers and releases in all
+ */
+static struct upcie_ipc_status *
+conn_status_deferred(struct upcie_ipc_conn *conn, uint8_t *buf, size_t nbytes, int n)
+{
+	for (int i = 0; i < 1000; ++i) {
+		struct upcie_ipc_status *status = conn_status(conn, buf, nbytes);
+
+		if (!status || (status_counts(status)->deferred >= n)) {
+			return status;
+		}
+		usleep(1000);
+	}
+
+	printf("# FAILED: the domain did not come to %d deferred\n", n);
+	return NULL;
+}
+
+struct deferred_echo {
+	struct upcie_ipc_conn *conn;
+	uint8_t cmd[sizeof(struct upcie_ipc_hdr) + 16];
+	int err;
+};
+
+static void *
+deferred_echo_main(void *arg)
+{
+	struct deferred_echo *d = arg;
+	struct upcie_ipc_hdr *msg = (void *)d->cmd;
+
+	msg->op = UPCIE_IPC_OP_DOMAIN;
+	msg->nbytes = sizeof(d->cmd);
+	d->cmd[sizeof(*msg)] = DOMAIN_DEFER;
+	for (size_t i = sizeof(*msg) + 1; i < sizeof(d->cmd); ++i) {
+		d->cmd[i] = (uint8_t)i;
+	}
+	d->err = upcie_ipc_conn_request(d->conn, msg, sizeof(d->cmd), NULL, 0, NULL, NULL);
+
+	return NULL;
+}
+
+/**
+ * While a client waits for an answer the domain's thread owes, another
+ * client is served; the answer then arrives, and the first client goes on
+ */
+static int
+test_deferred_answer_does_not_stall_others(void)
+{
+	static uint8_t buf[SERVER_MSG_NBYTES_MAX];
+	struct deferred_echo d = {0};
+	struct upcie_ipc_status *status;
+	struct upcie_ipc_conn a, b;
+	struct upcie_ipc_hdr *msg = (void *)d.cmd;
+	pthread_t thread;
+	int deferred, err;
+
+	if (conn_open(&a) || conn_open(&b)) {
+		return -1;
+	}
+	status = conn_status(&b, buf, sizeof(buf));
+	if (!status) {
+		return -1;
+	}
+	deferred = status_counts(status)->deferred;
+
+	d.conn = &a;
+	assert(!pthread_create(&thread, NULL, deferred_echo_main, &d));
+	status = conn_status_deferred(&b, buf, sizeof(buf), deferred + 1);
+	if (!status) {
+		return -1;
+	}
+	err = domain_send(&b, DOMAIN_GO);
+	pthread_join(thread, NULL);
+	if (err || d.err || (msg->nbytes != sizeof(d.cmd)) ||
+	    !(msg->flags & UPCIE_IPC_HDR_TYPE_REPLY)) {
+		printf("# FAILED: the deferred answer; go(%d) err(%d) nbytes(%u)\n", err, d.err,
+		       msg->nbytes);
+		return -1;
+	}
+	for (size_t i = sizeof(*msg) + 1; i < sizeof(d.cmd); ++i) {
+		if (d.cmd[i] != (uint8_t)i) {
+			printf("# FAILED: the deferred answer differs at byte %zu\n", i);
+			return -1;
+		}
+	}
+	if (!conn_status(&a, buf, sizeof(buf))) {
+		printf("# FAILED: the client was not served after its deferred answer\n");
+		return -1;
+	}
+
+	upcie_ipc_conn_close(&a);
+	upcie_ipc_conn_close(&b);
+
+	return 0;
+}
+
+/**
+ * A callback that answers through upcie_server_done() gets -EDEADLK, and the
+ * server goes on
+ */
+static int
+test_answer_from_a_callback_is_refused(void)
+{
+	static uint8_t buf[SERVER_MSG_NBYTES_MAX];
+	struct upcie_ipc_conn a;
+	int err;
+
+	if (conn_open(&a)) {
+		return -1;
+	}
+	err = domain_send(&a, DOMAIN_DONE_INLINE);
+	if (err) {
+		printf("# FAILED: upcie_server_done() from a callback; err(%d)\n", err);
+		return -1;
+	}
+	if (!conn_status(&a, buf, sizeof(buf))) {
+		printf("# FAILED: the client was not served after the callback\n");
+		return -1;
+	}
+
+	upcie_ipc_conn_close(&a);
+
+	return 0;
+}
+
+/**
+ * A release the domain defers holds the client's place and mappings until
+ * the domain finishes it
+ */
+static int
+test_deferred_release_holds_the_client(void)
+{
+	static uint8_t buf[SERVER_MSG_NBYTES_MAX];
+	struct upcie_ipc_dma_map map = {
+		.flags = UPCIE_IPC_DMA_MAP_FLAG_READ | UPCIE_IPC_DMA_MAP_FLAG_WRITE,
+		.address = 0x60000000,
+		.size = 0x200000,
+		.page_size = 4096,
+	};
+	struct upcie_ipc_status *status;
+	struct upcie_ipc_conn a, b;
+	struct counts before;
+	int err, memfd;
+
+	if (conn_open(&a) || conn_open(&b)) {
+		return -1;
+	}
+	status = conn_status_clients(&b, buf, sizeof(buf), 2);
+	if (!status) {
+		return -1;
+	}
+	before = *status_counts(status);
+
+	memfd = memfd_create("upcie-test-release", MFD_CLOEXEC);
+	assert((memfd >= 0) && !ftruncate(memfd, 0x200000));
+	err = upcie_ipc_conn_dma_map(&a, &map, memfd);
+	close(memfd);
+	if (err || domain_send(&a, DOMAIN_DEFER_RELEASE)) {
+		printf("# FAILED: setting up a deferred release; err(%d)\n", err);
+		return -1;
+	}
+	upcie_ipc_conn_close(&a);
+
+	status = conn_status_deferred(&b, buf, sizeof(buf), before.deferred + 1);
+	if (!status) {
+		return -1;
+	}
+	if ((status->nclients != 2) || (status->nmaps != 1) ||
+	    (status_counts(status)->unmaps != before.unmaps)) {
+		printf("# FAILED: while the release is owed, nclients(%u) nmaps(%u) unmaps(%d)\n",
+		       status->nclients, status->nmaps, status_counts(status)->unmaps);
+		return -1;
+	}
+
+	err = domain_send(&b, DOMAIN_GO);
+	status = conn_status_clients(&b, buf, sizeof(buf), 1);
+	if (err || !status || status->nmaps ||
+	    (status_counts(status)->unmaps != before.unmaps + 1)) {
+		printf("# FAILED: after the release was finished; err(%d)\n", err);
+		return -1;
+	}
+	upcie_ipc_conn_close(&b);
+
+	return 0;
+}
+
 /**
  * More mappings than one status message holds are listed in part, and the
  * status says so
@@ -784,6 +1085,44 @@ test_reported_mappings_do_not_block_dma_map(void)
 	return 0;
 }
 
+/**
+ * upcie_server_send() answers an oversized reply with EMSGSIZE, and says so
+ */
+static int
+test_send_refuses_an_oversized_reply(void)
+{
+	static struct upcie_server srv;
+	struct upcie_ipc_hdr reply = {0}, got = {0};
+	struct upcie_server_conn *conn;
+	int sv[2], err, rc;
+
+	assert(!upcie_server_init(&srv));
+	assert(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv));
+	conn = &srv.conns[0];
+	conn->sock = sv[0];
+	conn->msg_nbytes_max = 4096;
+	conn->fds_max = 1;
+	conn->owed = 1;
+	conn->owed_cmd = (struct upcie_ipc_hdr){
+		.op = UPCIE_IPC_OP_DOMAIN,
+		.msg_id = 9,
+		.nbytes = sizeof(reply),
+	};
+
+	err = upcie_server_send(&srv, conn, &reply, 4097, NULL, 0);
+	rc = upcie_ipc_recv(sv[1], &got, sizeof(got), NULL, NULL, MSG_DONTWAIT);
+	upcie_server_term(&srv);
+	close(sv[1]);
+	if ((err != -EMSGSIZE) || rc || !(got.flags & UPCIE_IPC_HDR_FLAG_ERROR) ||
+	    (got.error != EMSGSIZE) || (got.msg_id != 9)) {
+		printf("# FAILED: oversized reply; err(%d) flags(0x%x) error(%u)\n", err,
+		       got.flags, got.error);
+		return -1;
+	}
+
+	return 0;
+}
+
 static int
 conn_raw(void)
 {
@@ -882,10 +1221,15 @@ main(void)
 		{"dma_maps_go_with_their_client", test_dma_maps_go_with_their_client},
 		{"reported_mappings_are_not_unmapped", test_reported_mappings_are_not_unmapped},
 		{"observer_reads_only", test_observer_reads_only},
+		{"deferred_answer_does_not_stall_others",
+		 test_deferred_answer_does_not_stall_others},
+		{"deferred_release_holds_the_client", test_deferred_release_holds_the_client},
+		{"answer_from_a_callback_is_refused", test_answer_from_a_callback_is_refused},
 		{"heap_alignment_must_be_a_power_of_two",
 		 test_heap_alignment_must_be_a_power_of_two},
 		{"reported_mappings_do_not_block_dma_map",
 		 test_reported_mappings_do_not_block_dma_map},
+		{"send_refuses_an_oversized_reply", test_send_refuses_an_oversized_reply},
 		{"failed_version_closes", test_failed_version_closes},
 		{"status_says_when_maps_are_cut", test_status_says_when_maps_are_cut},
 	};
