@@ -476,6 +476,9 @@ a command that wants a reply, and MUST NOT wait for a client on the
 connection. A client's commands MUST want a reply. This version defines no
 notices; a domain MAY define its own.
 
+These rules leave no state in which the client and the server wait for each
+other.
+
 ## 8. Domains
 
 The reply to `UPCIE_IPC_OP_VERSION` names the server's domain and its
