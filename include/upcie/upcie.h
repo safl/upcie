@@ -63,6 +63,8 @@ extern "C" {
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/un.h>
+#include <poll.h>
+#include <time.h>
 #include <unistd.h>
 
 // Linux UAPI
