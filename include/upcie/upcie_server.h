@@ -805,10 +805,7 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 	case UPCIE_IPC_OP_DEVICE_GET_INFO: {
 		struct upcie_ipc_device_info *info = (void *)msg;
 
-		if (cmd.nbytes < sizeof(*info)) {
-			return -EINVAL;
-		}
-		info->info = srv->devs[cmd.dev_index].info;
+		memcpy(&info->info, &srv->devs[cmd.dev_index].info, sizeof(info->info));
 		info->info.argsz = sizeof(info->info);
 		return sizeof(*info);
 	}
@@ -821,14 +818,15 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 		if (!srv->domain.region_info) {
 			return -ENOSYS;
 		}
-		if ((cmd.nbytes < sizeof(*ri)) || (ri->info.argsz < sizeof(ri->info))) {
+		if (ri->info.argsz < sizeof(ri->info)) {
 			return -EINVAL;
 		}
 		room = buf_nbytes - sizeof(*msg);
 		if (ri->info.argsz < room) {
 			room = ri->info.argsz;
 		}
-		n = srv->domain.region_info(srv->domain.arg, cmd.dev_index, &ri->info, room, &fd);
+		n = srv->domain.region_info(srv->domain.arg, cmd.dev_index,
+					    (struct vfio_region_info *)&ri->info, room, &fd);
 		if (n < 0) {
 			return n;
 		}
@@ -891,9 +889,6 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 		if (!srv->heap) {
 			return -EOPNOTSUPP;
 		}
-		if (cmd.nbytes < sizeof(*alloc)) {
-			return -EINVAL;
-		}
 		if (cmd.op == UPCIE_IPC_OP_HEAP_FREE) {
 			for (int i = 0; i < UPCIE_SERVER_MAPS_MAX; ++i) {
 				map = &srv->maps[i];
@@ -948,8 +943,7 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 		if (!srv->ops.dma_map) {
 			return -EOPNOTSUPP;
 		}
-		if ((cmd.nbytes < sizeof(*dma)) ||
-		    (dma->argsz < sizeof(*dma) - sizeof(dma->hdr)) || (nfds != 1) || !dma->size ||
+		if ((dma->argsz < sizeof(*dma) - sizeof(dma->hdr)) || (nfds != 1) || !dma->size ||
 		    (dma->address + dma->size < dma->address)) {
 			return -EINVAL;
 		}
@@ -987,8 +981,7 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 		struct upcie_server_map *map;
 		int err;
 
-		if ((cmd.nbytes < sizeof(*unmap)) ||
-		    (unmap->argsz < sizeof(*unmap) - sizeof(unmap->hdr))) {
+		if (unmap->argsz < sizeof(*unmap) - sizeof(unmap->hdr)) {
 			return -EINVAL;
 		}
 		map = upcie_server_map_find(srv, conn, UPCIE_IPC_MAP_KIND_HOST_FD, unmap->address,
@@ -1020,8 +1013,7 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 		if (srv->aspace_fd < 0) {
 			return -EOPNOTSUPP;
 		}
-		if ((cmd.nbytes < sizeof(*rep)) || !rep->nbytes ||
-		    (rep->nbytes > UINT64_MAX - rep->iova) ||
+		if (!rep->nbytes || (rep->nbytes > UINT64_MAX - rep->iova) ||
 		    ((rep->kind != UPCIE_IPC_MAP_KIND_HOST) &&
 		     (rep->kind != UPCIE_IPC_MAP_KIND_DMABUF))) {
 			return -EINVAL;
@@ -1143,6 +1135,8 @@ upcie_server_step_locked(struct upcie_server *srv, int fd, short revents)
 		close_after = 1;
 	} else if (conn->observer && !upcie_ipc_op_observable(cmd.op)) {
 		n = -EPERM;
+	} else if (cmd.nbytes < upcie_ipc_op_cmd_nbytes(cmd.op)) {
+		n = -EINVAL;
 	} else {
 		n = upcie_server_dispatch(srv, conn, msg, fds, nfds, reply_fds, &reply_nfds);
 		if ((n >= 0) && (reply_nfds > conn->fds_max)) {

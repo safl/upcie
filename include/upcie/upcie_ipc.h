@@ -9,10 +9,15 @@
  * Every message starts with struct upcie_ipc_hdr, whose nbytes gives the
  * length of the whole message.
  *
+ * The specification is docs/src/upcie_ipc.md. The messages are in
+ * upcie_ipc_msg.h; this file holds the transport, the client's calls and the
+ * helpers of the status.
+ *
  * The shape follows vfio-user, the protocol by which QEMU talks to a device
  * emulated in another process: the header's message id, type and error flag,
- * the version negotiation, the device and region messages with the
- * structures of <linux/vfio.h> as their payloads, and DMA_MAP and DMA_UNMAP.
+ * the version negotiation, the device and region messages with the layout of
+ * the structures of <linux/vfio.h> as their payloads, and DMA_MAP and
+ * DMA_UNMAP.
  * It is not vfio-user. In vfio-user the server emulates a device for one
  * client, which owns the memory and the IOMMU. Here the server holds physical
  * devices and the IOMMU's address space, and serves several clients, so the
@@ -61,353 +66,23 @@
 #ifndef __UPCIE_IPC_H
 #define __UPCIE_IPC_H
 
-/**
- * Operations of the protocol
+/*
+ * The messages, in upcie_ipc_msg.h, mirror two structures of <linux/vfio.h>, so
+ * a client needs no Linux header; the layouts must stay the same
  */
-enum upcie_ipc_op {
-	UPCIE_IPC_OP_VERSION = 1,         ///< Settle version and limits; first on a connection
-	UPCIE_IPC_OP_DEVICE_GET_INFO = 2, ///< struct vfio_device_info of a device
-	UPCIE_IPC_OP_DEVICE_GET_REGION_INFO = 3, ///< struct vfio_region_info, and its descriptor
-	UPCIE_IPC_OP_DEVICE_RESET = 4,           ///< Reset the device
-	UPCIE_IPC_OP_DMA_MAP = 5,                ///< Make client memory reachable by the device
-	UPCIE_IPC_OP_DMA_UNMAP = 6,              ///< Make it unreachable again
-	UPCIE_IPC_OP_ATTACH = 7,                 ///< The address space and the heap of a device
-	UPCIE_IPC_OP_HEAP_ALLOC = 8,             ///< DMA memory from the server's heap
-	UPCIE_IPC_OP_HEAP_FREE = 9,              ///< Hand that memory back
-	UPCIE_IPC_OP_MAP_REPORT = 10, ///< Report a mapping the client made or removed itself
-	UPCIE_IPC_OP_STATUS = 11,     ///< What the server holds
-	UPCIE_IPC_OP_DOMAIN = 12,     ///< A message of the server's domain
-};
-
-#define UPCIE_IPC_MSG_NBYTES_BASE 4096       ///< The longest message before VERSION
-#define UPCIE_IPC_MSG_NBYTES_MAX (64 * 1024) ///< The longest message this side accepts
-#define UPCIE_IPC_FDS_BASE 1                 ///< The most descriptors per message before VERSION
-#define UPCIE_IPC_FDS_MAX 8                  ///< The most descriptors this side accepts
-#define UPCIE_IPC_DOMAIN_NAME_NBYTES 64      ///< A domain's name and version, terminated
-
-#define UPCIE_IPC_HDR_TYPE_MASK 0xFU          ///< Bits 0 to 3 of flags: the message's type
-#define UPCIE_IPC_HDR_TYPE_COMMAND 0x0U       ///< A command, from either end
-#define UPCIE_IPC_HDR_TYPE_REPLY 0x1U         ///< The reply to the command of the same msg_id
-#define UPCIE_IPC_HDR_FLAG_NO_REPLY (1U << 4) ///< A notice: the server's command, no reply
-#define UPCIE_IPC_HDR_FLAG_ERROR (1U << 5)    ///< The reply reports a failure in error
-
-/**
- * The start of every message: command, reply and notice
- */
-struct upcie_ipc_hdr {
-	uint16_t msg_id;    ///< Chosen by the sender of a command, and returned in its reply
-	uint16_t op;        ///< One of enum upcie_ipc_op
-	uint32_t nbytes;    ///< Length of the message, this header included
-	uint32_t flags;     ///< UPCIE_IPC_HDR_TYPE_* and UPCIE_IPC_HDR_FLAG_*
-	uint32_t error;     ///< With UPCIE_IPC_HDR_FLAG_ERROR: a positive errno
-	uint32_t dev_index; ///< Which of the server's devices, from zero; ENODEV for another
-	uint32_t nfds;      ///< Descriptors accompanying the message
-	uint64_t _rsvd;
-};
-
-UPCIE_STATIC_ASSERT(sizeof(struct upcie_ipc_hdr) == 32, "upcie_ipc_hdr changed size")
-
-#define UPCIE_IPC_VERSION_FLAG_OBSERVER \
-	(1U << 0) ///< The server admitted the client as an observer
-
-/**
- * UPCIE_IPC_OP_VERSION: the version and the limits each end accepts
- *
- * The layout is the same in every version. The client proposes its version
- * and limits. The server answers with the same major version, a minor version
- * no higher than the proposed one, and its own limits, and both ends then use
- * the smaller of each limit. A server that does not speak the proposed major
- * version answers EPROTONOSUPPORT, with a payload that carries the version
- * it speaks, and closes the connection. A minor version adds to the protocol and changes nothing
- * that a lower one defined, so an end that speaks minor N speaks every minor below N.
- */
-struct upcie_ipc_version {
-	struct upcie_ipc_hdr hdr;
-	uint16_t major;          ///< Command and reply: UPCIE_IPC_VERSION_MAJOR
-	uint16_t minor;          ///< Command: the sender's; reply: the one both use
-	uint32_t msg_nbytes_max; ///< Command and reply: the longest message the sender accepts
-	uint32_t fds_max;        ///< Command and reply: the most descriptors the sender accepts
-	uint32_t flags;          ///< Reply: UPCIE_IPC_VERSION_FLAG_*
-	uint64_t pgsizes;        ///< Reply: the IOMMU page sizes, a bit per size, 0 without one
-	char domain_name[UPCIE_IPC_DOMAIN_NAME_NBYTES]; ///< Reply: as in "xnvme-homi 1"
-};
-
-/**
- * UPCIE_IPC_OP_DEVICE_GET_INFO: as VFIO_DEVICE_GET_INFO
- */
-struct upcie_ipc_device_info {
-	struct upcie_ipc_hdr hdr;
-	struct vfio_device_info info; ///< Command: argsz; reply: all of it
-};
-
-/**
- * UPCIE_IPC_OP_DEVICE_GET_REGION_INFO: as VFIO_DEVICE_GET_REGION_INFO
- *
- * The capabilities follow info, at info.cap_offset from the start of info.
- * When info.flags has VFIO_REGION_INFO_FLAG_MMAP, the reply carries one
- * descriptor, and the region is at info.offset in it. Under vfio-pci that
- * descriptor is the vfio device's own, which also reaches the other regions,
- * the interrupts and reset, so a server passes it only to a client it trusts
- * with the whole device. A VFIO_REGION_INFO_CAP_SPARSE_MMAP capability names
- * the parts of the region a client may map, all in that one descriptor.
- */
-struct upcie_ipc_region_info {
-	struct upcie_ipc_hdr hdr;
-	struct vfio_region_info info; ///< Command: argsz and index; reply: all of it
-};
-
-/**
- * What an address space is
- */
-enum upcie_ipc_aspace_kind {
-	UPCIE_IPC_ASPACE_KIND_NONE = 1,    ///< No IOMMU; devices take physical addresses
-	UPCIE_IPC_ASPACE_KIND_IOMMUFD = 2, ///< An IOAS of an iommufd
-	UPCIE_IPC_ASPACE_KIND_TYPE1 = 3,   ///< A vfio type1 container
-};
-
-/**
- * How IOVAs are chosen in an address space
- */
-enum upcie_ipc_iova_policy {
-	UPCIE_IPC_IOVA_POLICY_PHYS = 1,  ///< The physical address; no IOMMU
-	UPCIE_IPC_IOVA_POLICY_VA = 2,    ///< Equal to the address in the process that maps it
-	UPCIE_IPC_IOVA_POLICY_ALLOC = 3, ///< Chosen by the server
-};
-
-#define UPCIE_IPC_DMA_MAP_FLAG_READ (1U << 0)   ///< The device may read it
-#define UPCIE_IPC_DMA_MAP_FLAG_WRITE (1U << 1)  ///< The device may write it
-#define UPCIE_IPC_DMA_MAP_FLAG_DMABUF (1U << 2) ///< The descriptor is a dma-buf, not a memfd
-#define UPCIE_IPC_DMA_MAP_NO_DESC UINT64_MAX    ///< In desc_offset: the IOVA is all a client needs
-
-/**
- * UPCIE_IPC_OP_DMA_MAP: make memory passed as a descriptor reachable
- *
- * The command carries the memfd or the dma-buf. Under
- * UPCIE_IPC_IOVA_POLICY_VA the client gives the IOVA in address; under
- * UPCIE_IPC_IOVA_POLICY_ALLOC and UPCIE_IPC_IOVA_POLICY_PHYS the server
- * chooses it and returns it there. A range overlapping a mapping is refused
- * with EEXIST, and one the address space does not allow with ERANGE; a client
- * that chooses IOVAs learns the allowed ranges only from that refusal. The reply names the
- * mapping's description in the heap, which without an IOMMU is a table of physical addresses, one
- * per granule.
- */
-struct upcie_ipc_dma_map {
-	struct upcie_ipc_hdr hdr;
-	uint32_t argsz;       ///< Command: sizeof(struct upcie_ipc_dma_map) - sizeof(hdr)
-	uint32_t flags;       ///< Command: UPCIE_IPC_DMA_MAP_FLAG_*
-	uint64_t offset;      ///< Command: where in the descriptor the memory starts
-	uint64_t address;     ///< Command or reply: the IOVA, as above
-	uint64_t size;        ///< Command: how much
-	uint64_t desc_offset; ///< Reply: its description in the heap, or UPCIE_IPC_DMA_MAP_NO_DESC
-	uint32_t page_size;   ///< Command: granule, which a dma-buf does not say
-	uint32_t _rsvd;
-};
-
-/**
- * UPCIE_IPC_OP_DMA_UNMAP: remove a mapping made by UPCIE_IPC_OP_DMA_MAP
- *
- * address and size must be those of one mapping; anything else is refused
- * with ENOENT.
- */
-struct upcie_ipc_dma_unmap {
-	struct upcie_ipc_hdr hdr;
-	uint32_t argsz;   ///< Command: sizeof(struct upcie_ipc_dma_unmap) - sizeof(hdr)
-	uint32_t flags;   ///< Command: none defined
-	uint64_t address; ///< Command: the IOVA of the mapping
-	uint64_t size;    ///< Command: its size
-};
-
-/**
- * UPCIE_IPC_OP_ATTACH: the address space and the heap a client uses with a device
- *
- * The server records the client as a user of the device named by the
- * header's dev_index. The reply carries up to two descriptors, in this order:
- * the heap, when heap_nbytes is non-zero, and the iommufd or type1 container
- * of the address space, when aspace_fd is 1. The heap's description is at
- * heap_desc_offset in the heap. BARs are not part of it; a client asks for
- * those with UPCIE_IPC_OP_DEVICE_GET_REGION_INFO.
- */
-struct upcie_ipc_attach {
-	struct upcie_ipc_hdr hdr;
-	uint64_t heap_nbytes;      ///< Reply: size of the heap, 0 when none is passed
-	uint64_t heap_desc_offset; ///< Reply: offset of the heap's description in the heap
-	uint32_t ioas_id;          ///< Reply: the IOAS, with UPCIE_IPC_ASPACE_KIND_IOMMUFD
-	uint8_t aspace_kind;       ///< Reply: an enum upcie_ipc_aspace_kind
-	uint8_t iova_policy;       ///< Reply: an enum upcie_ipc_iova_policy
-	uint8_t aspace_fd;         ///< Reply: 1 when the address space's descriptor is passed
-	uint8_t _rsvd;
-	char bdf[16]; ///< Reply: the device, for the client to check
-};
-
-/**
- * UPCIE_IPC_OP_HEAP_ALLOC and UPCIE_IPC_OP_HEAP_FREE: memory from the server's heap
- */
-struct upcie_ipc_heap_alloc {
-	struct upcie_ipc_hdr hdr;
-	uint64_t nbytes; ///< Command: how much is wanted
-	uint64_t align;  ///< Command: alignment of the start, 0 for the heap's default
-	uint64_t offset; ///< Reply, and the command when freeing: offset in the heap
-};
-
-/**
- * What a mapping maps, in a UPCIE_IPC_OP_MAP_REPORT and in the status
- */
-enum upcie_ipc_map_kind {
-	UPCIE_IPC_MAP_KIND_HEAP = 1,    ///< The server's heap
-	UPCIE_IPC_MAP_KIND_HOST = 2,    ///< Host memory a client mapped itself
-	UPCIE_IPC_MAP_KIND_HOST_FD = 3, ///< Host memory mapped by UPCIE_IPC_OP_DMA_MAP
-	UPCIE_IPC_MAP_KIND_DMABUF = 4,  ///< A dma-buf mapped by UPCIE_IPC_OP_DMA_MAP
-	UPCIE_IPC_MAP_KIND_BAR = 5,     ///< An exported range of a BAR
-	UPCIE_IPC_MAP_KIND_COUNT = 6,   ///< Entries in the per-kind counts of a client
-};
-
-/**
- * UPCIE_IPC_OP_MAP_REPORT: a mapping a client made, or removed, itself
- *
- * A server does not see a mapping a client makes through a passed iommufd or
- * type1 container, so the client reports it, and the server lists it in the
- * status as the client's. The server forgets it when the client reports the
- * removal or disconnects. This is not UPCIE_IPC_OP_DMA_MAP without a
- * descriptor: the memory is mapped already, and the server maps nothing.
- */
-struct upcie_ipc_map_report {
-	struct upcie_ipc_hdr hdr;
-	uint64_t iova;    ///< Command: where the device reaches it
-	uint64_t nbytes;  ///< Command: how much
-	uint64_t st_dev;  ///< Command: for a dma-buf, st_dev of its descriptor; 0 otherwise
-	uint64_t st_ino;  ///< Command: for a dma-buf, st_ino of its descriptor; 0 otherwise
-	uint32_t kind;    ///< Command: an enum upcie_ipc_map_kind
-	uint32_t removed; ///< Command: 0 when made, 1 when removed
-};
-
-/**
- * UPCIE_IPC_OP_STATUS: what the server holds, after the header of the reply
- *
- * The entries follow at hdr_nbytes: ndevs devices, naspaces address spaces,
- * nmaps mappings and nclients clients, in that order, each of the length given
- * here. A later version appends fields to an entry and to this header, so a
- * reader steps by the lengths given rather than by the sizes it was built
- * with. The domain's blob follows the entries, at nbytes.
- */
-struct upcie_ipc_status {
-	uint32_t nbytes;        ///< This header and the entries
-	uint32_t domain_nbytes; ///< The domain's blob, after the entries
-	uint16_t hdr_nbytes;    ///< This header
-	uint16_t dev_nbytes;    ///< Each struct upcie_ipc_status_dev
-	uint16_t aspace_nbytes; ///< Each struct upcie_ipc_status_aspace
-	uint16_t map_nbytes;    ///< Each struct upcie_ipc_status_map
-	uint16_t client_nbytes; ///< Each struct upcie_ipc_status_client
-	uint16_t ndevs;
-	uint16_t naspaces;
-	uint16_t nmaps;
-	uint16_t nclients;
-	uint16_t flags;     ///< UPCIE_IPC_STATUS_FLAG_*
-	int32_t pid;        ///< The server's
-	uint64_t started_s; ///< When the server started, in seconds since the epoch
-};
-
-UPCIE_STATIC_ASSERT(sizeof(struct upcie_ipc_status) == 40, "upcie_ipc_status changed size")
-
-#define UPCIE_IPC_STATUS_FLAG_MAPS_CUT (1U << 0) ///< The server holds more mappings than listed
-
-/**
- * How a device is bound
- */
-enum upcie_ipc_backend {
-	UPCIE_IPC_BACKEND_VFIO_CDEV = 1,  ///< vfio-pci, through its device file and an iommufd
-	UPCIE_IPC_BACKEND_VFIO_TYPE1 = 2, ///< vfio-pci, through its group and a type1 container
-	UPCIE_IPC_BACKEND_UIO = 3,        ///< uio_pci_generic, with sysfs for the BARs
-};
-
-#define UPCIE_IPC_STATUS_NBARS 6 ///< BARs of a type 0 function
-
-/**
- * A BAR of a device the server holds
- */
-struct upcie_ipc_status_bar {
-	uint64_t nbytes; ///< Its size, 0 when the BAR is not implemented
-	uint8_t mapped;  ///< 1 when the server has it mapped
-	uint8_t _rsvd[7];
-};
-
-/**
- * A device the server holds
- */
-struct upcie_ipc_status_dev {
-	char bdf[16];        ///< As in "0000:01:00.0"
-	uint16_t vendor_id;  ///< From configuration space
-	uint16_t device_id;  ///< From configuration space
-	uint16_t command;    ///< The command register, as last read
-	uint8_t backend;     ///< An enum upcie_ipc_backend
-	uint8_t aspace;      ///< Its address space, an index into the status
-	int32_t iommu_group; ///< Its IOMMU group, or -1 without one
-	uint32_t _rsvd;
-	struct upcie_ipc_status_bar bars[UPCIE_IPC_STATUS_NBARS]; ///< BAR0 to BAR5
-};
-
-UPCIE_STATIC_ASSERT(sizeof(struct upcie_ipc_status_dev) == 128,
-		    "upcie_ipc_status_dev changed size")
-
-/**
- * An address space the server holds
- */
-struct upcie_ipc_status_aspace {
-	uint8_t kind;         ///< An enum upcie_ipc_aspace_kind
-	uint8_t iova_policy;  ///< An enum upcie_ipc_iova_policy
-	uint16_t ndevs;       ///< Devices attached to it
-	uint32_t ioas_id;     ///< The IOAS, with UPCIE_IPC_ASPACE_KIND_IOMMUFD
-	uint64_t heap_nbytes; ///< The heap in it, 0 without one
-	uint64_t heap_used;   ///< Of that, bytes allocated
-};
-
-UPCIE_STATIC_ASSERT(sizeof(struct upcie_ipc_status_aspace) == 24,
-		    "upcie_ipc_status_aspace changed size")
-
-/**
- * A mapping in an address space
- */
-struct upcie_ipc_status_map {
-	uint64_t iova;   ///< Where the device reaches it
-	uint64_t nbytes; ///< How much
-	uint64_t st_dev; ///< For a dma-buf, st_dev of its descriptor; 0 otherwise
-	uint64_t st_ino; ///< For a dma-buf, st_ino of its descriptor; 0 otherwise
-	uint32_t client; ///< The owning client's id, 0 for the server
-	uint8_t kind;    ///< An enum upcie_ipc_map_kind
-	uint8_t aspace;  ///< The address space, an index into the status
-	uint16_t _rsvd;
-};
-
-UPCIE_STATIC_ASSERT(sizeof(struct upcie_ipc_status_map) == 40, "upcie_ipc_status_map changed size")
-
-#define UPCIE_IPC_CLIENT_FLAG_OBSERVER (1U << 0) ///< The client is an observer
-
-/**
- * A client connected to the server
- */
-struct upcie_ipc_status_client {
-	uint32_t id;          ///< The server's name for it, from 1
-	int32_t pid;          ///< From SO_PEERCRED
-	uint32_t uid;         ///< From SO_PEERCRED
-	uint32_t flags;       ///< UPCIE_IPC_CLIENT_FLAG_*
-	char comm[16];        ///< Its command name, as the kernel reports it in comm
-	uint64_t connected_s; ///< When it connected, in seconds since the epoch
-	uint64_t devs;        ///< The devices it attached to, a bit per device index
-	uint32_t nmaps[UPCIE_IPC_MAP_KIND_COUNT]; ///< Its mappings, by enum upcie_ipc_map_kind
-	uint64_t map_nbytes[UPCIE_IPC_MAP_KIND_COUNT]; ///< Their bytes, by enum upcie_ipc_map_kind
-};
-
-UPCIE_STATIC_ASSERT(sizeof(struct upcie_ipc_status_client) == 120,
-		    "upcie_ipc_status_client changed size")
-
-/**
- * The parts of a status, for upcie_ipc_status_entry()
- */
-enum upcie_ipc_status_part {
-	UPCIE_IPC_STATUS_PART_DEV = 0,
-	UPCIE_IPC_STATUS_PART_ASPACE = 1,
-	UPCIE_IPC_STATUS_PART_MAP = 2,
-	UPCIE_IPC_STATUS_PART_CLIENT = 3,
-};
+UPCIE_STATIC_ASSERT(sizeof(struct upcie_ipc_vfio_device_info) == sizeof(struct vfio_device_info),
+		    "vfio_device_info")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_vfio_device_info, cap_offset) ==
+			    offsetof(struct vfio_device_info, cap_offset),
+		    "vfio_device_info.cap_offset")
+UPCIE_STATIC_ASSERT(sizeof(struct upcie_ipc_vfio_region_info) == sizeof(struct vfio_region_info),
+		    "vfio_region_info")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_vfio_region_info, size) ==
+			    offsetof(struct vfio_region_info, size),
+		    "vfio_region_info.size")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_vfio_region_info, offset) ==
+			    offsetof(struct vfio_region_info, offset),
+		    "vfio_region_info.offset")
 
 /**
  * Lay out a status of the given counts, with zeroed entries
@@ -512,19 +187,6 @@ upcie_ipc_status_entry(const struct upcie_ipc_status *status, enum upcie_ipc_sta
 	}
 
 	return (uint8_t *)status + offset + (size_t)i * sizes[part];
-}
-
-/**
- * Whether an observer may send an operation
- *
- * An observer reads what the server holds and changes nothing, and the server
- * sends it no descriptor.
- */
-static inline int
-upcie_ipc_op_observable(uint32_t op)
-{
-	return (op == UPCIE_IPC_OP_VERSION) || (op == UPCIE_IPC_OP_STATUS) ||
-	       (op == UPCIE_IPC_OP_DEVICE_GET_INFO);
 }
 
 /**
@@ -967,7 +629,7 @@ upcie_ipc_conn_device_info(struct upcie_ipc_conn *conn, uint32_t dev_index,
 
 	err = upcie_ipc_conn_request(conn, &msg.hdr, sizeof(msg), NULL, 0, NULL, NULL);
 	if (!err) {
-		*info = msg.info;
+		memcpy(info, &msg.info, sizeof(*info));
 	}
 
 	return err;
