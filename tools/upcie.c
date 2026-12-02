@@ -1,0 +1,607 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// SPDX-FileCopyrightText: Samsung Electronics Co., Ltd
+// Copyright (c) Simon Andreas Frimann Lund <os@safl.dk>
+
+/**
+ * upcie: inspect and change what a user-space driver on uPCIe depends on
+ * =======================================================================
+ *
+ * The front-end runs its built-in commands itself, and runs a program 'upcie-<name>' from the exec
+ * path as 'upcie <name>' when <name> is not a built-in. The exec path is UPCIE_LIBEXECDIR, or the
+ * ':'-separated directories in the environment variable UPCIE_EXEC_PATH. A program installed by
+ * another project is listed in the overview when a '<name>.extension' file in UPCIE_EXTENSIONDIR,
+ * or in the directory UPCIE_EXTENSION_DIR names, holds 'section=<section>' and
+ * 'description=<text>'. The front-end is that of xnvme, in tools/xnvme.c of xNVMe.
+ */
+#define _GNU_SOURCE
+#include <dirent.h>
+#include <errno.h>
+#include <limits.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "upcie_cli.h"
+#include "upcie_tools_config.h"
+
+#define CLI_PATH_SEP ':'
+#define CLI_PROG_PREFIX "upcie-"
+#define CLI_TEST_PREFIX "upcie-test-"
+#define CLI_EXTENSION_SUFFIX ".extension"
+#define CLI_NAMES_MAX 256
+
+struct cli_builtin {
+	const char *name;
+	const char *descr;
+	int (*run)(int argc, char **argv);
+};
+
+static int
+cli_test(int argc, char **argv);
+
+/**
+ * A program on the exec path is never run under one of these names; tools/meson.build stops the
+ * configuration when a program it installs has one, and a test checks that 'upcie --list-cmds'
+ * prints these in this order
+ */
+static const struct cli_builtin g_cli_builtins[] = {
+	{"perf", "Time IOMMU mappings, heaps and address lookups", upcie_perf},
+	{"test", "Run an installed test program, or list them", cli_test},
+};
+
+#define CLI_NBUILTINS (sizeof g_cli_builtins / sizeof(*g_cli_builtins))
+
+static const char *
+cli_exec_path(void)
+{
+	const char *env = getenv("UPCIE_EXEC_PATH");
+
+	return (env && env[0]) ? env : UPCIE_LIBEXECDIR;
+}
+
+static const char *
+cli_extension_dir(void)
+{
+	const char *env = getenv("UPCIE_EXTENSION_DIR");
+
+	return (env && env[0]) ? env : UPCIE_EXTENSIONDIR;
+}
+
+static const struct cli_builtin *
+cli_builtin(const char *name)
+{
+	for (size_t i = 0; i < CLI_NBUILTINS; ++i) {
+		if (!strcmp(g_cli_builtins[i].name, name)) {
+			return &g_cli_builtins[i];
+		}
+	}
+
+	return NULL;
+}
+
+static int
+cli_resolve(const char *prefix, const char *name, char *path, size_t path_len)
+{
+	const char *seg = cli_exec_path();
+	char prog[256];
+
+	if (snprintf(prog, sizeof(prog), "%s%s", prefix, name) >= (int)sizeof(prog) ||
+	    strchr(name, '/')) {
+		return -ENOENT;
+	}
+	for (char *c = prog; *c; ++c) {
+		*c = (*c == '_') ? '-' : *c;
+	}
+
+	while (*seg) {
+		const char *end = strchr(seg, CLI_PATH_SEP);
+		int seg_len = end ? (int)(end - seg) : (int)strlen(seg);
+		struct stat st;
+
+		if (seg_len &&
+		    snprintf(path, path_len, "%.*s/%s", seg_len, seg, prog) < (int)path_len &&
+		    !stat(path, &st) && S_ISREG(st.st_mode)) {
+			return 0;
+		}
+		if (!end) {
+			break;
+		}
+		seg = end + 1;
+	}
+
+	return -ENOENT;
+}
+
+/**
+ * Whether 'id' is root, 'self', or, when upcie runs as root, the id that sudo puts in the variable
+ * 'sudo_var' for the user who ran it; git trusts the owner of a repository the same way
+ */
+static bool
+cli_trusted_id(unsigned long id, unsigned long self, const char *sudo_var)
+{
+	const char *env = geteuid() ? NULL : getenv(sudo_var);
+	unsigned long sudo_id;
+	char *end;
+
+	if (!id || id == self) {
+		return true;
+	}
+	if (!env || !env[0]) {
+		return false;
+	}
+	errno = 0;
+	sudo_id = strtoul(env, &end, 10);
+
+	return !errno && !*end && id == sudo_id;
+}
+
+static int
+cli_untrusted_path(const char *path, char *why, size_t why_len)
+{
+	struct stat st;
+
+	if (stat(path, &st)) {
+		int err = errno;
+
+		snprintf(why, why_len, "cannot stat '%s': %s", path, strerror(err));
+		return -err;
+	}
+	if (!cli_trusted_id(st.st_uid, geteuid(), "SUDO_UID")) {
+		snprintf(why, why_len,
+			 "'%s' is owned by uid %lu, neither root nor the user running upcie", path,
+			 (unsigned long)st.st_uid);
+		return -EPERM;
+	}
+	if (st.st_mode & S_IWOTH) {
+		snprintf(why, why_len, "'%s' is writable by every user", path);
+		return -EPERM;
+	}
+	if ((st.st_mode & S_IWGRP) && !cli_trusted_id(st.st_gid, getegid(), "SUDO_GID")) {
+		snprintf(why, why_len, "'%s' is writable by the group %lu", path,
+			 (unsigned long)st.st_gid);
+		return -EPERM;
+	}
+
+	return 0;
+}
+
+static void
+cli_dirname(const char *path, char *dir, size_t dir_len)
+{
+	const char *slash = strrchr(path, '/');
+
+	if (!slash) {
+		snprintf(dir, dir_len, ".");
+		return;
+	}
+	snprintf(dir, dir_len, "%.*s", slash == path ? 1 : (int)(slash - path), path);
+}
+
+/**
+ * upcie often runs as root, so it runs a program, or reads a '<name>.extension', only when the
+ * file and its directory, as named and as resolved, belong to root or the user running upcie, and
+ * only they and their groups can write them, so a build tree made under umask 002 still runs
+ *
+ * @return 0 when 'path' passes, otherwise a negative errno, and why in 'why'
+ */
+static int
+cli_untrusted(const char *path, char *why, size_t why_len)
+{
+	char real[PATH_MAX];
+	char dirs[2][PATH_MAX];
+	const char *checked[3] = {dirs[0], real, dirs[1]};
+
+	if (!realpath(path, real)) {
+		int err = errno;
+
+		snprintf(why, why_len, "cannot resolve '%s': %s", path, strerror(err));
+		return -err;
+	}
+	cli_dirname(path, dirs[0], sizeof(dirs[0]));
+	cli_dirname(real, dirs[1], sizeof(dirs[1]));
+	for (int i = 0; i < 3; ++i) {
+		int err = cli_untrusted_path(checked[i], why, why_len);
+
+		if (err) {
+			return err;
+		}
+	}
+
+	return 0;
+}
+
+static int
+cli_run(const char *path, char *argv0, int argc, char **argv)
+{
+	char why[PATH_MAX + 256];
+	char **nargv;
+	int err;
+
+	if (cli_untrusted(path, why, sizeof(why))) {
+		fprintf(stderr, "upcie: not running '%s': %s\n", path, why);
+		return 1;
+	}
+	nargv = calloc(argc + 2, sizeof(*nargv));
+	if (!nargv) {
+		fprintf(stderr, "upcie: out of memory\n");
+		return 1;
+	}
+	nargv[0] = argv0;
+	for (int i = 0; i < argc; ++i) {
+		nargv[i + 1] = argv[i];
+	}
+
+	execv(path, nargv);
+	err = errno;
+	fprintf(stderr, "upcie: cannot run '%s': %s\n", path, strerror(err));
+	free(nargv);
+
+	return 1;
+}
+
+static int
+cli_dispatch(const char *prefix, const char *words, const char *name, int argc, char **argv)
+{
+	char path[PATH_MAX];
+	char argv0[512];
+
+	if (cli_resolve(prefix, name, path, sizeof(path))) {
+		fprintf(stderr, "upcie: no command '%s%s'; see 'upcie'\n", words, name);
+		return 1;
+	}
+	snprintf(argv0, sizeof(argv0), "upcie %s%s", words, name);
+
+	return cli_run(path, argv0, argc, argv);
+}
+
+static int
+cli_cmp_names(const void *a, const void *b)
+{
+	return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+/**
+ * The length of the control character at 's': 1 for a C0 control or DEL, 2 for a C1 control as
+ * UTF-8 encodes it, and 0 for any other character
+ */
+static size_t
+cli_ctrl_len(const char *s)
+{
+	const unsigned char *c = (const unsigned char *)s;
+
+	if (c[0] < 0x20 || c[0] == 0x7f) {
+		return 1;
+	}
+	if (c[0] == 0xc2 && c[1] >= 0x80 && c[1] <= 0x9f) {
+		return 2;
+	}
+
+	return 0;
+}
+
+static bool
+cli_has_ctrl(const char *s)
+{
+	for (; *s; ++s) {
+		if (cli_ctrl_len(s)) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
+/**
+ * Removes the control characters from 's', so that text from an extension cannot send an escape
+ * sequence to the terminal
+ */
+static void
+cli_strip_ctrl(char *s)
+{
+	char *dst = s;
+
+	while (*s) {
+		size_t len = cli_ctrl_len(s);
+
+		if (len) {
+			s += len;
+			continue;
+		}
+		*dst++ = *s++;
+	}
+	*dst = '\0';
+}
+
+/**
+ * Lists the programs on the exec path whose names start with 'prefix', without it; a name with a
+ * control character is left out, as cli_strip_ctrl() describes
+ */
+static int
+cli_names(const char *prefix, char **names, int names_max)
+{
+	const char *seg = cli_exec_path();
+	size_t prefix_len = strlen(prefix);
+	int count = 0;
+
+	while (*seg) {
+		const char *end = strchr(seg, CLI_PATH_SEP);
+		int seg_len = end ? (int)(end - seg) : (int)strlen(seg);
+		char dpath[PATH_MAX];
+		struct dirent *ent;
+		DIR *dir;
+
+		snprintf(dpath, sizeof(dpath), "%.*s", seg_len, seg);
+		dir = seg_len ? opendir(dpath) : NULL;
+		while (dir && (ent = readdir(dir)) && count < names_max) {
+			size_t len = strlen(ent->d_name);
+			char fpath[PATH_MAX + 256];
+			struct stat st;
+
+			if (len <= prefix_len || strncmp(ent->d_name, prefix, prefix_len) ||
+			    cli_has_ctrl(ent->d_name)) {
+				continue;
+			}
+			if (snprintf(fpath, sizeof(fpath), "%s/%s", dpath, ent->d_name) >=
+				    (int)sizeof(fpath) ||
+			    stat(fpath, &st) || !S_ISREG(st.st_mode)) {
+				continue;
+			}
+			names[count] = strdup(ent->d_name + prefix_len);
+			if (names[count]) {
+				count += 1;
+			}
+		}
+		if (dir) {
+			closedir(dir);
+		}
+		if (!end) {
+			break;
+		}
+		seg = end + 1;
+	}
+
+	qsort(names, count, sizeof(*names), cli_cmp_names);
+	for (int i = 1; i < count; ++i) {
+		if (!strcmp(names[i - 1], names[i])) {
+			free(names[i]);
+			memmove(&names[i], &names[i + 1], (count - i - 1) * sizeof(*names));
+			count -= 1;
+			i -= 1;
+		}
+	}
+
+	return count;
+}
+
+static void
+cli_names_free(char **names, int count)
+{
+	for (int i = 0; i < count; ++i) {
+		free(names[i]);
+	}
+}
+
+static void
+cli_row(const char *cmd, const char *descr)
+{
+	printf("  %-24s %s\n", cmd, descr);
+}
+
+/**
+ * Copies at most 'dst_len' - 1 bytes of 'src' and terminates 'dst'
+ */
+static void
+cli_strlcpy(char *dst, const char *src, size_t dst_len)
+{
+	size_t len = strnlen(src, dst_len - 1);
+
+	memcpy(dst, src, len);
+	dst[len] = '\0';
+}
+
+/**
+ * Reads the section and the description of an extension from '<name>.extension' in
+ * cli_extension_dir(), lines of 'section=<section>' and 'description=<text>'; other lines, such
+ * as comments starting with '#', are skipped. A file that cli_untrusted() rejects is not read.
+ *
+ * @return 0 when the file names a section, -ENOENT otherwise
+ */
+static int
+cli_extension_read(const char *name, char *section, size_t section_len, char *descr,
+		   size_t descr_len)
+{
+	char why[PATH_MAX + 256];
+	char path[PATH_MAX];
+	char line[512];
+	FILE *fp;
+
+	if (snprintf(path, sizeof(path), "%s/%s%s", cli_extension_dir(), name,
+		     CLI_EXTENSION_SUFFIX) >= (int)sizeof(path)) {
+		return -ENOENT;
+	}
+
+	fp = fopen(path, "r");
+	if (!fp) {
+		return -ENOENT;
+	}
+	if (cli_untrusted(path, why, sizeof(why))) {
+		fprintf(stderr, "upcie: not reading '%s': %s\n", path, why);
+		fclose(fp);
+		return -ENOENT;
+	}
+	section[0] = '\0';
+	descr[0] = '\0';
+	while (fgets(line, sizeof(line), fp)) {
+		line[strcspn(line, "\r\n")] = '\0';
+		if (!strncmp(line, "section=", 8)) {
+			cli_strlcpy(section, line + 8, section_len);
+		} else if (!strncmp(line, "description=", 12)) {
+			cli_strlcpy(descr, line + 12, descr_len);
+		}
+	}
+	fclose(fp);
+	cli_strip_ctrl(descr);
+
+	return section[0] ? 0 : -ENOENT;
+}
+
+/**
+ * Lists the programs on the exec path that are not test programs or built-ins and whose
+ * '<name>.extension' names 'section', such as 'upcie-foo' as 'upcie foo'. The heading is printed
+ * before the first row when 'nrows' is zero.
+ *
+ * @return 'nrows' plus the number of rows printed
+ */
+static int
+cli_extensions_pr(const char *section, const char *heading, int nrows)
+{
+	char *names[CLI_NAMES_MAX];
+	int count = cli_names(CLI_PROG_PREFIX, names, CLI_NAMES_MAX);
+
+	for (int i = 0; i < count; ++i) {
+		char ext_section[32];
+		char descr[256];
+		char cmd[64];
+
+		if (!strncmp(names[i], "test-", 5) || cli_builtin(names[i])) {
+			continue;
+		}
+		if (cli_extension_read(names[i], ext_section, sizeof(ext_section), descr,
+				       sizeof(descr)) ||
+		    strcmp(ext_section, section)) {
+			continue;
+		}
+		if (!nrows++ && heading) {
+			printf("%s\n", heading);
+		}
+		snprintf(cmd, sizeof(cmd), "upcie %s", names[i]);
+		cli_row(cmd, descr);
+	}
+	cli_names_free(names, count);
+
+	return nrows;
+}
+
+static int
+cli_overview(void)
+{
+	printf("Usage: upcie <command> [<args>] [--help]\n");
+	printf("\n");
+	printf("Inspect and change what a user-space driver on uPCIe depends on\n");
+	printf("\n");
+	printf("Measure:\n");
+	cli_row("upcie perf", cli_builtin("perf")->descr);
+	cli_extensions_pr("measure", NULL, 1);
+	printf("\n");
+	if (cli_extensions_pr("host", "Set up the host:", 0)) {
+		printf("\n");
+	}
+	if (cli_extensions_pr("serve", "Serve devices:", 0)) {
+		printf("\n");
+	}
+	printf("Groups, run one to list its commands:\n");
+	cli_row("upcie test", "installed test programs");
+
+	return 0;
+}
+
+static int
+cli_group_programs(const char *group, const char *prefix)
+{
+	char *names[CLI_NAMES_MAX];
+	int count = cli_names(prefix, names, CLI_NAMES_MAX);
+
+	if (!count) {
+		printf("No %s programs found on the exec path: %s\n", group, cli_exec_path());
+		return 0;
+	}
+
+	printf("The %s programs:\n", group);
+	printf("\n");
+	for (int i = 0; i < count; ++i) {
+		printf("  upcie %s %s\n", group, names[i]);
+	}
+	printf("\n");
+	printf("See 'upcie %s <name> --help' for the usage of one\n", group);
+	cli_names_free(names, count);
+
+	return 0;
+}
+
+static int
+cli_test(int argc, char **argv)
+{
+	if (argc > 0 && strcmp(argv[0], "--help") && strcmp(argv[0], "-h")) {
+		return cli_dispatch(CLI_TEST_PREFIX, "test ", argv[0], argc - 1, argv + 1);
+	}
+
+	return cli_group_programs("test", CLI_TEST_PREFIX);
+}
+
+static int
+cli_list_cmds(const char *group)
+{
+	char *names[CLI_NAMES_MAX];
+	int count;
+
+	if (!group) {
+		for (size_t i = 0; i < CLI_NBUILTINS; ++i) {
+			printf("%s\n", g_cli_builtins[i].name);
+		}
+		count = cli_names(CLI_PROG_PREFIX, names, CLI_NAMES_MAX);
+		for (int i = 0; i < count; ++i) {
+			if (strncmp(names[i], "test-", 5) && !cli_builtin(names[i])) {
+				printf("%s\n", names[i]);
+			}
+		}
+		cli_names_free(names, count);
+		return 0;
+	}
+	if (!strcmp(group, "test")) {
+		count = cli_names(CLI_TEST_PREFIX, names, CLI_NAMES_MAX);
+		for (int i = 0; i < count; ++i) {
+			printf("%s\n", names[i]);
+		}
+		cli_names_free(names, count);
+		return 0;
+	}
+
+	fprintf(stderr, "upcie: no group '%s'\n", group);
+	return 1;
+}
+
+int
+main(int argc, char **argv)
+{
+	const char *cmd = argc > 1 ? argv[1] : NULL;
+	const struct cli_builtin *builtin;
+
+	if (!cmd || !strcmp(cmd, "--help") || !strcmp(cmd, "-h")) {
+		return cli_overview();
+	}
+	if (!strcmp(cmd, "--version")) {
+		printf("upcie %s\n", UPCIE_VERSION);
+		return 0;
+	}
+	if (!strcmp(cmd, "--exec-path")) {
+		printf("%s\n", cli_exec_path());
+		return 0;
+	}
+	if (!strcmp(cmd, "--list-cmds") || !strncmp(cmd, "--list-cmds=", 12)) {
+		return cli_list_cmds(cmd[11] == '=' ? cmd + 12 : NULL);
+	}
+	if (cmd[0] == '-') {
+		fprintf(stderr, "upcie: no option '%s'; see 'upcie --help'\n", cmd);
+		return 1;
+	}
+
+	builtin = cli_builtin(cmd);
+	if (builtin) {
+		return builtin->run(argc - 2, argv + 2);
+	}
+
+	return cli_dispatch(CLI_PROG_PREFIX, "", cmd, argc - 2, argv + 2);
+}
