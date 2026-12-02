@@ -306,7 +306,11 @@ server(const char *bdf, const char *path, int vfio)
 		return err;
 	}
 
-	upcie_server_init(&srv);
+	if (upcie_server_init(&srv)) {
+		printf("# FAILED: upcie_server_init()\n");
+		runtime_term(&rt);
+		return -EIO;
+	}
 	dev = &srv.devs[0];
 	snprintf(dev->status.bdf, sizeof(dev->status.bdf), "%s", bdf);
 	dev->status.vendor_id = rt.ctrlr.func.ident.vendor_id;
