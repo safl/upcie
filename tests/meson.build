@@ -34,6 +34,7 @@ test_sources = files(
   'test_nvme_cplane_msg.c',
   'test_upcie_ipc.c',
   'test_upcie_server.c',
+  'test_upcie_server_nvme.c',
   'test_dmamem_iommu_map_pa_unwind.c',
   'test_nvme_fatal.c',
 )
