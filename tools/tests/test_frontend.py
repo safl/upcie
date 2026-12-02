@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-3-Clause
+"""
+Run the upcie front-end against an exec path and an extension directory of its own
+
+Usage: test_frontend.py <upcie> <builtin>...
+
+The built-ins are those tools/meson.build lists, in the order of g_cli_builtins in tools/upcie.c.
+"""
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+
+
+def run(upcie, args, env):
+    return subprocess.run(
+        [upcie] + args, env=env, capture_output=True, text=True, check=False
+    )
+
+
+def program(directory, name, text):
+    path = os.path.join(directory, name)
+    with open(path, "w", encoding="utf-8") as prog:
+        prog.write(text)
+    os.chmod(path, 0o755)
+    return path
+
+
+def check(what, cond, proc=None):
+    if cond:
+        print(f"PASS: {what}")
+        return 0
+    print(f"FAIL: {what}")
+    if proc is not None:
+        print(f"  exit {proc.returncode}\n  stdout: {proc.stdout!r}\n  stderr: {proc.stderr!r}")
+    return 1
+
+
+def main():
+    upcie, builtins = sys.argv[1], sys.argv[2:]
+    fails = 0
+
+    with tempfile.TemporaryDirectory() as tmp:
+        execdir = os.path.join(tmp, "libexec")
+        extdir = os.path.join(tmp, "extensions")
+        os.mkdir(execdir, 0o755)
+        os.mkdir(extdir, 0o755)
+        os.chmod(execdir, 0o755)
+        os.chmod(extdir, 0o755)
+        env = dict(os.environ, UPCIE_EXEC_PATH=execdir, UPCIE_EXTENSION_DIR=extdir)
+
+        proc = run(upcie, ["--list-cmds"], dict(env, UPCIE_EXEC_PATH=os.path.join(tmp, "none")))
+        fails += check(
+            "--list-cmds prints the built-ins, and only them, without an exec path",
+            proc.returncode == 0 and proc.stdout.split() == builtins,
+            proc,
+        )
+
+        program(execdir, "upcie-hello", '#!/bin/sh\necho "hello $*"\n')
+        with open(os.path.join(extdir, "hello.extension"), "w", encoding="utf-8") as ext:
+            ext.write("# a comment\nsection=host\ndescription=Say hello\x1b[31m\n")
+        os.chmod(os.path.join(extdir, "hello.extension"), 0o644)
+
+        proc = run(upcie, ["hello", "a", "b"], env)
+        fails += check(
+            "a program on the exec path runs as 'upcie <name>' with its arguments",
+            proc.returncode == 0 and proc.stdout.strip() == "hello a b",
+            proc,
+        )
+
+        proc = run(upcie, [], env)
+        fails += check(
+            "the overview lists an extension under its section, without control characters",
+            proc.returncode == 0
+            and "Set up the host:" in proc.stdout
+            and "upcie hello" in proc.stdout
+            and "Say hello[31m" in proc.stdout
+            and "\x1b" not in proc.stdout,
+            proc,
+        )
+
+        proc = run(upcie, ["--list-cmds"], env)
+        fails += check(
+            "--list-cmds adds the programs on the exec path",
+            proc.returncode == 0 and proc.stdout.split() == builtins + ["hello"],
+            proc,
+        )
+
+        program(execdir, "upcie-test-one", "#!/bin/sh\necho one\n")
+        proc = run(upcie, ["test"], env)
+        fails += check(
+            "'upcie test' lists the test programs",
+            proc.returncode == 0 and "upcie test one" in proc.stdout,
+            proc,
+        )
+        proc = run(upcie, ["test", "one"], env)
+        fails += check(
+            "'upcie test <name>' runs upcie-test-<name>",
+            proc.returncode == 0 and proc.stdout.strip() == "one",
+            proc,
+        )
+        proc = run(upcie, ["--list-cmds=test"], env)
+        fails += check(
+            "--list-cmds=test prints the test programs",
+            proc.returncode == 0 and proc.stdout.split() == ["one"],
+            proc,
+        )
+
+        os.chmod(execdir, 0o777 | stat.S_ISVTX)
+        proc = run(upcie, ["hello"], env)
+        fails += check(
+            "a program in a directory every user can write is not run",
+            proc.returncode == 1 and "writable by every user" in proc.stderr,
+            proc,
+        )
+        os.chmod(execdir, 0o755)
+
+        os.chmod(os.path.join(execdir, "upcie-hello"), 0o757)
+        proc = run(upcie, ["hello"], env)
+        fails += check(
+            "a program every user can write is not run",
+            proc.returncode == 1 and "writable by every user" in proc.stderr,
+            proc,
+        )
+
+        for args, what in [
+            (["nosuch"], "an unknown command fails"),
+            (["--nosuch"], "an unknown option fails"),
+            (["test", "nosuch"], "an unknown test program fails"),
+            (["--list-cmds=nosuch"], "an unknown group fails"),
+            (["perf", "--reps", "0"], "'upcie perf' refuses --reps 0"),
+            (["perf", "--section", "nosuch"], "'upcie perf' refuses an unknown section"),
+            (["perf", "a", "b"], "'upcie perf' takes one device"),
+        ]:
+            proc = run(upcie, args, env)
+            fails += check(what, proc.returncode == 1, proc)
+
+        proc = run(upcie, ["--exec-path"], env)
+        fails += check(
+            "--exec-path prints UPCIE_EXEC_PATH",
+            proc.returncode == 0 and proc.stdout.strip() == execdir,
+            proc,
+        )
+
+        proc = run(upcie, ["perf", "--help"], env)
+        fails += check(
+            "'upcie perf --help' prints the usage",
+            proc.returncode == 0 and proc.stdout.startswith("Usage: upcie perf"),
+            proc,
+        )
+
+        proc = run(upcie, ["perf", "--section", "lookup", "--reps", "1"], env)
+        ok = proc.returncode == 0
+        try:
+            import yaml  # pylint: disable=import-outside-toplevel
+
+            doc = yaml.safe_load(proc.stdout)
+            rows = doc["upcie_perf"]["lookup"]
+            ok = ok and any(r.get("kind") == "memfd" and r["lookup_median_ps"] > 0 for r in rows)
+        except ImportError:
+            ok = ok and "kind: memfd" in proc.stdout
+        except (KeyError, TypeError, ValueError) as exc:
+            print(f"  {exc!r}")
+            ok = False
+        fails += check(
+            "'upcie perf --section lookup' times a memfd lookup without a device", ok, proc
+        )
+
+    return 1 if fails else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
