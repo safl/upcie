@@ -731,6 +731,13 @@ UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_status_client, devs) == 40, "upcie
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_status_client, nmaps) == 48, "upcie_ipc_status_client.nmaps")
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_status_client, map_nbytes) == 72, "upcie_ipc_status_client.map_nbytes")
 
+/** The shortest each length in struct upcie_ipc_status may be, its size in 1.0 */
+#define UPCIE_IPC_STATUS_HDR_NBYTES_MIN 40
+#define UPCIE_IPC_STATUS_DEV_NBYTES_MIN 128
+#define UPCIE_IPC_STATUS_ASPACE_NBYTES_MIN 24
+#define UPCIE_IPC_STATUS_MAP_NBYTES_MIN 40
+#define UPCIE_IPC_STATUS_CLIENT_NBYTES_MIN 120
+
 /**
  * The parts of a status, for upcie_ipc_status_entry()
  */

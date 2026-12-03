@@ -917,6 +917,7 @@ upcie_server_status_fill(struct upcie_server *srv, struct upcie_ipc_hdr *msg, si
 
 		*dev = srv->devs[d].status;
 		dev->aspace = 0;
+		upcie_ipc_str_pad(dev->bdf, sizeof(dev->bdf));
 	}
 
 	{
@@ -1006,6 +1007,9 @@ upcie_server_device_info(struct upcie_server *srv, struct upcie_server_conn *con
 	props = (void *)((uint8_t *)&msg->info + props_at);
 	domain = (void *)((uint8_t *)&msg->info + domain_at);
 	memcpy(props, &srv->devs[dev_index].props, sizeof(*props));
+	upcie_ipc_str_pad(props->name, sizeof(props->name));
+	upcie_ipc_str_pad(props->driver, sizeof(props->driver));
+	upcie_ipc_str_pad(props->firmware, sizeof(props->firmware));
 	props->hdr.id = UPCIE_IPC_DEVICE_INFO_CAP_PROPS;
 	props->hdr.version = UPCIE_IPC_DEVICE_PROPS_VERSION;
 	props->hdr.next = 0;
