@@ -41,8 +41,10 @@
  * A server sends a client a command of its own, a notice, only with
  * UPCIE_IPC_HDR_FLAG_NO_REPLY, so a client waiting for a reply can handle it
  * and wait on. A server never waits for a client's answer on the connection,
- * since both ends would then wait for each other. A client's commands always
- * want a reply, since one without a reply loses its error.
+ * since both ends would then wait for each other. A client's commands want a
+ * reply, except a UPCIE_IPC_OP_DOMAIN command it posts with
+ * UPCIE_IPC_HDR_FLAG_NO_REPLY; the domain reports a posted command's failure
+ * in a notice, or the server ends the connection.
  *
  * A payload whose size can grow, such as region information with its
  * capabilities, starts with argsz. A requester sets argsz to the room it has;
@@ -436,6 +438,121 @@ struct upcie_ipc_conn {
 };
 
 /**
+ * Receive one notice and give it to conn->notice
+ *
+ * @return 0 on success, -EPROTO when what arrived is not a notice, negative
+ *         errno when the receive failed
+ */
+static inline int
+upcie_ipc_conn_notice_take(struct upcie_ipc_conn *conn)
+{
+	struct upcie_ipc_hdr peek, *msg;
+	int fds[UPCIE_IPC_FDS_MAX];
+	uint32_t nfds = 0;
+	size_t nbytes = sizeof(peek);
+	ssize_t npeek;
+	int err;
+
+	do {
+		npeek = recv(conn->sock, &peek, sizeof(peek), MSG_PEEK);
+	} while ((npeek < 0) && (errno == EINTR));
+	if (npeek < 0) {
+		return (errno == ECONNRESET) ? -ENOTCONN : -errno;
+	}
+	if ((npeek == (ssize_t)sizeof(peek)) && (peek.nbytes > nbytes) &&
+	    (peek.nbytes <= conn->msg_nbytes_max)) {
+		nbytes = peek.nbytes;
+	}
+	msg = malloc(nbytes);
+	if (!msg) {
+		return -ENOMEM;
+	}
+
+	err = upcie_ipc_recv(conn->sock, msg, nbytes, fds, &nfds, 0);
+	if (!err && !(msg->flags & UPCIE_IPC_HDR_FLAG_NO_REPLY)) {
+		UPCIE_DEBUG("FAILED: op(%u) flags(0x%x) is not a notice", msg->op, msg->flags);
+		err = -EPROTO;
+	}
+	if (!err && conn->notice) {
+		conn->notice(conn->notice_arg, msg);
+	}
+	upcie_ipc_fds_close(fds, &nfds);
+	free(msg);
+
+	return err;
+}
+
+/**
+ * Send a message to the server, giving notices that arrive while the socket
+ * is full to conn->notice, so that client and server never wait for each other
+ *
+ * @return 0 on success, negative errno on error
+ */
+static inline int
+upcie_ipc_conn_send(struct upcie_ipc_conn *conn, const struct upcie_ipc_hdr *msg, const int *fds)
+{
+	for (;;) {
+		struct pollfd pfd = {.fd = conn->sock, .events = POLLIN | POLLOUT};
+		int err, rc;
+
+		err = upcie_ipc_send(conn->sock, msg, fds, MSG_DONTWAIT);
+		if (err != -EAGAIN) {
+			return err;
+		}
+		do {
+			rc = poll(&pfd, 1, -1);
+		} while ((rc < 0) && (errno == EINTR));
+		if (rc < 0) {
+			return -errno;
+		}
+		if (pfd.revents & POLLIN) {
+			err = upcie_ipc_conn_notice_take(conn);
+			if (err) {
+				return err;
+			}
+		}
+	}
+}
+
+/**
+ * Send a command of the domain's that wants no reply
+ *
+ * The server handles it in order with the connection's other commands and
+ * sends nothing for it. A failure reaches the client as the domain defines,
+ * in a notice, or as the end of the connection. Notices that arrive while the
+ * socket is full go to conn->notice.
+ *
+ * @param conn The connection
+ * @param msg The command, of op UPCIE_IPC_OP_DOMAIN; its msg_id, flags, error
+ *            and nfds are set here, and nbytes is taken from it
+ * @param send_fds Descriptors to attach to the command, or NULL
+ * @param send_nfds How many, at most conn->fds_max
+ *
+ * @return 0 on success, -EINVAL for another op, -EMSGSIZE when the command is
+ *         longer or carries more descriptors than agreed, negative errno on
+ *         error
+ */
+static inline int
+upcie_ipc_conn_post(struct upcie_ipc_conn *conn, struct upcie_ipc_hdr *msg, const int *send_fds,
+		    uint32_t send_nfds)
+{
+	if (!conn || !msg || (msg->op != UPCIE_IPC_OP_DOMAIN)) {
+		return -EINVAL;
+	}
+	if ((msg->nbytes < sizeof(*msg)) || (msg->nbytes > conn->msg_nbytes_max) ||
+	    (send_nfds > conn->fds_max)) {
+		return -EMSGSIZE;
+	}
+
+	msg->msg_id = 0;
+	msg->flags = UPCIE_IPC_HDR_TYPE_COMMAND | UPCIE_IPC_HDR_FLAG_NO_REPLY;
+	msg->error = 0;
+	msg->nfds = send_nfds;
+
+	return upcie_ipc_conn_send(conn, msg, send_fds);
+}
+
+/**
  * Send a command to the server and wait for its reply
  *
  * The header's msg_id, flags, error and nfds are set here, and nbytes is taken
@@ -481,7 +598,7 @@ upcie_ipc_conn_request(struct upcie_ipc_conn *conn, struct upcie_ipc_hdr *msg, s
 	msg->error = 0;
 	msg->nfds = send_nfds;
 
-	err = upcie_ipc_send(conn->sock, msg, send_fds, 0);
+	err = upcie_ipc_conn_send(conn, msg, send_fds);
 	if (err) {
 		return err;
 	}

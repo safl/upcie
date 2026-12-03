@@ -227,8 +227,11 @@ avoids. A server's command that waited for a reply from the client
 deadlocked against a client's command in flight, and vfio-user added a
 second socket in 2023 to fix it; here a server sends only notices, which
 want no reply. Writes sent without a reply lost their errors and were not
-ordered against access through a mapped BAR; here every client command
-wants a reply. An error reply could carry no payload; here an operation may
+ordered against access through a mapped BAR; here only a domain's command
+may be posted without a reply, its failure reaches the client in a notice
+or ends the connection, and a client orders it against its own access to
+mapped memory by a command that wants a reply, which the server answers
+after every command posted before it. An error reply could carry no payload; here an operation may
 say that its error reply carries one, as `UPCIE_IPC_OP_VERSION` does. The
 device id that vfio-user's first draft had in its header was removed because
 a client could name another client's device; here `dev_index` stays, and the
