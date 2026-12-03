@@ -371,6 +371,12 @@ that of `struct hostmem_shared_desc` in uPCIe, which this version does not yet
 specify. BARs are not part of the reply; a client asks for those with
 `UPCIE_IPC_OP_DEVICE_GET_REGION_INFO`. It has no statuses of its own.
 
+Under `UPCIE_IPC_IOVA_POLICY_VA` the heap's IOVA is the server's address of
+it, and a description by base address names that address. A client that maps
+memory at an IOVA equal to its own address SHOULD map the heap at the
+server's address, so that the client's memory and the heap do not collide in
+the address space.
+
 ```{literalinclude} ../../include/upcie/upcie_ipc_msg.h
 :language: c
 :start-at: "struct upcie_ipc_attach {"
