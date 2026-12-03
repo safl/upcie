@@ -83,6 +83,58 @@ UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_vfio_region_info, size) ==
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_vfio_region_info, offset) ==
 			    offsetof(struct vfio_region_info, offset),
 		    "vfio_region_info.offset")
+UPCIE_STATIC_ASSERT(sizeof(struct upcie_ipc_info_cap_hdr) == sizeof(struct vfio_info_cap_header),
+		    "vfio_info_cap_header")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_info_cap_hdr, next) ==
+			    offsetof(struct vfio_info_cap_header, next),
+		    "vfio_info_cap_header.next")
+
+/**
+ * Find a capability in a device's or a region's information
+ *
+ * The chain is checked as it is walked: each capability must start 8-byte
+ * aligned, after the one before it, and lie within info_nbytes.
+ *
+ * @param info The information, as received
+ * @param info_nbytes Its length
+ * @param cap_offset Its cap_offset
+ * @param id The capability wanted
+ * @param cap_nbytes Set to the capability's length, up to the next one or the end
+ *
+ * @return The capability, or NULL with errno set to ENOENT when the chain does
+ *         not have it, or to EPROTO when the chain is malformed
+ */
+static inline const struct upcie_ipc_info_cap_hdr *
+upcie_ipc_info_cap(const void *info, size_t info_nbytes, uint32_t cap_offset, uint16_t id,
+		   size_t *cap_nbytes)
+{
+	uint32_t at = cap_offset, prev = 0;
+
+	while (at) {
+		const struct upcie_ipc_info_cap_hdr *cap;
+
+		if ((at <= prev) || (at & 7) || (at > info_nbytes) ||
+		    ((info_nbytes - at) < sizeof(*cap))) {
+			errno = EPROTO;
+			return NULL;
+		}
+		cap = (const void *)((const uint8_t *)info + at);
+		if (cap->id == id) {
+			if (cap->next && ((cap->next <= at) || (cap->next > info_nbytes) ||
+					  ((cap->next - at) < sizeof(*cap)))) {
+				errno = EPROTO;
+				return NULL;
+			}
+			*cap_nbytes = (cap->next ? cap->next : info_nbytes) - at;
+			return cap;
+		}
+		prev = at;
+		at = cap->next;
+	}
+
+	errno = ENOENT;
+	return NULL;
+}
 
 /**
  * Lay out a status of the given counts, with zeroed entries
@@ -607,30 +659,55 @@ upcie_ipc_conn_close(struct upcie_ipc_conn *conn)
 }
 
 /**
- * Get a device's information, as VFIO_DEVICE_GET_INFO
+ * Get a device's information and capabilities, as VFIO_DEVICE_GET_INFO
+ *
+ * Find the capabilities with upcie_ipc_info_cap(), info->argsz bytes from info.
  *
  * @param conn The connection
  * @param dev_index The device
- * @param info Filled from the reply
+ * @param info Buffer for struct vfio_device_info and the capabilities after it
+ * @param info_nbytes Its length; info->argsz is set from it
  *
- * @return 0 on success, negative errno as upcie_ipc_conn_request()
+ * @return 0 on success, -ENOSPC when the capabilities do not fit, with
+ *         info->argsz the length needed, negative errno as
+ *         upcie_ipc_conn_request()
  */
 static inline int
 upcie_ipc_conn_device_info(struct upcie_ipc_conn *conn, uint32_t dev_index,
-			   struct vfio_device_info *info)
+			   struct vfio_device_info *info, size_t info_nbytes)
 {
-	struct upcie_ipc_device_info msg = {
-		.hdr = {.op = UPCIE_IPC_OP_DEVICE_GET_INFO,
-			.nbytes = sizeof(msg),
-			.dev_index = dev_index},
-		.info = {.argsz = sizeof(msg.info)},
-	};
+	size_t nbytes = sizeof(struct upcie_ipc_hdr) + info_nbytes;
+	struct upcie_ipc_device_info *msg;
 	int err;
 
-	err = upcie_ipc_conn_request(conn, &msg.hdr, sizeof(msg), NULL, 0, NULL, NULL);
-	if (!err) {
-		memcpy(info, &msg.info, sizeof(*info));
+	if ((info_nbytes < sizeof(*info)) || (nbytes > conn->msg_nbytes_max)) {
+		return -EINVAL;
 	}
+
+	msg = calloc(1, nbytes);
+	if (!msg) {
+		return -ENOMEM;
+	}
+	msg->hdr.op = UPCIE_IPC_OP_DEVICE_GET_INFO;
+	msg->hdr.nbytes = sizeof(*msg);
+	msg->hdr.dev_index = dev_index;
+	msg->info.argsz = info_nbytes;
+
+	err = upcie_ipc_conn_request(conn, &msg->hdr, nbytes, NULL, 0, NULL, NULL);
+	if (!err && (msg->hdr.nbytes < sizeof(*msg))) {
+		err = -EPROTO;
+	}
+	if (!err) {
+		size_t got = msg->hdr.nbytes - sizeof(msg->hdr);
+
+		memcpy(info, &msg->info, got);
+		if (msg->info.argsz > info_nbytes) {
+			err = -ENOSPC;
+		} else if (msg->info.argsz > got) {
+			err = -EPROTO;
+		}
+	}
+	free(msg);
 
 	return err;
 }

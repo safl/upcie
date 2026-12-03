@@ -239,10 +239,12 @@ Its own statuses:
 
 ### UPCIE_IPC_OP_DEVICE_GET_INFO
 
-The payload has the layout of `struct vfio_device_info` of `<linux/vfio.h>`.
-The operation is about the device that `dev_index` names, and the server
-answers it whether the client is attached to the device or not. Neither the
-command nor the reply carries a descriptor. It has no statuses of its own.
+The payload has the layout of `struct vfio_device_info` of `<linux/vfio.h>`,
+and capabilities follow it, at `info.cap_offset` from the start of `info`,
+sized by `argsz` as for `UPCIE_IPC_OP_DEVICE_GET_REGION_INFO`. The operation
+is about the device that `dev_index` names, and the server answers it whether
+the client is attached to the device or not. Neither the command nor the
+reply carries a descriptor. It has no statuses of its own.
 
 ```{literalinclude} ../../include/upcie/upcie_ipc_msg.h
 :language: c
@@ -253,6 +255,29 @@ command nor the reply carries a descriptor. It has no statuses of its own.
 ```{literalinclude} ../../include/upcie/upcie_ipc_msg.h
 :language: c
 :start-at: "struct upcie_ipc_vfio_device_info {"
+:end-at: "};"
+```
+
+Each capability starts with `struct upcie_ipc_info_cap_hdr`, the layout of
+`struct vfio_info_cap_header`, 8-byte aligned, and at a larger offset than the
+one before it. Capability IDs from `UPCIE_IPC_INFO_CAP_ID_BASE` are the
+protocol's, and a server MUST NOT pass a kernel capability with such an ID. A
+client MUST skip a capability it does not know.
+
+A server MUST give `UPCIE_IPC_DEVICE_INFO_CAP_PROPS`, the properties of a
+device whatever its domain. A server MAY give
+`UPCIE_IPC_DEVICE_INFO_CAP_DOMAIN`, whose `version` is the domain's major
+version and whose payload after the header the domain defines.
+
+```{literalinclude} ../../include/upcie/upcie_ipc_msg.h
+:language: c
+:start-at: "struct upcie_ipc_info_cap_hdr {"
+:end-at: "};"
+```
+
+```{literalinclude} ../../include/upcie/upcie_ipc_msg.h
+:language: c
+:start-at: "struct upcie_ipc_device_props {"
 :end-at: "};"
 ```
 
