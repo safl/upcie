@@ -315,6 +315,7 @@ serve(int sock, enum serve_mode mode)
 				       sizeof(*attach) - sizeof(*msg));
 				attach->aspace_kind = UPCIE_IPC_ASPACE_KIND_NONE;
 				attach->iova_policy = UPCIE_IPC_IOVA_POLICY_PHYS;
+				attach->arrangement = UPCIE_IPC_ARRANGEMENT_DIRECT;
 				snprintf(attach->bdf, sizeof(attach->bdf), "0000:01:00.0");
 				if (nattach == 1) {
 					attach->aspace_kind = UPCIE_IPC_ASPACE_KIND_TYPE1 + 1;
@@ -322,6 +323,8 @@ serve(int sock, enum serve_mode mode)
 					attach->iova_policy = 0;
 				} else if (nattach == 3) {
 					memset(attach->bdf, 'b', sizeof(attach->bdf));
+				} else if (nattach == 4) {
+					attach->arrangement = UPCIE_IPC_ARRANGEMENT_MEDIATED + 1;
 				}
 				nattach += 1;
 				upcie_server_reply_init(msg, &req, sizeof(*attach));
@@ -972,7 +975,7 @@ static int
 test_attach_with_unknown_values_is_refused(void)
 {
 	const char *cases[] = {"a good reply", "an unknown aspace_kind", "an unknown iova_policy",
-			       "a bdf with no NUL"};
+			       "a bdf with no NUL", "an unknown arrangement"};
 	struct upcie_ipc_attach attach;
 	struct upcie_ipc_conn conn;
 	struct session s;
@@ -981,7 +984,7 @@ test_attach_with_unknown_values_is_refused(void)
 	if (session_open(&s, &conn, SERVE_CURRENT)) {
 		return -1;
 	}
-	for (int i = 0; i < 4; ++i) {
+	for (int i = 0; i < 5; ++i) {
 		int err = upcie_ipc_conn_attach(&conn, 0, &attach, &heap_fd, &aspace_fd);
 
 		if (err != (i ? -EPROTO : 0)) {

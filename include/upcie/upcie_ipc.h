@@ -378,47 +378,45 @@ upcie_ipc_fds_close(int *fds, uint32_t *nfds)
 	*nfds = 0;
 }
 
+/** The most descriptors one message can carry: the kernel's SCM_MAX_FD */
+#define UPCIE_IPC_RECV_FDS_MAX 253
+
 /**
- * Receive one message and the descriptors that came with it
+ * Receive one message and every descriptor that came with it, closing none
  *
- * Received descriptors are installed whether or not they were asked for, so
- * with fds or nfds NULL they are closed here rather than leaked. A message
- * whose length is not the nbytes of its header, one longer than buf_nbytes,
- * descriptors other than the nfds of its header, or MSG_CTRUNC, which leaves a
- * short list that looks complete, is refused with -EPROTO after closing
- * everything that arrived.
+ * close() of a peer's descriptor can wait on the peer: for a file of a FUSE
+ * file system the peer serves, and for a socket the peer set to linger. A
+ * server receives with this and closes what arrived where waiting stops no
+ * other client. The control buffer holds as many descriptors as one message
+ * can carry, so the kernel discards none on the receiving thread.
+ *
+ * A message whose length is not the nbytes of its header, one longer than
+ * buf_nbytes, descriptors other than the nfds of its header or more than
+ * UPCIE_IPC_FDS_MAX, or MSG_CTRUNC, is refused with -EPROTO.
  *
  * @param sock A connected SOCK_SEQPACKET unix socket
  * @param buf Pre-allocated buffer for the message
  * @param buf_nbytes Its length; a longer message is refused
- * @param fds Pre-allocated array of UPCIE_IPC_FDS_MAX, or NULL to refuse any
- * @param nfds Set to how many descriptors arrived; NULL refuses any
+ * @param fds Pre-allocated array of UPCIE_IPC_RECV_FDS_MAX
+ * @param nfds Set to how many descriptors arrived, also on error
  * @param flags Passed to recvmsg(2); MSG_DONTWAIT to avoid waiting
  *
- * @return 0 on success, -ENOTCONN when the peer is gone, whether it closed or
- *         went away with a reply unread, -EAGAIN when nothing has arrived and
- *         the socket would block or its receive timeout expired, negative errno
- *         on error; on error nfds is zero
+ * @return As upcie_ipc_recv()
  */
 static inline int
-upcie_ipc_recv(int sock, struct upcie_ipc_hdr *buf, size_t buf_nbytes, int *fds, uint32_t *nfds,
-	       int flags)
+upcie_ipc_recv_all(int sock, struct upcie_ipc_hdr *buf, size_t buf_nbytes, int *fds,
+		   uint32_t *nfds, int flags)
 {
-	char control[CMSG_SPACE(sizeof(int) * UPCIE_IPC_FDS_MAX)] = {0};
+	char control[CMSG_SPACE(sizeof(int) * UPCIE_IPC_RECV_FDS_MAX)] = {0};
 	struct iovec iov = {.iov_base = buf, .iov_len = buf_nbytes};
 	struct msghdr hdr = {0};
 	struct cmsghdr *cmsg;
-	int got[UPCIE_IPC_FDS_MAX];
-	uint32_t ngot = 0;
-	int bad, excess = 0;
 	ssize_t nread;
 
-	if ((sock < 0) || !buf || (buf_nbytes < sizeof(*buf))) {
+	if ((sock < 0) || !buf || (buf_nbytes < sizeof(*buf)) || !fds || !nfds) {
 		return -EINVAL;
 	}
-	if (nfds) {
-		*nfds = 0;
-	}
+	*nfds = 0;
 
 	hdr.msg_iov = &iov;
 	hdr.msg_iovlen = 1;
@@ -442,34 +440,59 @@ upcie_ipc_recv(int sock, struct upcie_ipc_hdr *buf, size_t buf_nbytes, int *fds,
 			continue;
 		}
 		n = (cmsg->cmsg_len - CMSG_LEN(0)) / sizeof(int);
-		for (size_t i = 0; i < n; ++i) {
-			int fd;
-
-			memcpy(&fd, CMSG_DATA(cmsg) + i * sizeof(int), sizeof(fd));
-			if (ngot < UPCIE_IPC_FDS_MAX) {
-				got[ngot++] = fd;
-			} else {
-				close(fd);
-				excess = 1;
-			}
+		for (size_t i = 0; (i < n) && (*nfds < UPCIE_IPC_RECV_FDS_MAX); ++i) {
+			memcpy(&fds[*nfds], CMSG_DATA(cmsg) + i * sizeof(int), sizeof(int));
+			*nfds += 1;
 		}
 	}
 
-	bad = excess || (hdr.msg_flags & (MSG_CTRUNC | MSG_TRUNC)) ||
-	      (nread < (ssize_t)sizeof(*buf)) || (buf->nbytes != (size_t)nread) ||
-	      (buf->nfds != ngot);
-	if (bad || !fds || !nfds) {
-		for (uint32_t i = 0; i < ngot; ++i) {
-			close(got[i]);
-		}
-		if (bad) {
-			UPCIE_DEBUG("FAILED: not a message; nread(%zd) flags(0x%x) ngot(%u)",
-				    nread, hdr.msg_flags, ngot);
-			return -EPROTO;
-		}
-		return 0;
+	if ((hdr.msg_flags & (MSG_CTRUNC | MSG_TRUNC)) || (nread < (ssize_t)sizeof(*buf)) ||
+	    (buf->nbytes != (size_t)nread) || (buf->nfds != *nfds) ||
+	    (*nfds > UPCIE_IPC_FDS_MAX)) {
+		UPCIE_DEBUG("FAILED: not a message; nread(%zd) flags(0x%x) nfds(%u)", nread,
+			    hdr.msg_flags, *nfds);
+		return -EPROTO;
 	}
 
+	return 0;
+}
+
+/**
+ * Receive one message and the descriptors that came with it
+ *
+ * Received descriptors are installed whether or not they were asked for, so
+ * with fds or nfds NULL they are closed here rather than leaked, as they are
+ * when the message is refused as upcie_ipc_recv_all() refuses it. They are
+ * closed on the calling thread; a server uses upcie_ipc_recv_all().
+ *
+ * @param sock A connected SOCK_SEQPACKET unix socket
+ * @param buf Pre-allocated buffer for the message
+ * @param buf_nbytes Its length; a longer message is refused
+ * @param fds Pre-allocated array of UPCIE_IPC_FDS_MAX, or NULL to refuse any
+ * @param nfds Set to how many descriptors arrived; NULL refuses any
+ * @param flags Passed to recvmsg(2); MSG_DONTWAIT to avoid waiting
+ *
+ * @return 0 on success, -ENOTCONN when the peer is gone, whether it closed or
+ *         went away with a reply unread, -EAGAIN when nothing has arrived and
+ *         the socket would block or its receive timeout expired, negative errno
+ *         on error; on error nfds is zero
+ */
+static inline int
+upcie_ipc_recv(int sock, struct upcie_ipc_hdr *buf, size_t buf_nbytes, int *fds, uint32_t *nfds,
+	       int flags)
+{
+	int got[UPCIE_IPC_RECV_FDS_MAX];
+	uint32_t ngot = 0;
+	int err;
+
+	if (nfds) {
+		*nfds = 0;
+	}
+	err = upcie_ipc_recv_all(sock, buf, buf_nbytes, got, &ngot, flags);
+	if (err || !fds || !nfds) {
+		upcie_ipc_fds_close(got, &ngot);
+		return err;
+	}
 	*nfds = ngot;
 	memcpy(fds, got, sizeof(int) * ngot);
 
@@ -585,8 +608,9 @@ upcie_ipc_conn_send(struct upcie_ipc_conn *conn, const struct upcie_ipc_hdr *msg
  * socket is full go to conn->notice.
  *
  * @param conn The connection
- * @param msg The command, of op UPCIE_IPC_OP_DOMAIN; its msg_id, flags, error
- *            and nfds are set here, and nbytes is taken from it
+ * @param msg The command, of op UPCIE_IPC_OP_DOMAIN or UPCIE_IPC_OP_CHANNEL_WAKE;
+ *            its msg_id, flags, error and nfds are set here, and nbytes is
+ *            taken from it
  * @param send_fds Descriptors to attach to the command, or NULL
  * @param send_nfds How many, at most conn->fds_max
  *
@@ -598,7 +622,8 @@ static inline int
 upcie_ipc_conn_post(struct upcie_ipc_conn *conn, struct upcie_ipc_hdr *msg, const int *send_fds,
 		    uint32_t send_nfds)
 {
-	if (!conn || !msg || (msg->op != UPCIE_IPC_OP_DOMAIN)) {
+	if (!conn || !msg ||
+	    ((msg->op != UPCIE_IPC_OP_DOMAIN) && (msg->op != UPCIE_IPC_OP_CHANNEL_WAKE))) {
 		return -EINVAL;
 	}
 	if ((msg->nbytes < sizeof(*msg)) || (msg->nbytes > conn->msg_nbytes_max) ||
@@ -1017,17 +1042,21 @@ upcie_ipc_conn_dma_unmap(struct upcie_ipc_conn *conn, uint64_t address, uint64_t
  *
  * @param conn The connection
  * @param dev_index The device
+ * @param arrangement The enum upcie_ipc_arrangement to ask for, or 0 for the
+ *                    server's choice; the reply's arrangement is the one given
  * @param attach Filled from the reply
  * @param heap_fd Set to the heap's memfd, or -1 when none came
  * @param aspace_fd Set to the address space's descriptor, or -1 when none came
  *
  * @return 0 on success, -ENODEV for a device the server does not hold,
- *         -EPROTO when the descriptors do not match the reply, negative errno
- *         as upcie_ipc_conn_request(); on error no descriptor is left open
+ *         -EPERM when the arrangement asked for is refused, -EINVAL when it
+ *         differs from that of an earlier attach, -EPROTO when the
+ *         descriptors do not match the reply, negative errno as
+ *         upcie_ipc_conn_request(); on error no descriptor is left open
  */
 static inline int
-upcie_ipc_conn_attach(struct upcie_ipc_conn *conn, uint32_t dev_index,
-		      struct upcie_ipc_attach *attach, int *heap_fd, int *aspace_fd)
+upcie_ipc_conn_attach_as(struct upcie_ipc_conn *conn, uint32_t dev_index, uint8_t arrangement,
+			 struct upcie_ipc_attach *attach, int *heap_fd, int *aspace_fd)
 {
 	int fds[UPCIE_IPC_FDS_MAX];
 	uint32_t nfds = 0, want;
@@ -1039,6 +1068,7 @@ upcie_ipc_conn_attach(struct upcie_ipc_conn *conn, uint32_t dev_index,
 	attach->hdr.op = UPCIE_IPC_OP_ATTACH;
 	attach->hdr.nbytes = sizeof(*attach);
 	attach->hdr.dev_index = dev_index;
+	attach->arrangement = arrangement;
 
 	err = upcie_ipc_conn_request(conn, &attach->hdr, sizeof(*attach), NULL, 0, fds, &nfds);
 	if (err) {
@@ -1050,6 +1080,8 @@ upcie_ipc_conn_attach(struct upcie_ipc_conn *conn, uint32_t dev_index,
 	    (attach->aspace_kind > UPCIE_IPC_ASPACE_KIND_TYPE1) ||
 	    (attach->iova_policy < UPCIE_IPC_IOVA_POLICY_PHYS) ||
 	    (attach->iova_policy > UPCIE_IPC_IOVA_POLICY_ALLOC) ||
+	    (attach->arrangement < UPCIE_IPC_ARRANGEMENT_DIRECT) ||
+	    (attach->arrangement > UPCIE_IPC_ARRANGEMENT_MEDIATED) ||
 	    upcie_ipc_str_check(attach->bdf, sizeof(attach->bdf))) {
 		upcie_ipc_fds_close(fds, &nfds);
 		return -EPROTO;
@@ -1062,6 +1094,17 @@ upcie_ipc_conn_attach(struct upcie_ipc_conn *conn, uint32_t dev_index,
 	}
 
 	return 0;
+}
+
+/**
+ * Attach to a device in the arrangement the server chooses; see
+ * upcie_ipc_conn_attach_as()
+ */
+static inline int
+upcie_ipc_conn_attach(struct upcie_ipc_conn *conn, uint32_t dev_index,
+		      struct upcie_ipc_attach *attach, int *heap_fd, int *aspace_fd)
+{
+	return upcie_ipc_conn_attach_as(conn, dev_index, 0, attach, heap_fd, aspace_fd);
 }
 
 /**
@@ -1164,6 +1207,268 @@ upcie_ipc_conn_map_report(struct upcie_ipc_conn *conn, struct upcie_ipc_map_repo
 	report->hdr.nbytes = sizeof(*report);
 
 	return upcie_ipc_conn_request(conn, &report->hdr, sizeof(*report), NULL, 0, NULL, NULL);
+}
+
+/**
+ * A client's channel: the reply that created it, and its rings mapped
+ */
+struct upcie_ipc_chan {
+	struct upcie_ipc_channel info; ///< The reply to UPCIE_IPC_OP_CHANNEL_CREATE
+	int fd;                        ///< The channel's memfd, -1 when closed
+	void *mem;                     ///< The channel's memory, mem_nbytes of it mapped
+	uint64_t mem_nbytes;           ///< upcie_ipc_channel_nbytes() of info
+	struct upcie_ipc_ring *sq;     ///< The submission ring, written by the client
+	struct upcie_ipc_ring *cq;     ///< The completion ring, written by the server
+	uint8_t *sq_entries;
+	uint8_t *cq_entries;
+	uint32_t sq_tail; ///< Requests placed
+	uint32_t cq_head; ///< Completions taken
+};
+
+static inline int
+upcie_ipc_chan_geometry_ok(const struct upcie_ipc_channel *info, uint64_t fd_nbytes)
+{
+	uint32_t vals[] = {info->sq_nentries, info->cq_nentries, info->sq_entry_nbytes,
+			   info->cq_entry_nbytes};
+
+	for (size_t i = 0; i < sizeof(vals) / sizeof(*vals); ++i) {
+		if (!vals[i] || (vals[i] & (vals[i] - 1))) {
+			return 0;
+		}
+	}
+
+	// Each product is below 2^63, so the sum cannot wrap
+	return (info->sq_entry_nbytes >= UPCIE_IPC_RING_ENTRY_NBYTES_MIN) &&
+	       (info->cq_entry_nbytes >= UPCIE_IPC_RING_ENTRY_NBYTES_MIN) &&
+	       (upcie_ipc_channel_nbytes(info) <= fd_nbytes);
+}
+
+/**
+ * Create a channel for a device the client is attached to, and map its rings
+ *
+ * @param conn The connection
+ * @param dev_index The device
+ * @param sq_nentries Entries wanted in the submission ring, a power of two, or
+ *                    0 for the server's choice
+ * @param cq_nentries Likewise for the completion ring
+ * @param chan Filled from the reply
+ *
+ * @return 0 on success, -EPROTO when the reply describes rings that do not fit
+ *         the memory passed, negative errno as upcie_ipc_conn_request()
+ */
+static inline int
+upcie_ipc_conn_channel_create(struct upcie_ipc_conn *conn, uint32_t dev_index,
+			      uint32_t sq_nentries, uint32_t cq_nentries, struct upcie_ipc_chan *chan)
+{
+	struct upcie_ipc_channel *info = &chan->info;
+	int fds[UPCIE_IPC_FDS_MAX];
+	uint32_t nfds = 0;
+	struct stat st;
+	int err;
+
+	memset(chan, 0, sizeof(*chan));
+	chan->fd = -1;
+	info->hdr.op = UPCIE_IPC_OP_CHANNEL_CREATE;
+	info->hdr.nbytes = sizeof(*info);
+	info->hdr.dev_index = dev_index;
+	info->sq_nentries = sq_nentries;
+	info->cq_nentries = cq_nentries;
+
+	err = upcie_ipc_conn_request(conn, &info->hdr, sizeof(*info), NULL, 0, fds, &nfds);
+	if (err) {
+		return err;
+	}
+	if ((info->hdr.nbytes < sizeof(*info)) || (nfds != 1) || fstat(fds[0], &st) ||
+	    !upcie_ipc_chan_geometry_ok(info, (uint64_t)st.st_size)) {
+		upcie_ipc_fds_close(fds, &nfds);
+		return -EPROTO;
+	}
+	chan->mem_nbytes = upcie_ipc_channel_nbytes(info);
+	chan->mem = mmap(NULL, chan->mem_nbytes, PROT_READ | PROT_WRITE, MAP_SHARED, fds[0], 0);
+	if (chan->mem == MAP_FAILED) {
+		err = -errno;
+		chan->mem = NULL;
+		upcie_ipc_fds_close(fds, &nfds);
+		return err;
+	}
+	chan->fd = fds[0];
+	chan->sq = chan->mem;
+	chan->cq = (void *)((uint8_t *)chan->mem + upcie_ipc_channel_cq_offset(info));
+	chan->sq_entries = (uint8_t *)chan->sq + sizeof(struct upcie_ipc_ring);
+	chan->cq_entries = (uint8_t *)chan->cq + sizeof(struct upcie_ipc_ring);
+
+	return 0;
+}
+
+/**
+ * Destroy a channel, once the device has completed what the server took from
+ * it, and unmap its rings
+ *
+ * @return 0 on success, negative errno as upcie_ipc_conn_request(); the rings
+ *         are unmapped either way
+ */
+static inline int
+upcie_ipc_conn_channel_destroy(struct upcie_ipc_conn *conn, struct upcie_ipc_chan *chan)
+{
+	struct upcie_ipc_channel cmd = {
+		.hdr = {.op = UPCIE_IPC_OP_CHANNEL_DESTROY,
+			.nbytes = sizeof(cmd),
+			.dev_index = chan->info.hdr.dev_index},
+		.channel_id = chan->info.channel_id,
+	};
+	int err = upcie_ipc_conn_request(conn, &cmd.hdr, sizeof(cmd), NULL, 0, NULL, NULL);
+
+	if (chan->mem) {
+		munmap(chan->mem, chan->mem_nbytes);
+		chan->mem = NULL;
+	}
+	if (chan->fd >= 0) {
+		close(chan->fd);
+		chan->fd = -1;
+	}
+
+	return err;
+}
+
+/**
+ * Post UPCIE_IPC_OP_CHANNEL_WAKE when the server waits on the channel for
+ * what flag names in the submission ring's flags
+ */
+static inline int
+upcie_ipc_chan_wake_server(struct upcie_ipc_conn *conn, struct upcie_ipc_chan *chan,
+			   uint32_t flag)
+{
+	struct upcie_ipc_channel wake = {0};
+
+	if (!(__atomic_load_n(&chan->sq->flags, __ATOMIC_SEQ_CST) & flag)) {
+		return 0;
+	}
+	wake.hdr.op = UPCIE_IPC_OP_CHANNEL_WAKE;
+	wake.hdr.nbytes = sizeof(wake);
+	wake.hdr.dev_index = chan->info.hdr.dev_index;
+	wake.channel_id = chan->info.channel_id;
+
+	return upcie_ipc_conn_post(conn, &wake.hdr, NULL, 0);
+}
+
+/**
+ * Place requests in a channel's submission ring
+ *
+ * @param conn The connection, to wake the server
+ * @param chan The channel
+ * @param reqs Requests, each info.sq_entry_nbytes long and starting with
+ *             struct upcie_ipc_ring_req
+ * @param n How many
+ *
+ * @return The requests placed, as many as the ring has room for; a failure to
+ *         wake the server shows in the next request on the connection
+ */
+static inline int
+upcie_ipc_chan_place(struct upcie_ipc_conn *conn, struct upcie_ipc_chan *chan, const void *reqs,
+		     uint32_t n)
+{
+	const uint32_t nentries = chan->info.sq_nentries, esz = chan->info.sq_entry_nbytes;
+	uint32_t head = __atomic_load_n(&chan->sq->head, __ATOMIC_ACQUIRE);
+	uint32_t room = nentries - (chan->sq_tail - head);
+
+	n = (n < room) ? n : room;
+	if (!n) {
+		return 0;
+	}
+	for (uint32_t i = 0; i < n; ++i) {
+		uint32_t index = (chan->sq_tail + i) & (nentries - 1);
+
+		memcpy(chan->sq_entries + (size_t)index * esz, (const uint8_t *)reqs + (size_t)i * esz,
+		       esz);
+	}
+	chan->sq_tail += n;
+	__atomic_store_n(&chan->sq->tail, chan->sq_tail, __ATOMIC_SEQ_CST);
+	upcie_ipc_chan_wake_server(conn, chan, UPCIE_IPC_RING_FLAG_NEED_WAKEUP);
+
+	return (int)n;
+}
+
+/**
+ * Take completions from a channel's completion ring
+ *
+ * Taking completions frees credits, so the server is woken when it waits for
+ * them.
+ *
+ * @param conn The connection, to wake the server
+ * @param chan The channel
+ * @param cpls Room for max completions, each info.cq_entry_nbytes long
+ * @param max How many
+ *
+ * @return The completions taken; a failure to wake the server shows in the
+ *         next request on the connection
+ */
+static inline int
+upcie_ipc_chan_reap(struct upcie_ipc_conn *conn, struct upcie_ipc_chan *chan, void *cpls,
+		    uint32_t max)
+{
+	const uint32_t nentries = chan->info.cq_nentries, esz = chan->info.cq_entry_nbytes;
+	uint32_t tail = __atomic_load_n(&chan->cq->tail, __ATOMIC_ACQUIRE);
+	uint32_t n = tail - chan->cq_head;
+
+	n = (n < max) ? n : max;
+	if (!n) {
+		return 0;
+	}
+	for (uint32_t i = 0; i < n; ++i) {
+		uint32_t index = (chan->cq_head + i) & (nentries - 1);
+
+		memcpy((uint8_t *)cpls + (size_t)i * esz, chan->cq_entries + (size_t)index * esz,
+		       esz);
+	}
+	chan->cq_head += n;
+	__atomic_store_n(&chan->cq->head, chan->cq_head, __ATOMIC_SEQ_CST);
+	upcie_ipc_chan_wake_server(conn, chan, UPCIE_IPC_RING_FLAG_NEED_CREDIT);
+
+	return (int)n;
+}
+
+/**
+ * Wait until a channel's completion ring holds a completion
+ *
+ * Asks the server for UPCIE_IPC_OP_CHANNEL_WAKE, and waits on the connection,
+ * giving the notices that arrive to conn->notice.
+ *
+ * @return 0 when a completion waits, -ETIMEDOUT after timeout_ms, negative
+ *         errno when the connection failed
+ */
+static inline int
+upcie_ipc_chan_wait(struct upcie_ipc_conn *conn, struct upcie_ipc_chan *chan, int timeout_ms)
+{
+	int err = 0;
+
+	__atomic_fetch_or(&chan->cq->flags, UPCIE_IPC_RING_FLAG_NEED_WAKEUP, __ATOMIC_SEQ_CST);
+	for (;;) {
+		struct pollfd pfd = {.fd = conn->sock, .events = POLLIN};
+		int rc;
+
+		if (__atomic_load_n(&chan->cq->tail, __ATOMIC_SEQ_CST) != chan->cq_head) {
+			break;
+		}
+		rc = poll(&pfd, 1, timeout_ms);
+		if (rc < 0) {
+			if (errno == EINTR) {
+				continue;
+			}
+			err = -errno;
+			break;
+		}
+		if (!rc) {
+			err = -ETIMEDOUT;
+			break;
+		}
+		err = upcie_ipc_conn_notice_take(conn);
+		if (err) {
+			break;
+		}
+	}
+	__atomic_fetch_and(&chan->cq->flags, ~UPCIE_IPC_RING_FLAG_NEED_WAKEUP, __ATOMIC_RELAXED);
+
+	return err;
 }
 
 #endif /* __UPCIE_IPC_H */
