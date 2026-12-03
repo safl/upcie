@@ -210,20 +210,30 @@ reads measure the command rate. One controller gave 4.0M IOPS, directly and
 mediated alike. Four controllers gave 13.0M to 13.3M IOPS to clients
 submitting directly, which spent 250 to 270 ns of their own cores per I/O,
 and 13.4M to 15.1M IOPS through one mediating server core, which was fully
-occupied at 66 to 75 ns per I/O.
+occupied at 66 to 75 ns per I/O. Direct clients that waited 2 to 20 us
+after each pass reached 16.0M IOPS, the four controllers' 4.0M each, at 42
+to 73 ns per I/O, so one mediating core, not the controllers, set the 15M.
 
-The server's cost per I/O falls as its batches grow. At that load it
-completed 490 to 1020 I/Os per pass over its clients and wrote a doorbell
-for 2 to 3% of them, while a client submitting directly completed about 2
-per pass and wrote nearly one doorbell per I/O. When completions trickle in,
-as at 4 KiB, the server polls nearly empty queues and spends 300 to 550 ns
-per I/O, which measures its polling and not its capacity. When the server
-waited between passes so that 4 KiB completions collected into batches of 54
-per queue, a client on the server's L3 cache lowered the server's cost from
-82 to 54 ns per I/O. On this processor one server core therefore mediates about
-15M IOPS, and 100M IOPS takes about seven server cores, beside what the
-clients spend on their rings, which was not measured. The server's threads
-belong on the L3 caches of the clients they serve.
+The cost per I/O on either side falls as batches grow. At that load the
+server completed 490 to 1020 I/Os per pass over its clients and wrote a
+doorbell for 2 to 3% of them, while a client polling its queue without
+waiting completed about 2 per pass and wrote nearly one doorbell per I/O.
+Waiting 20 us raised that client's batch to 80 and lowered its cost to 42
+ns. With 256 commands outstanding per queue the wait cost no latency: by
+Little's law the mean latency fell from 78 to 64 us as throughput rose. At
+equal batches direct submission costs less than mediation, 42 to 47 ns
+against 66 to 75 ns per I/O. When completions trickle in, as at 4 KiB, the
+server polls nearly empty queues and spends 300 to 550 ns per I/O, which
+measures its polling and not its capacity. When the server waited between
+passes so that 4 KiB completions collected into batches of 54 per queue, a
+client on the server's L3 cache lowered the server's cost from 82 to 54 ns
+per I/O.
+
+On this processor one server core therefore mediates about 15M IOPS, and
+100M IOPS takes about seven server cores, beside what the clients spend on
+their rings, which was not measured. Batching clients submitting directly
+would spend about five cores on the same rate. The server's threads belong
+on the L3 caches of the clients they serve.
 
 What the layer provides here is independent of NVMe: the rings and their
 set-up over `upcie_ipc.h`, the region table with its generations and in-flight
@@ -860,10 +870,9 @@ attached, was not measured. The source of `xnvme perf-buf` and
 The mediated arrangement was measured on two processors and one kind of
 controller, the Samsung 9100 PRO, with reads only and one server thread. The
 clients' cost of placing requests and reaping completions in mediated mode
-was not measured, and neither were reads of written LBAs. Whether 15M IOPS is
-the limit of the server core or of the four controllers was not separated.
-Before the format, four controllers gave from 3.2M to 5.95M 4 KiB IOPS
-directly from one run to the next, and the cause was not found.
+was not measured, and neither were reads of written LBAs. Before the format,
+four controllers gave from 3.2M to 5.95M 4 KiB IOPS directly from one run to
+the next, and the cause was not found.
 
 What the Python `devbind`, `hugepages` and `iommu` do was taken from their
 `--help` output and from uPCIe's documentation, not from their source.
