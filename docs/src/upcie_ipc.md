@@ -504,8 +504,15 @@ A server MAY send a client a notice, a command with
 `UPCIE_IPC_HDR_FLAG_NO_REPLY`, at any time. A client MUST handle a notice
 that arrives while it waits for a reply, and wait on. A server MUST NOT send
 a command that wants a reply, and MUST NOT wait for a client on the
-connection. A client's commands MUST want a reply. This version defines no
-notices; a domain MAY define its own.
+connection. This version defines no notices; a domain MAY define its own.
+
+A client's commands MUST want a reply, except that a client MAY post a
+`UPCIE_IPC_OP_DOMAIN` command with `UPCIE_IPC_HDR_FLAG_NO_REPLY` where the
+domain defines it. A server MUST handle a posted command in order with the
+connection's other commands and MUST NOT reply to it. When a posted command
+fails, the domain MAY report the failure in a notice; otherwise the server
+MUST end the connection. A server MUST end the connection of a client that
+posts a command of another operation, or posts before `UPCIE_IPC_OP_VERSION`.
 
 A server MUST deliver its replies and notices to a client in the order it
 sends them, and MUST NOT drop a reply. What the client's socket cannot take
