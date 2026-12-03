@@ -34,8 +34,10 @@ struct ctrlr {
 	struct nvme nvme;
 	uint32_t lbads;
 	uint64_t nlba;
+	uint64_t nuse;
 	uint8_t flbas;
 	uint8_t dps;
+	int celsius[2];
 };
 
 struct client {
@@ -194,11 +196,12 @@ ns_format(struct ctrlr *ctrlr)
 }
 
 static void
-print_temperatures(int nctrlrs, const char *when)
+print_temperatures(int nctrlrs, int after)
 {
-	printf("# temperature %s:", when);
+	printf("# temperature %s:", after ? "after" : "before");
 	for (int i = 0; i < nctrlrs; ++i) {
-		printf(" %d C", ctrlr_temperature(&g_ctrlrs[i]));
+		g_ctrlrs[i].celsius[after] = ctrlr_temperature(&g_ctrlrs[i]);
+		printf(" %d C", g_ctrlrs[i].celsius[after]);
 	}
 	printf("\n");
 }
@@ -227,6 +230,7 @@ ns_identify(struct ctrlr *ctrlr)
 				     &cpl);
 	if (!err) {
 		memcpy(&ctrlr->nlba, buf, sizeof(ctrlr->nlba));
+		memcpy(&ctrlr->nuse, buf + 16, sizeof(ctrlr->nuse));
 		ctrlr->flbas = buf[26];
 		ctrlr->dps = buf[29];
 		flbas = (buf[26] & 0xF) | ((buf[26] >> 1) & 0x30);
@@ -597,7 +601,7 @@ main(int argc, char **argv)
 	pthread_t threads[MAX_CLIENTS + 1];
 	int mediated, seconds, server_cpu, nctrlrs, nthreads = 0, err = 0;
 	uint64_t n0, n1, b0, b1, cb0, cb1, tsc0, tsc1, nerr = 0;
-	double t0, t1;
+	double t0, t1, iops = 0, ns_per_io = 0, busy = 0, ns_per_tsc = 0;
 	char *cpus;
 
 	if ((argc >= 3) && !strcmp(argv[1], "format")) {
@@ -634,8 +638,9 @@ main(int argc, char **argv)
 		err = ctrlr_open(&g_ctrlrs[i].nvme, argv[7 + i]);
 		if (!err) {
 			err = ns_identify(&g_ctrlrs[i]);
-			printf("# %s: nlba %lu, lbads %u\n", argv[7 + i],
-			       (unsigned long)g_ctrlrs[i].nlba, g_ctrlrs[i].lbads);
+			printf("# %s: nlba %lu, nuse %lu, lbads %u\n", argv[7 + i],
+			       (unsigned long)g_ctrlrs[i].nlba, (unsigned long)g_ctrlrs[i].nuse,
+			       g_ctrlrs[i].lbads);
 		}
 	}
 	for (int i = 0; i < g_nclients && !err; ++i) {
@@ -668,7 +673,7 @@ main(int argc, char **argv)
 	}
 
 	if (!err) {
-		print_temperatures(nctrlrs, "before");
+		print_temperatures(nctrlrs, 0);
 	}
 	if (!err && getenv("MEDIATE_PACE_NS")) {
 		double c0 = now_s();
@@ -706,8 +711,10 @@ main(int argc, char **argv)
 			nerr += atomic_load(&g_clients[i].nerr);
 		}
 		{
-			double iops = (n1 - n0) / (t1 - t0);
-			double ns_per_tsc = (t1 - t0) * 1e9 / (tsc1 - tsc0);
+			iops = (n1 - n0) / (t1 - t0);
+			ns_per_tsc = (t1 - t0) * 1e9 / (tsc1 - tsc0);
+			busy = mediated ? (double)(b1 - b0) / (tsc1 - tsc0) : 0;
+			ns_per_io = (mediated ? (b1 - b0) : (cb1 - cb0)) * ns_per_tsc / (n1 - n0);
 
 			printf("%s, %d client(s), qdepth %d, %d controller(s): %.0f IOPS", argv[1],
 			       g_nclients, g_qdepth, nctrlrs, iops);
@@ -728,7 +735,26 @@ main(int argc, char **argv)
 	}
 
 	if (!err) {
-		print_temperatures(nctrlrs, "after");
+		print_temperatures(nctrlrs, 1);
+		printf("json: {\"mode\": \"%s\", \"nclients\": %d, \"qdepth\": %d, "
+		       "\"nctrlrs\": %d, \"io_nbytes\": %u, \"pace_ns\": %.0f, \"seconds\": %.3f, "
+		       "\"iops\": %.0f, \"ns_per_io\": %.1f, \"server_busy\": %.3f, "
+		       "\"cpl_per_pass\": %.2f, \"db_per_io\": %.4f, \"db_ns\": %.1f, "
+		       "\"errors\": %lu, \"celsius\": [",
+		       argv[1], g_nclients, g_qdepth, nctrlrs, g_io_nbytes,
+		       getenv("MEDIATE_PACE_NS") ? atof(getenv("MEDIATE_PACE_NS")) : 0.0, t1 - t0,
+		       iops, ns_per_io, busy, (double)g_entries / g_passes,
+		       (double)g_ndb / g_entries, g_db_cycles * ns_per_tsc / g_ndb,
+		       (unsigned long)nerr);
+		for (int i = 0; i < nctrlrs; ++i) {
+			printf("%s[%d, %d]", i ? ", " : "", g_ctrlrs[i].celsius[0],
+			       g_ctrlrs[i].celsius[1]);
+		}
+		printf("], \"nuse\": [");
+		for (int i = 0; i < nctrlrs; ++i) {
+			printf("%s%lu", i ? ", " : "", (unsigned long)g_ctrlrs[i].nuse);
+		}
+		printf("]}\n");
 	}
 	for (int i = 0; i < g_nclients; ++i) {
 		struct client *c = &g_clients[i];

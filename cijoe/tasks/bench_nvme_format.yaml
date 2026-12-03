@@ -1,0 +1,27 @@
+---
+doc: |
+  Format namespace 1 of every controller in upcie.bench.bdfs, erasing it
+
+  The format keeps each namespace's LBA format and protection and does no
+  secure erase, so that reads find deallocated LBAs, as for the runs of
+  tasks/bench_nvme_mediation.yaml that docs/design/device-servers.md cites.
+  Everything on those namespaces is lost. Claim the host in dibs first:
+
+    cd cijoe
+    UPCIE_BENCH_HOST=<address> cijoe tasks/bench_nvme_format.yaml \
+      --config configs/bench-epyc-02.toml
+
+steps:
+- name: hold
+  uses: bench_hold
+
+- name: build
+  uses: bench_build
+
+- name: format
+  run: grep -qx upcie-bench {{ config.upcie.bench.marker }} && cd {{ config.upcie.bench.workdir }} && ./mediate_nvme format {{ config.upcie.bench.bdfs | join(' ') }}
+
+- name: release
+  uses: bench_hold
+  with:
+    release: true
