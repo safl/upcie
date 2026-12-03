@@ -8,7 +8,7 @@ doc: |
   more under AddressSanitizer, where the address layout differs from run to
   run, and a run that fails prints its output. The benchmarks that
   docs/design/device-servers.md cites are compiled with -Werror, and the
-  mediation benchmark runs briefly, failing if any request it mediates
+  mediation benchmark that needs no controller runs briefly, failing if any request it mediates
   completes with an error. The report keeps each step's output, passing or
   not:
 
@@ -53,4 +53,5 @@ steps:
   run: |
     gcc -O2 -Wall -Wextra -Werror -o {{ config.upcie.hwfree.builddir }}/mediate_bench {{ config.upcie.repository.path }}/docs/design/bench/mediate_bench.c
     gcc -O2 -Wall -Wextra -Werror -I{{ config.upcie.repository.path }}/include -o {{ config.upcie.hwfree.builddir }}/ipc_bench {{ config.upcie.repository.path }}/docs/design/bench/ipc_bench.c
+    gcc -O2 -Wall -Wextra -Werror -Wno-format-overflow -I{{ config.upcie.repository.path }}/include -o {{ config.upcie.hwfree.builddir }}/mediate_nvme {{ config.upcie.repository.path }}/docs/design/bench/mediate_nvme.c -lpthread
     {{ config.upcie.hwfree.builddir }}/mediate_bench 100000

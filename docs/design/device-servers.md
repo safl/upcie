@@ -181,24 +181,49 @@ tag, and completions arrive in any order. This is the model of PCIe 6.x
 Unordered I/O: every request completes with its tag, and a requester that
 needs order waits for a completion. The socket stays the control path and
 sets the rings up, passing their memory as a memfd and an eventfd for wake-ups
-when a ring is idle. A socket message per I/O does not scale. On the machine
-below, `docs/design/bench/ipc_bench.c` sent 0.87M to 0.89M 64-byte requests
-per second at one request per message, and 32M to 35M per second at 64 per
-message, against 120M to 124M per second through two polled rings.
+when a ring is idle. A socket message per I/O does not scale. On the Ryzen 7
+7840U below, `docs/design/bench/ipc_bench.c` sent 0.87M to 0.89M 64-byte
+requests per second at one request per message, and 32M to 35M per second at
+64 per message, against 120M to 124M per second through two polled rings.
 
-The cost of mediation was measured with `docs/design/bench/mediate_bench.c` on
-a Ryzen 7 7840U under WSL2, with the client, the server and a stand-in for the
-device each on a physical core of its own. The checks and the translation
-take 4 ns per request for 4 KiB and 8 KiB I/O and 14 ns for 128 KiB, where the
-server fills a PRP list. With two or three clients the one server core was
-busy 88 to 99% of the time and mediated 21M to 25M 4 KiB I/Os per second,
-against 22M to 27M per second when it forwarded requests without checks. The
-server's time goes to moving each request, submission entry, completion entry
-and completion between cores, not to the checks. At these rates 100M IOPS
-takes four or five server cores beside the clients' cores. A controller
-fetches submission entries and writes completion entries by DMA, and a
-doorbell is a write to MMIO; the stand-in does neither, so a controller's
-figures may differ.
+The cost of mediation was measured twice. `docs/design/bench/mediate_bench.c`
+runs clients, one server and, per client, a stand-in for the device, each
+on a physical core of its own, with no DMA and with doorbells in ordinary
+memory. `docs/design/bench/mediate_nvme.c` runs client threads and one server
+thread against NVMe controllers on `vfio-pci` and iommufd, reading 4 KiB at
+random LBAs, and compares that with each client submitting to its own queue
+pair directly. The checks and the translation take 4 to 7 ns per request for
+4 KiB I/O and 14 to 25 ns for 128 KiB, where the server fills a PRP list.
+
+With the stand-in, one server core mediated 21M to 25M 4 KiB I/Os per second
+on a Ryzen 7 7840U under WSL2, where all cores share one L3 cache, and 7.4M
+per second on an EPYC 7532, where every two cores have an L3 cache of their
+own. Forwarding requests without checks was up to 37% faster. The server's
+time goes mostly to moving each request, submission entry, completion entry
+and completion between caches.
+
+With controllers, the EPYC 7532 drove four Samsung 9100 PRO on Gen4 x4 links,
+with the IOMMU translating, after an NVMe Format so that reads find
+deallocated LBAs. 4 KiB reads are limited by bandwidth: one controller gave
+1.8M IOPS, its link's limit, and the four together about 3.2M. 512-byte
+reads measure the command rate. One controller gave 4.0M IOPS, directly and
+mediated alike. Four controllers gave 13.0M to 13.3M IOPS to clients
+submitting directly, which spent 250 to 270 ns of their own cores per I/O,
+and 13.4M to 15.1M IOPS through one mediating server core, which was fully
+occupied at 66 to 75 ns per I/O.
+
+The server's cost per I/O falls as its batches grow. At that load it
+completed 490 to 1020 I/Os per pass over its clients and wrote a doorbell
+for 2 to 3% of them, while a client submitting directly completed about 2
+per pass and wrote nearly one doorbell per I/O. When completions trickle in,
+as at 4 KiB, the server polls nearly empty queues and spends 300 to 550 ns
+per I/O, which measures its polling and not its capacity. When the server
+waited between passes so that 4 KiB completions collected into batches of 54
+per queue, a client on the server's L3 cache lowered the server's cost from
+82 to 54 ns per I/O. On this processor one server core therefore mediates about
+15M IOPS, and 100M IOPS takes about seven server cores, beside what the
+clients spend on their rings, which was not measured. The server's threads
+belong on the L3 caches of the clients they serve.
 
 What the layer provides here is independent of NVMe: the rings and their
 set-up over `upcie_ipc.h`, the region table with its generations and in-flight
@@ -832,10 +857,13 @@ How much an IOAS mapping costs without a device attached, compared with one
 attached, was not measured. The source of `xnvme perf-buf` and
 `xnvme perf-xfer` was not read for this plan.
 
-The mediated arrangement was measured with a stand-in for the device, under
-WSL2, on one laptop processor; no controller, no IOMMU and no other processor
-was used. Which NVMe controllers offer SR-IOV, and whether any tags its DMA by
-PASID, was not checked, and the partitioned arrangement was not tried.
+The mediated arrangement was measured on two processors and one kind of
+controller, the Samsung 9100 PRO, with reads only and one server thread. The
+clients' cost of placing requests and reaping completions in mediated mode
+was not measured, and neither were reads of written LBAs. Whether 15M IOPS is
+the limit of the server core or of the four controllers was not separated.
+Before the format, four controllers gave from 3.2M to 5.95M 4 KiB IOPS
+directly from one run to the next, and the cause was not found.
 
 What the Python `devbind`, `hugepages` and `iommu` do was taken from their
 `--help` output and from uPCIe's documentation, not from their source.
