@@ -19,7 +19,9 @@
 #define _UPCIE_WITH_NVME
 #include <upcie/upcie.h>
 
+#ifndef HEAP_NBYTES
 #define HEAP_NBYTES (16ULL * 1024 * 1024)
+#endif
 #define HUGEPGSZ (2ULL * 1024 * 1024)
 
 enum nvme_backend {
