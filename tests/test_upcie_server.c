@@ -136,7 +136,8 @@ test_admit(void *UPCIE_UNUSED(arg), const struct ucred *UPCIE_UNUSED(cred))
 
 static int
 test_dma_map(void *UPCIE_UNUSED(arg), int UPCIE_UNUSED(fd),
-	     const struct upcie_ipc_dma_map *UPCIE_UNUSED(cmd), uint64_t *UPCIE_UNUSED(iova),
+	     const struct upcie_ipc_dma_map *UPCIE_UNUSED(cmd),
+	     enum upcie_ipc_iova_policy UPCIE_UNUSED(policy), uint64_t *UPCIE_UNUSED(iova),
 	     uint64_t *desc_offset)
 {
 	g_counts.maps += 1;
@@ -272,8 +273,8 @@ static int
 test_release(void *UPCIE_UNUSED(arg), struct upcie_server_conn *conn)
 {
 	g_counts.releases += 1;
-	for (int i = 0; i < UPCIE_SERVER_MAPS_MAX; ++i) {
-		if (g_srv.maps[i].used && (g_srv.maps[i].status.client == conn->id)) {
+	for (int i = 0; conn->maps && (i < UPCIE_SERVER_MAPS_MAX); ++i) {
+		if (conn->maps[i].used) {
 			g_counts.held_at_release += 1;
 			break;
 		}

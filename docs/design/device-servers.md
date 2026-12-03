@@ -157,13 +157,13 @@ both direct and safe, and it depends on the device.
 
 In the mediated arrangement the server owns the queues, the doorbells and the
 PRP lists, in memory no client maps. A client places requests in a submission
-ring (proposed) in shared memory. The server copies each entry, checks the
+ring in shared memory. The server copies each entry, checks the
 copy, translates it into an NVMe submission entry, and writes the doorbell
 once per batch. It reaps the completion queue and places completions in the
-client's completion ring (proposed). Data is not copied: buffers stay in
+client's completion ring. Data is not copied: buffers stay in
 client memory mapped into the address space. A request names its buffer by a
 region handle, an offset and a length, never by an address. The handle is an
-index into the client's region table (proposed), which the server holds, and
+index into the client's region table, which the server holds, and
 carries a generation number, so that translation is a bounds check and an
 addition. The server checks that the opcode is on the list the domain set for
 the client, that the namespace and the LBA range are within the client's
@@ -171,17 +171,21 @@ grant, that the length matches the LBA count and the controller's MDTS, that
 the handle's generation is current, and that the offset and length lie within
 the region. A region with I/O in flight stays pinned, and an unmap of it
 returns `EBUSY`. The server keeps the regions of a client that dies pinned
-until the device has completed that client's I/O. Each client holds a fixed
-number of the queue's command ids, its credits (proposed), so that one client
-cannot take the whole queue.
+until the device has completed that client's I/O. A channel has a credit per
+entry of its completion ring, and a request holds one until the client has
+taken its completion, so the server never waits for a client. The domain
+takes fewer of a channel's requests at a time when the device's queue is to be
+shared out.
 
 Each ring is single-producer and single-consumer, with the head and the tail
 on cache lines of their own and entries of a fixed size. Every entry carries a
 tag, and completions arrive in any order. This is the model of PCIe 6.x
 Unordered I/O: every request completes with its tag, and a requester that
-needs order waits for a completion. The socket stays the control path and
-sets the rings up, passing their memory as a memfd and an eventfd for wake-ups
-when a ring is idle. A socket message per I/O does not scale. On the Ryzen 7
+needs order waits for a completion. The socket stays the control path: it
+sets the rings up, passing their memory as a memfd, and carries the wake-ups
+when a ring is idle, as `UPCIE_IPC_OP_CHANNEL_WAKE`. An eventfd shared with a
+client would let the client block the server's write to it. A socket message
+per I/O does not scale. On the Ryzen 7
 7840U below, `docs/design/bench/ipc_bench.c` sent 0.87M to 0.90M 64-byte
 requests per second at one request per message, and 33M to 35M per second at
 64 per message, against 121M to 128M per second through two polled rings. On
@@ -832,7 +836,9 @@ different xNVMe releases work together until then.
     translates entries of its own. Test: a client's request that names a
     region of another generation, a range outside its region, or an opcode
     off its list completes with an error and reaches no queue, and an unmap of
-    a region with I/O in flight returns `EBUSY`.
+    a region with I/O in flight returns `EBUSY`. The channels, the region
+    table and `tests/test_upcie_channel.c` exist; a notice that a device was
+    revoked does not.
 
 No step above depends on a GPU server adopting the protocol.
 

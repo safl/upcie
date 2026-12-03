@@ -67,6 +67,15 @@ Heap
 : DMA memory the server allocated in the address space and shares with its
   clients, as one descriptor.
 
+Channel
+: A pair of rings in memory the server shares with one client, which carry
+  the requests of the server's domain and their completions, as section 11
+  describes.
+
+Region
+: A mapping a client made with `UPCIE_IPC_OP_DMA_MAP`, as a channel's
+  requests name it.
+
 All integers are in the host's byte order, since both ends run on one host.
 Offsets and sizes are in bytes.
 
@@ -88,8 +97,8 @@ receiver MUST treat a message with such an array that holds no NUL as
 malformed, except in the status of section 9, where the reader takes the
 whole array.
 
-The heap, a device's BARs and memory mapped with `UPCIE_IPC_OP_DMA_MAP` are
-shared: devices, the server and other clients write them while a process
+The heap, a device's BARs, memory mapped with `UPCIE_IPC_OP_DMA_MAP` and a
+channel's memory are shared: devices, the server and other clients write them while a process
 reads them. An implementation MUST access shared memory by volatile or atomic
 accesses, or by copying it out, and MUST NOT assume that two reads of it give
 the same value. In Rust this rules out a reference, `&` or `&mut`, into
@@ -373,6 +382,37 @@ space does not allow. A client that chooses IOVAs learns the allowed ranges
 only from that refusal. The reply names the mapping's description in the
 heap, which without an IOMMU is a table of physical addresses, one per
 granule, or `UPCIE_IPC_DMA_MAP_NO_DESC` when the IOVA is all a client needs.
+The reply also gives the mapping's region handle, by which the requests of a
+channel name it, as section 11 describes, or zero when the address space has
+no IOMMU or the mapping has a description, since the mapping is then not
+contiguous in the address space.
+
+The device MUST NOT reach memory in a way the client cannot. For a descriptor
+that is not a dma-buf, a server MUST answer `EACCES` when the flags let the
+device read the memory and the descriptor is open for writing only, or let
+the device write it and the descriptor is not open for reading and writing,
+or is sealed with `F_SEAL_WRITE` or `F_SEAL_FUTURE_WRITE`. A dma-buf's
+exporter decides how a device may reach it. A server MUST NOT take a
+descriptor for a dma-buf because the client sets
+`UPCIE_IPC_DMA_MAP_FLAG_DMABUF`: it checks memory that `F_GET_SEALS` accepts
+as above, whatever the flag, answers `EACCES` to other descriptors without
+the flag, and maps one with the flag only through an interface of the
+kernel's that refuses what is not a dma-buf.
+
+A client's descriptor can be a file of a file system the client serves, as
+through FUSE, which can delay any call that reaches it. A server MUST NOT
+make such a call, as `fstat()` or `fstatfs()`, on a descriptor before it
+knows the descriptor to be memory or a dma-buf, on a thread that serves other
+clients. Closing the descriptor reaches the file system too, and closing the
+last reference to a socket the client set to linger waits out the linger
+time. Neither can be avoided, so a server SHOULD close the descriptors a
+client sent on a thread that serves no client, also those of a message it
+refuses. Closing a connection's socket releases the descriptors of messages
+the server has not received, so the same holds for the socket of every
+connection, also one the server refuses when it accepts it. A close of a
+FUSE file can wait without bound, so a server bounds the descriptors that
+wait to be closed, and SHOULD turn off `SO_LINGER` on a socket a client sent
+before closing it.
 
 ```{literalinclude} ../../include/upcie/upcie_ipc_msg.h
 :language: c
@@ -394,7 +434,11 @@ Its own statuses:
   one descriptor, its size is zero, or its range wraps around.
 * `EEXIST`: the range overlaps a mapping.
 * `ERANGE`: the address space does not allow the IOVA.
-* `ENOSPC`: the server holds as many mappings as it can.
+* `EACCES`: the descriptor does not allow the access the flags give the
+  device.
+* `ENOSPC`: the client holds as many mappings as the server gives one
+  client.
+* `EDQUOT`: the client's mappings would exceed what the server lets it pin.
 
 ### UPCIE_IPC_OP_DMA_UNMAP
 
@@ -414,6 +458,8 @@ Its own statuses:
 * `EINVAL`: its `argsz` is smaller than its payload.
 * `ENOENT`: `address` and `size` are not those of one mapping the client made
   with `UPCIE_IPC_OP_DMA_MAP`.
+* `EBUSY`: a request of one of the client's channels holds the mapping's
+  region, as section 11 describes.
 
 ### UPCIE_IPC_OP_ATTACH
 
@@ -422,12 +468,24 @@ and answers with the address space and the heap. The command carries no
 descriptor. The reply carries up to two descriptors, in this order: the heap,
 when `heap_nbytes` is not zero, and the iommufd or type1 container of the
 address space, when `aspace_fd` is 1. A server SHOULD pass the address
-space's descriptor only to a client it trusts to map memory into it.
+space's descriptor only to a client it trusts to map memory into it. In the
+command, `arrangement` is the arrangement the client asks for, or zero for the
+server's choice; in the reply, the one it has, as section 11 describes.
 
 The heap's description is at `heap_desc_offset` in the heap; its layout is
 that of `struct hostmem_shared_desc` in uPCIe, which this version does not yet
 specify. BARs are not part of the reply; a client asks for those with
-`UPCIE_IPC_OP_DEVICE_GET_REGION_INFO`. It has no statuses of its own.
+`UPCIE_IPC_OP_DEVICE_GET_REGION_INFO`.
+
+Its own statuses:
+
+* `EINVAL`: `arrangement` is unknown, or differs from the arrangement an
+  earlier `UPCIE_IPC_OP_ATTACH` of the client gave.
+* `EPERM`: the client asks for `UPCIE_IPC_ARRANGEMENT_DIRECT` and the server
+  gives it `UPCIE_IPC_ARRANGEMENT_MEDIATED`.
+* `EOPNOTSUPP`: the client asks for `UPCIE_IPC_ARRANGEMENT_MEDIATED` and the
+  server does not give that arrangement, as a server without an IOMMU does
+  not.
 
 Under `UPCIE_IPC_IOVA_POLICY_VA` the heap's IOVA is the server's address of
 it, and a description by base address names that address. A client that maps
@@ -453,6 +511,12 @@ the address space.
 :end-at: "};"
 ```
 
+```{literalinclude} ../../include/upcie/upcie_ipc_msg.h
+:language: c
+:start-at: "enum upcie_ipc_arrangement {"
+:end-at: "};"
+```
+
 ### UPCIE_IPC_OP_HEAP_ALLOC
 
 An allocation belongs to the client that made it. Neither the command nor the
@@ -466,11 +530,12 @@ reply carries a descriptor.
 
 Its own statuses:
 
-* `EOPNOTSUPP`: the server has no heap.
+* `EOPNOTSUPP`: the server has no heap, or the client is in
+  `UPCIE_IPC_ARRANGEMENT_MEDIATED`.
 * `EINVAL`: it asks for zero bytes, or for an alignment that is not a power of
   two.
 * `ENOMEM`: the allocation is larger than the heap, or does not fit in it.
-* `ENOSPC`: the server holds as many mappings as it can.
+* `ENOSPC`: the client holds as many mappings as the server gives one client.
 
 ### UPCIE_IPC_OP_HEAP_FREE
 
@@ -480,7 +545,8 @@ Neither the command nor the reply carries a descriptor.
 
 Its own statuses:
 
-* `EOPNOTSUPP`: the server has no heap.
+* `EOPNOTSUPP`: the server has no heap, or the client is in
+  `UPCIE_IPC_ARRANGEMENT_MEDIATED`.
 * `ENOENT`: `offset` is not that of one of the client's allocations.
 
 ### UPCIE_IPC_OP_MAP_REPORT
@@ -506,7 +572,8 @@ carries a descriptor.
 
 Its own statuses:
 
-* `EOPNOTSUPP`: the server passes no address space, so a client maps nothing
+* `EOPNOTSUPP`: the client is in `UPCIE_IPC_ARRANGEMENT_MEDIATED`, or the
+  server passes no address space, so a client maps nothing
   itself.
 * `EINVAL`: it reports zero bytes, a range that wraps around, or a kind other
   than `UPCIE_IPC_MAP_KIND_HOST` and `UPCIE_IPC_MAP_KIND_DMABUF`.
@@ -518,7 +585,11 @@ Its own statuses:
 The command is the header alone. The reply's payload is a
 `struct upcie_ipc_status`, the entries it counts, and the domain's blob, as
 section 9 describes. Neither the command nor the reply carries a descriptor.
-It has no statuses of its own.
+
+Its own statuses:
+
+* `EPERM`: the client is in `UPCIE_IPC_ARRANGEMENT_MEDIATED`, and the status
+  lists the processes and the addresses of every client.
 
 ### UPCIE_IPC_OP_DOMAIN
 
@@ -531,22 +602,90 @@ Its own statuses:
 
 * `ENOSYS`: the server has no domain.
 
+### UPCIE_IPC_OP_CHANNEL_CREATE
+
+The client MUST be attached to the device that `dev_index` names, in either
+arrangement. The command proposes the entries of each ring, each a power of
+two, or zero for the server's choice. The server answers with the entries
+each ring has, at most those proposed and a power of two, and the length of
+each ring's entries, which the domain sets. The reply carries one descriptor,
+a memfd holding the channel's memory, zeroed, which the client maps shared,
+for reading and writing. The command carries no descriptor.
+
+The rings lie in the channel's memory as section 11 describes, and the memfd
+is at least as long as they are. A client MUST refuse a reply whose rings do
+not fit the memfd.
+
+The server maps the channel's memory itself, and a client that shrank the
+memfd would make the server's next access to it fault. A server MUST seal the
+memfd with `F_SEAL_SHRINK` before it maps it, and SHOULD also seal it with
+`F_SEAL_GROW` and `F_SEAL_SEAL`.
+
+```{literalinclude} ../../include/upcie/upcie_ipc_msg.h
+:language: c
+:start-at: "struct upcie_ipc_channel {"
+:end-at: "};"
+```
+
+Its own statuses:
+
+* `ENOSYS`: the server's domain defines no requests for channels.
+* `EINVAL`: a proposed number of entries is neither zero nor a power of two.
+* `ENOSPC`: the client holds as many channels as the server gives one client.
+
+### UPCIE_IPC_OP_CHANNEL_DESTROY
+
+The command has the layout of `struct upcie_ipc_channel` and names the
+channel by `channel_id`; the server ignores `dev_index`. The server stops
+taking requests from the channel, waits until the device has completed every
+request it took from it, places their completions, and answers. Requests
+still in the submission ring get no completion. The server then no longer
+accesses the channel's memory, and MAY give its `channel_id` to a later
+channel of the client. Neither the command nor the reply carries a
+descriptor.
+
+Its own statuses:
+
+* `ENOENT`: `channel_id` names no channel of the client.
+
+### UPCIE_IPC_OP_CHANNEL_WAKE
+
+The message has the layout of `struct upcie_ipc_channel` and names the
+channel by `channel_id`; the other fields are zero, and the server ignores
+`dev_index`. A client posts it, and the server sends it as a notice, after
+placing entries in a ring whose consumer asked to be woken, as section 11
+describes. It carries no descriptor.
+
+A server MUST ignore a `CHANNEL_WAKE` that names no channel of the client. A
+server MUST answer a `CHANNEL_WAKE` that wants a reply with `EINVAL`. A server
+SHOULD keep at most one `CHANNEL_WAKE` notice per channel that the client's
+socket has not taken, and send no other until the socket takes it, so that a
+client that does not read its socket holds no memory of the server's.
+
 ## 7. Notices
 
 A server MAY send a client a notice, a command with
 `UPCIE_IPC_HDR_FLAG_NO_REPLY`, at any time. A client MUST handle a notice
 that arrives while it waits for a reply, and wait on. A server MUST NOT send
 a command that wants a reply, and MUST NOT wait for a client on the
-connection. This version defines no notices; a domain MAY define its own.
+connection. This version defines one notice, `UPCIE_IPC_OP_CHANNEL_WAKE`; a
+domain MAY define its own.
 A client MUST ignore a notice it does not know.
 
-A client's commands MUST want a reply, except that a client MAY post a
-`UPCIE_IPC_OP_DOMAIN` command with `UPCIE_IPC_HDR_FLAG_NO_REPLY` where the
-domain defines it. A server MUST handle a posted command in order with the
-connection's other commands and MUST NOT reply to it. When a posted command
+A client's commands MUST want a reply, with two exceptions: a client MUST post
+`UPCIE_IPC_OP_CHANNEL_WAKE` with `UPCIE_IPC_HDR_FLAG_NO_REPLY`, and MAY post a
+`UPCIE_IPC_OP_DOMAIN` command so where the domain defines it. A server MUST
+handle a posted command in order with the connection's other commands and
+MUST NOT reply to it. A `UPCIE_IPC_OP_CHANNEL_WAKE` therefore waits while a
+command of the same connection waits for its answer; a client that waits for
+such an answer while it uses a channel uses a second connection for one of
+them. When a posted command
 fails, the domain MAY report the failure in a notice; otherwise the server
 MUST end the connection. A server MUST end the connection of a client that
 posts a command of another operation, or posts before `UPCIE_IPC_OP_VERSION`.
+A posted `UPCIE_IPC_OP_CHANNEL_WAKE` of the full length of
+`struct upcie_ipc_channel` never fails and is never answered; a shorter one
+fails, and ends the connection.
 
 A server MUST deliver its replies and notices to a client in the order it
 sends them, and MUST NOT drop a reply. What the client's socket cannot take
@@ -638,20 +777,217 @@ of them and sets `UPCIE_IPC_STATUS_FLAG_MAPS_CUT`.
 ## 10. Release of a client
 
 When a client's connection closes, for any reason, the server MUST release
-what the client held, in this order: first the domain stops the device using
-the client's memory, then the server unmaps the client's
-`UPCIE_IPC_OP_DMA_MAP` mappings, frees its heap allocations and forgets the
-mappings it reported. The order holds because a queue has to be deleted before
-the memory under it is unmapped.
+what the client held, in this order: first the server stops taking requests
+from the client's channels, the domain stops the device using the client's
+memory, and the server waits until the device has completed every request
+that holds one of the client's regions; then the server unmaps the client's
+`UPCIE_IPC_OP_DMA_MAP` mappings, frees its heap allocations, forgets the
+mappings it reported, and frees its channels. The order holds because a queue
+has to be deleted, and a request completed, before the memory under it is
+unmapped. A server that finds a region still held when it would unmap it
+MUST leave the client's `UPCIE_IPC_OP_DMA_MAP` mappings in place rather than
+let another client be given their IOVAs.
 
-## 11. Versions and operation numbers
+## 11. Channels
+
+A channel carries a domain's requests and their completions in memory the
+server shares with one client, without a message on the socket per request.
+The client places requests in the channel's submission ring, and the server
+takes them, checks them, has the device carry them out, and places their
+completions in the completion ring. The socket carries only the set-up of
+channels and the wake-ups. The domain defines its requests and their checks,
+and the protocol the rings, the regions by which requests name memory, and
+the credits. A client in either arrangement MAY use channels.
+
+### Arrangements
+
+The reply to `UPCIE_IPC_OP_ATTACH` says in `arrangement` how the client uses
+the device. The server chooses it per client, from the client's credentials
+and its own policy. A client MAY ask for an arrangement in the command. A
+server MUST give `UPCIE_IPC_ARRANGEMENT_MEDIATED` to a client that asks for
+it, when the server has an IOMMU, and MUST NOT give
+`UPCIE_IPC_ARRANGEMENT_DIRECT` to a client it would mediate. The first
+`UPCIE_IPC_OP_ATTACH` of a client fixes its arrangement for the connection. A
+device trusts its queues, its doorbells and every
+address in a command it fetches, so a client that writes any of them reaches
+all memory the device reaches.
+
+Under `UPCIE_IPC_ARRANGEMENT_DIRECT` the server MAY pass the client the
+device's regions, the address space and the heap, and the client MAY submit to
+the device itself. This is safe among clients that trust each other, or when
+the client was given a function of its own, such as an SR-IOV virtual
+function, in an address space of its own.
+
+Under `UPCIE_IPC_ARRANGEMENT_MEDIATED` the client reaches the device only
+through channels and `UPCIE_IPC_OP_DOMAIN`, and names memory only by region.
+The server MUST answer `UPCIE_IPC_OP_DEVICE_GET_REGION_INFO`,
+`UPCIE_IPC_OP_DEVICE_RESET` and `UPCIE_IPC_OP_STATUS` from such a client with
+`EPERM`, answers `UPCIE_IPC_OP_HEAP_ALLOC`, `UPCIE_IPC_OP_HEAP_FREE` and
+`UPCIE_IPC_OP_MAP_REPORT` with `EOPNOTSUPP`, and MUST NOT pass it the address
+space nor the heap, which every client of the device shares. The server
+chooses the IOVAs of its mappings, and answers with
+`UPCIE_IPC_IOVA_POLICY_ALLOC`. A server without an IOMMU MUST NOT give this
+arrangement, since the device then reaches all of physical memory, and a
+server SHOULD limit what such a client pins.
+
+### Rings
+
+```{literalinclude} ../../include/upcie/upcie_ipc_msg.h
+:language: c
+:start-at: "struct upcie_ipc_ring {"
+:end-at: "};"
+```
+
+```{literalinclude} ../../include/upcie/upcie_ipc_msg.h
+:language: c
+:start-at: "/** In flags: the consumer waits for the producer's tail"
+:end-at: "#define UPCIE_IPC_RING_ENTRY_NBYTES_MIN "
+```
+
+The submission ring's `struct upcie_ipc_ring` is at offset zero of the
+channel's memory, and the completion ring's at the first multiple of 64 bytes
+after the submission ring's entries:
+
+```{literalinclude} ../../include/upcie/upcie_ipc_msg.h
+:language: c
+:start-at: "upcie_ipc_channel_cq_offset(const struct upcie_ipc_channel *info)"
+:end-at: "}"
+```
+
+A ring's entries follow its `struct upcie_ipc_ring`. A ring has a power of two
+of entries, `nentries`, each of the same length, a power of two of at least
+`UPCIE_IPC_RING_ENTRY_NBYTES_MIN` bytes. `head` and `tail` count entries from
+zero and wrap at 2^32, and the entry counted `n` is at index
+`n & (nentries - 1)`. The ring holds `tail - head` entries, computed modulo
+2^32. Only the producer writes `tail`, and only the consumer writes `head` and
+`flags`. The client produces the submission ring and consumes the completion
+ring; the server consumes the submission ring and produces the completion
+ring.
+
+A producer MUST finish writing an entry before it writes, with release
+ordering, a `tail` that counts it. A consumer MUST read `tail` with acquire
+ordering before it reads the entries it counts. A consumer MUST finish
+reading an entry before it writes, with release ordering, a `head` past it,
+and a producer MUST read `head` with acquire ordering before it writes the
+entry again.
+
+A consumer that can take nothing from a ring MAY ask to be woken: it sets in
+the ring's `flags` what it waits for, then reads again what it depends on,
+and waits only while it still can take nothing. The write of `flags` and the
+reads after it MUST be sequentially consistent. It clears the flags when it
+resumes. The client waits while the completion ring is empty, sets
+`UPCIE_IPC_RING_FLAG_NEED_WAKEUP`, and depends on the completion ring's
+`tail`. The server sets, in the submission ring's `flags`,
+`UPCIE_IPC_RING_FLAG_NEED_WAKEUP` while the submission ring is empty, and
+`UPCIE_IPC_RING_FLAG_NEED_CREDIT` while every credit is held, and depends on
+the submission ring's `tail` and the completion ring's `head`.
+
+The server writes the completion ring's `tail`, then reads its `flags`, and
+sends `UPCIE_IPC_OP_CHANNEL_WAKE` as a notice when
+`UPCIE_IPC_RING_FLAG_NEED_WAKEUP` is set. The client writes the submission
+ring's `tail`, then reads the submission ring's `flags`, and posts
+`UPCIE_IPC_OP_CHANNEL_WAKE` when `UPCIE_IPC_RING_FLAG_NEED_WAKEUP` is set; it
+writes the completion ring's `head`, then reads the submission ring's
+`flags`, and posts `UPCIE_IPC_OP_CHANNEL_WAKE` when
+`UPCIE_IPC_RING_FLAG_NEED_CREDIT` is set. That write and that read MUST be
+sequentially consistent too, so that either the producer sees the flag or
+the consumer sees the write. Wake-ups travel on the socket, not on an eventfd shared
+with the client, because a client that shares an eventfd's file description
+can clear its `O_NONBLOCK` and fill its counter, so that the server's next
+write to it blocks.
+
+### Requests and completions
+
+```{literalinclude} ../../include/upcie/upcie_ipc_msg.h
+:language: c
+:start-at: "struct upcie_ipc_ring_req {"
+:end-at: "};"
+```
+
+```{literalinclude} ../../include/upcie/upcie_ipc_msg.h
+:language: c
+:start-at: "struct upcie_ipc_ring_cpl {"
+:end-at: "};"
+```
+
+Every entry of a submission ring starts with `struct upcie_ipc_ring_req`, and
+every entry of a completion ring with `struct upcie_ipc_ring_cpl`; the domain
+defines the rest. The server MUST complete every request it takes exactly
+once, with the request's `tag`, and MAY complete them in any order. A client
+that needs one request done before another waits for the first one's
+completion before it places the second.
+
+`error` is zero when the request reached the device, and `status`, which the
+domain defines, then holds the outcome, such as the device's status. Otherwise
+the request reached no device, and `error` holds one of these, or an errno the
+domain defines:
+
+* `ESTALE`: a region handle names no current mapping of the client.
+* `EFAULT`: a range is empty, lies outside its region, or wraps around.
+* `EACCES`: the request would have the device write a region mapped without
+  `UPCIE_IPC_DMA_MAP_FLAG_WRITE`, or read one mapped without
+  `UPCIE_IPC_DMA_MAP_FLAG_READ`.
+* `EPERM`: the domain does not let the client make the request.
+* `EINVAL`: the entry is malformed for the domain.
+
+### Regions
+
+```{literalinclude} ../../include/upcie/upcie_ipc_msg.h
+:language: c
+:start-at: "struct upcie_ipc_ring_buf {"
+:end-at: "};"
+```
+
+A request names memory by `struct upcie_ipc_ring_buf`: a region handle, an
+offset in the region and a length, never by address. The reply to
+`UPCIE_IPC_OP_DMA_MAP` gives the mapping's region handle. A handle is never
+zero and is opaque to the client, and a server MUST NOT give a client the
+same handle for two mappings. A server gives a handle only for a mapping that
+is contiguous in an address space of an IOMMU. Before the server gives the
+device an address in a region, it MUST check that the handle names a current
+mapping of the client, and that the range is not empty, lies within it and
+does not wrap around.
+
+A request holds the regions it names from when the server takes it until the
+device has completed it. The server MUST let go of a request's regions before
+it writes a `tail` of the completion ring that counts the request's
+completion, so that a client that has taken the completion can unmap the
+memory. A server MUST answer `UPCIE_IPC_OP_DMA_UNMAP` of a held region with
+`EBUSY`.
+
+### Credits
+
+A channel has a credit per entry of its completion ring. A request holds one
+from when the server takes it from the submission ring until the client has
+consumed its completion, that is, until the completion ring's `head` has
+passed it. The server counts the credits held from its own count of the
+completions it placed, published or not, and MUST NOT take a request while
+every credit is held. The completion ring then always has room for the
+completion of a request the server took, and the server never waits for a
+client. A server MAY take fewer, so that the device holds fewer of a
+channel's requests. A client MAY place more requests than it has credits; the
+rest wait in the submission ring.
+
+### What the server trusts
+
+The server trusts nothing the client writes in a channel's memory. It MUST
+keep the submission ring's `head` and the completion ring's `tail` in memory
+of its own and MUST NOT read either back from the channel. It MUST read each
+of the client's `tail` and `head` once per use and work from that copy, and
+MUST copy an entry out before it checks it, as section 2 says. A server MUST end the
+connection of a client whose submission ring holds more than `nentries`
+entries, or whose completion ring's `tail - head` is more than `nentries`. A
+server MAY take a bounded number of entries from one ring at a time, and
+SHOULD, so that one client does not occupy it.
+
+## 12. Versions and operation numbers
 
 A minor version adds to the protocol and changes nothing a lower one defined,
 so an end that speaks minor N speaks every minor below it. A change to a
 layout or to the meaning of a field takes a new major version. An operation
 number, once released, MUST NOT be given to another operation.
 
-## 12. Security considerations
+## 13. Security considerations
 
 A client given the vfio device's descriptor, in `UPCIE_IPC_OP_DEVICE_GET_REGION_INFO`, reaches all of
 the device, its interrupts and its reset. A client given the address space's
@@ -664,11 +1000,29 @@ Without an IOMMU, a device reaches all of physical memory, and the heap's
 description holds physical addresses. A server under `uio_pci_generic` gives
 its clients, and its devices, no isolation.
 
+Under `UPCIE_IPC_ARRANGEMENT_MEDIATED` the clients of a device share one
+address space, since the IOMMU tells requests apart by the function that
+makes them. Each client's isolation from the others is the server's checks of
+section 11 and nothing else, and the device reaches every client's regions.
+A client in `UPCIE_IPC_ARRANGEMENT_DIRECT` of the same device reaches all of
+that address space, the mediated clients' memory included, so mediated
+clients are isolated from each other, not from a direct client.
+
+When the server chooses the IOVAs of mediated clients and a direct client
+chooses its own under `UPCIE_IPC_IOVA_POLICY_VA`, a mapping of the server's
+choice can take an IOVA that the direct client maps at later, and the direct
+client's mapping is then refused. A server that mixes the two SHOULD choose
+IOVAs from a window that no process address reaches.
+
+A server limits each client's channels, regions and mappings, and its pinned
+memory. It does not limit the connections of one user id; a server that
+admits users who do not trust each other limits those in its admission.
+
 A client that dies leaves its mappings to the server's release, in section
 10. A server whose domain does not stop the device first leaves the device
 able to reach memory that the server then frees.
 
-## 13. References
+## 14. References
 
 * RFC 2119 and RFC 8174, Key words for use in RFCs to Indicate Requirement
   Levels (BCP 14).
