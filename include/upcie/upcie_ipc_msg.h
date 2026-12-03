@@ -44,6 +44,12 @@ enum upcie_ipc_op {
 	UPCIE_IPC_OP_STATUS = 11,
 	/** A message of the server's domain */
 	UPCIE_IPC_OP_DOMAIN = 12,
+	/** Rings in shared memory for a domain's requests */
+	UPCIE_IPC_OP_CHANNEL_CREATE = 13,
+	/** Remove them again */
+	UPCIE_IPC_OP_CHANNEL_DESTROY = 14,
+	/** A ring of a channel holds entries for a consumer that asked to be woken */
+	UPCIE_IPC_OP_CHANNEL_WAKE = 15,
 };
 
 /** The longest message before VERSION */
@@ -369,9 +375,14 @@ struct upcie_ipc_dma_map {
 	uint32_t page_size;
 	/** Reserved, zero */
 	uint32_t _rsvd;
+	/**
+	 * Reply: the region handle by which a channel's requests name the
+	 * mapping, or 0 when they cannot name it
+	 */
+	uint64_t region;
 };
 
-UPCIE_STATIC_ASSERT(sizeof(struct upcie_ipc_dma_map) == 80, "upcie_ipc_dma_map")
+UPCIE_STATIC_ASSERT(sizeof(struct upcie_ipc_dma_map) == 88, "upcie_ipc_dma_map")
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_dma_map, hdr) == 0, "upcie_ipc_dma_map.hdr")
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_dma_map, argsz) == 32, "upcie_ipc_dma_map.argsz")
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_dma_map, flags) == 36, "upcie_ipc_dma_map.flags")
@@ -381,6 +392,7 @@ UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_dma_map, size) == 56, "upcie_ipc_d
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_dma_map, desc_offset) == 64, "upcie_ipc_dma_map.desc_offset")
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_dma_map, page_size) == 72, "upcie_ipc_dma_map.page_size")
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_dma_map, _rsvd) == 76, "upcie_ipc_dma_map._rsvd")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_dma_map, region) == 80, "upcie_ipc_dma_map.region")
 
 /**
  * UPCIE_IPC_OP_DMA_UNMAP: remove a mapping made by UPCIE_IPC_OP_DMA_MAP
@@ -406,6 +418,16 @@ UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_dma_unmap, address) == 40, "upcie_
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_dma_unmap, size) == 48, "upcie_ipc_dma_unmap.size")
 
 /**
+ * How a client uses a device it attached to
+ */
+enum upcie_ipc_arrangement {
+	/** The server may pass the device's regions, the address space and the heap */
+	UPCIE_IPC_ARRANGEMENT_DIRECT = 1,
+	/** The client reaches the device only through channels and domain messages */
+	UPCIE_IPC_ARRANGEMENT_MEDIATED = 2,
+};
+
+/**
  * UPCIE_IPC_OP_ATTACH: the address space and the heap a client uses with a
  * device
  */
@@ -424,8 +446,11 @@ struct upcie_ipc_attach {
 	uint8_t iova_policy;
 	/** Reply: 1 when the address space's descriptor is passed */
 	uint8_t aspace_fd;
-	/** Reserved, zero */
-	uint8_t _rsvd;
+	/**
+	 * Command: the enum upcie_ipc_arrangement the client asks for, or 0 for
+	 * the server's choice; reply: the one it has
+	 */
+	uint8_t arrangement;
 	/** Reply: the device, for the client to check */
 	char bdf[16];
 };
@@ -438,7 +463,7 @@ UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_attach, ioas_id) == 48, "upcie_ipc
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_attach, aspace_kind) == 52, "upcie_ipc_attach.aspace_kind")
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_attach, iova_policy) == 53, "upcie_ipc_attach.iova_policy")
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_attach, aspace_fd) == 54, "upcie_ipc_attach.aspace_fd")
-UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_attach, _rsvd) == 55, "upcie_ipc_attach._rsvd")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_attach, arrangement) == 55, "upcie_ipc_attach.arrangement")
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_attach, bdf) == 56, "upcie_ipc_attach.bdf")
 
 /**
@@ -731,6 +756,139 @@ UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_status_client, devs) == 40, "upcie
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_status_client, nmaps) == 48, "upcie_ipc_status_client.nmaps")
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_status_client, map_nbytes) == 72, "upcie_ipc_status_client.map_nbytes")
 
+/**
+ * UPCIE_IPC_OP_CHANNEL_CREATE, UPCIE_IPC_OP_CHANNEL_DESTROY and
+ * UPCIE_IPC_OP_CHANNEL_WAKE: a channel's rings
+ */
+struct upcie_ipc_channel {
+	/** The header */
+	struct upcie_ipc_hdr hdr;
+	/** Command: entries wanted in the submission ring, 0 for the server's choice; reply: entries it has */
+	uint32_t sq_nentries;
+	/** Command and reply: likewise for the completion ring */
+	uint32_t cq_nentries;
+	/** Reply: the length of a submission entry */
+	uint32_t sq_entry_nbytes;
+	/** Reply: the length of a completion entry */
+	uint32_t cq_entry_nbytes;
+	/** Reply, and the command of DESTROY and WAKE: the server's name for the channel, from 1 */
+	uint32_t channel_id;
+	/** Reserved, zero */
+	uint32_t _rsvd;
+};
+
+UPCIE_STATIC_ASSERT(sizeof(struct upcie_ipc_channel) == 56, "upcie_ipc_channel")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_channel, hdr) == 0, "upcie_ipc_channel.hdr")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_channel, sq_nentries) == 32, "upcie_ipc_channel.sq_nentries")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_channel, cq_nentries) == 36, "upcie_ipc_channel.cq_nentries")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_channel, sq_entry_nbytes) == 40, "upcie_ipc_channel.sq_entry_nbytes")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_channel, cq_entry_nbytes) == 44, "upcie_ipc_channel.cq_entry_nbytes")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_channel, channel_id) == 48, "upcie_ipc_channel.channel_id")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_channel, _rsvd) == 52, "upcie_ipc_channel._rsvd")
+
+/**
+ * The head and the tail of a ring, in a channel's memory
+ *
+ * The head and the tail are on cache lines of their own, since the consumer
+ * writes one and the producer the other.
+ */
+struct upcie_ipc_ring {
+	/** Written by the consumer: the entries it has taken, from 0, wrapping at 2^32 */
+	uint32_t head;
+	/** Written by the consumer: UPCIE_IPC_RING_FLAG_* */
+	uint32_t flags;
+	/** Reserved */
+	uint8_t _rsvd0[56];
+	/** Written by the producer: the entries it has placed, from 0, wrapping at 2^32 */
+	uint32_t tail;
+	/** Reserved */
+	uint8_t _rsvd1[60];
+};
+
+UPCIE_STATIC_ASSERT(sizeof(struct upcie_ipc_ring) == 128, "upcie_ipc_ring")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_ring, head) == 0, "upcie_ipc_ring.head")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_ring, flags) == 4, "upcie_ipc_ring.flags")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_ring, tail) == 64, "upcie_ipc_ring.tail")
+
+/** In flags: the consumer waits for the producer's tail, and a UPCIE_IPC_OP_CHANNEL_WAKE */
+#define UPCIE_IPC_RING_FLAG_NEED_WAKEUP 0x1U
+/**
+ * In the submission ring's flags: the server waits for the client's head of
+ * the completion ring, since every credit is held, and a UPCIE_IPC_OP_CHANNEL_WAKE
+ */
+#define UPCIE_IPC_RING_FLAG_NEED_CREDIT 0x2U
+
+/** The shortest entry of either ring */
+#define UPCIE_IPC_RING_ENTRY_NBYTES_MIN 16
+
+/**
+ * The start of every entry of a submission ring
+ */
+struct upcie_ipc_ring_req {
+	/** Chosen by the client, and returned in the request's completion */
+	uint64_t tag;
+};
+
+UPCIE_STATIC_ASSERT(sizeof(struct upcie_ipc_ring_req) == 8, "upcie_ipc_ring_req")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_ring_req, tag) == 0, "upcie_ipc_ring_req.tag")
+
+/**
+ * The start of every entry of a completion ring
+ */
+struct upcie_ipc_ring_cpl {
+	/** The tag of the request */
+	uint64_t tag;
+	/** 0 when the request reached the device, else a positive errno */
+	uint32_t error;
+	/** The domain's, such as the device's status */
+	uint32_t status;
+};
+
+UPCIE_STATIC_ASSERT(sizeof(struct upcie_ipc_ring_cpl) == 16, "upcie_ipc_ring_cpl")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_ring_cpl, tag) == 0, "upcie_ipc_ring_cpl.tag")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_ring_cpl, error) == 8, "upcie_ipc_ring_cpl.error")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_ring_cpl, status) == 12, "upcie_ipc_ring_cpl.status")
+
+/**
+ * Memory a request names: a range of a region
+ */
+struct upcie_ipc_ring_buf {
+	/** The region handle, from the reply to UPCIE_IPC_OP_DMA_MAP */
+	uint64_t region;
+	/** Where in the region the range starts */
+	uint64_t offset;
+	/** How long it is */
+	uint64_t nbytes;
+};
+
+/**
+ * Where a channel's completion ring starts in the channel's memory
+ *
+ * The submission ring starts at 0, its entries after it, and the completion
+ * ring at the next multiple of 64 bytes after them, its entries after it.
+ */
+static inline uint64_t
+upcie_ipc_channel_cq_offset(const struct upcie_ipc_channel *info)
+{
+	return (sizeof(struct upcie_ipc_ring) +
+		(uint64_t)info->sq_nentries * info->sq_entry_nbytes + 63) & ~63ULL;
+}
+
+/**
+ * The bytes of a channel's memory that its rings take
+ */
+static inline uint64_t
+upcie_ipc_channel_nbytes(const struct upcie_ipc_channel *info)
+{
+	return upcie_ipc_channel_cq_offset(info) + sizeof(struct upcie_ipc_ring) +
+	       (uint64_t)info->cq_nentries * info->cq_entry_nbytes;
+}
+
+UPCIE_STATIC_ASSERT(sizeof(struct upcie_ipc_ring_buf) == 24, "upcie_ipc_ring_buf")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_ring_buf, region) == 0, "upcie_ipc_ring_buf.region")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_ring_buf, offset) == 8, "upcie_ipc_ring_buf.offset")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_ring_buf, nbytes) == 16, "upcie_ipc_ring_buf.nbytes")
+
 /** The shortest each length in struct upcie_ipc_status may be, its size in 1.0 */
 #define UPCIE_IPC_STATUS_HDR_NBYTES_MIN 40
 #define UPCIE_IPC_STATUS_DEV_NBYTES_MIN 128
@@ -776,6 +934,9 @@ upcie_ipc_op_observable(uint32_t op)
 	case UPCIE_IPC_OP_HEAP_FREE:
 	case UPCIE_IPC_OP_MAP_REPORT:
 	case UPCIE_IPC_OP_DOMAIN:
+	case UPCIE_IPC_OP_CHANNEL_CREATE:
+	case UPCIE_IPC_OP_CHANNEL_DESTROY:
+	case UPCIE_IPC_OP_CHANNEL_WAKE:
 		return 0;
 	}
 	return 0;
@@ -817,6 +978,10 @@ upcie_ipc_op_cmd_nbytes(uint32_t op)
 		return sizeof(struct upcie_ipc_hdr);
 	case UPCIE_IPC_OP_DOMAIN:
 		return sizeof(struct upcie_ipc_hdr);
+	case UPCIE_IPC_OP_CHANNEL_CREATE:
+	case UPCIE_IPC_OP_CHANNEL_DESTROY:
+	case UPCIE_IPC_OP_CHANNEL_WAKE:
+		return sizeof(struct upcie_ipc_channel);
 	}
 	return 0;
 }
