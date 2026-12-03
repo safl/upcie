@@ -1,0 +1,47 @@
+---
+doc: |
+  Build uPCIe as CI does and run the hardware-free tests, on this machine
+
+  The three builds are those of CI: -Werror, AddressSanitizer with
+  UndefinedBehaviorSanitizer, and ThreadSanitizer with tests/tsan.supp. The
+  tests that fork servers of their own then run upcie.hwfree.repeat times
+  more under AddressSanitizer, where the address layout differs from run to
+  run, and a run that fails prints its output. The report keeps each step's
+  output, passing or not:
+
+    cd cijoe && cijoe tasks/hwfree.yaml --config configs/localhost.toml
+
+steps:
+- name: build_werror
+  run: |
+    rm -rf {{ config.upcie.hwfree.builddir }}/werror
+    meson setup {{ config.upcie.hwfree.builddir }}/werror {{ config.upcie.repository.path }} --buildtype=debug -Dwerror=true
+    meson compile -C {{ config.upcie.hwfree.builddir }}/werror
+
+- name: test_werror
+  run: |
+    meson test -C {{ config.upcie.hwfree.builddir }}/werror --no-rebuild --print-errorlogs
+
+- name: build_asan
+  run: |
+    rm -rf {{ config.upcie.hwfree.builddir }}/asan
+    meson setup {{ config.upcie.hwfree.builddir }}/asan {{ config.upcie.repository.path }} --buildtype=debug -Dwerror=true -Db_sanitize=address,undefined
+    meson compile -C {{ config.upcie.hwfree.builddir }}/asan
+
+- name: test_asan
+  run: |
+    meson test -C {{ config.upcie.hwfree.builddir }}/asan --no-rebuild --print-errorlogs
+
+- name: build_tsan
+  run: |
+    rm -rf {{ config.upcie.hwfree.builddir }}/tsan
+    meson setup {{ config.upcie.hwfree.builddir }}/tsan {{ config.upcie.repository.path }} --buildtype=debug -Dwerror=true -Db_sanitize=thread
+    meson compile -C {{ config.upcie.hwfree.builddir }}/tsan
+
+- name: test_tsan
+  run: |
+    TSAN_OPTIONS=suppressions={{ config.upcie.repository.path }}/tests/tsan.supp meson test -C {{ config.upcie.hwfree.builddir }}/tsan --no-rebuild --print-errorlogs
+
+- name: repeat_asan
+  run: |
+    bash -c 'fail=0; for t in test_upcie_ipc test_upcie_ipc_mem test_upcie_server; do n=0; for i in $(seq 1 {{ config.upcie.hwfree.repeat }}); do out=$(timeout 60 {{ config.upcie.hwfree.builddir }}/asan/tests/$t 2>&1) || { n=$((n+1)); echo "== $t run $i"; echo "$out"; }; done; echo "$t: $n of {{ config.upcie.hwfree.repeat }} failed"; [ $n -eq 0 ] || fail=1; done; exit $fail'
