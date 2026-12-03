@@ -3,8 +3,8 @@ Take or give back the target's busy marker
 ==========================================
 
 Lab hosts are shared, and the workflows of other projects mark a host they use
-with a file /run/<name>-busy. Without --release this fails when any such marker
-exists, and otherwise writes upcie.bench.marker. With --release it removes
+with a file /run/<name>-busy. This fails when any such marker exists, and
+otherwise writes upcie.bench.marker. With release set to true it removes
 upcie.bench.marker. A claim in dibs is still the operator's to make; this only
 keeps two workflows from measuring at once.
 
@@ -17,13 +17,13 @@ from argparse import ArgumentParser
 
 
 def add_args(parser: ArgumentParser):
-    parser.add_argument("--release", action="store_true", help="remove the marker")
+    parser.add_argument("--release", default="false", help="true to remove the marker")
 
 
 def main(args, cijoe):
     marker = cijoe.getconf("upcie.bench.marker", "/run/upcie-bench-busy")
 
-    if args.release:
+    if str(args.release).lower() == "true":
         err, _ = cijoe.run(f"rm -f {marker}")
         return err
 
