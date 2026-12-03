@@ -7,8 +7,11 @@ doc: |
   and the stand-in come from this task. It needs no device, so it runs on
   this machine or on a target:
 
-    cd cijoe && cijoe tasks/bench_rings.yaml --config configs/localhost.toml
-    cijoe tasks/bench_rings.yaml --config configs/bench-epyc-02.toml
+    cd cijoe && cijoe tasks/bench_rings.yaml --config configs/localhost.toml \
+      --output out-rings
+    UPCIE_BENCH_HOST=<address> cijoe tasks/bench_rings.yaml \
+      --config configs/bench-epyc-02.toml --output out-rings
+    cijoe --archive --output out-rings
 
   mediate_bench pins its processes to CPUs 2 to 14 and expects no two of
   them to share a physical core. The results are artifacts/bench_rings.json

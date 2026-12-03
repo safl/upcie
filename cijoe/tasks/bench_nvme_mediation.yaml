@@ -9,7 +9,8 @@ doc: |
 
     cd cijoe
     UPCIE_BENCH_HOST=<address> cijoe tasks/bench_nvme_mediation.yaml \
-      --config configs/bench-epyc-02.toml --archive --tag nvme-mediation
+      --config configs/bench-epyc-02.toml --output out-nvme-mediation
+    cijoe --archive --output out-nvme-mediation
 
   The task only reads from the controllers. The runs of the design were made
   on namespaces formatted by tasks/bench_nvme_format.yaml, and sysinfo

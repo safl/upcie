@@ -9,7 +9,8 @@ doc: |
 
     cd cijoe
     UPCIE_BENCH_HOST=<address> cijoe tasks/bench_nvme_format.yaml \
-      --config configs/bench-epyc-02.toml
+      --config configs/bench-epyc-02.toml --output out-nvme-format
+    cijoe --archive --output out-nvme-format
 
 steps:
 - name: hold
