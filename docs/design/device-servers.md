@@ -308,9 +308,15 @@ is library code; uPCIe ships no server program. Each server keeps its own
 `main()`, its threads and its systemd unit, and drives the base from its own
 loop. The base has no thread and no loop. `upcie_server_listen()` opens the
 socket, `upcie_server_pollfds()` gives the descriptors to poll, and
-`upcie_server_step()` accepts a connection or reads and answers one message,
-without waiting for a client: a reply the client's socket cannot take ends
-the connection. `upcie_server_adopt()` takes a socket connected by other
+`upcie_server_step()` accepts a connection, reads and answers one message, or
+sends what waits for a client, without waiting for one: a reply or a notice
+the client's socket cannot take waits in the connection's outbox, the base
+stops reading a client whose outbox holds `outbox_read_max` messages, and it
+ends the connection of one whose outbox would hold more than
+`outbox_max_nbytes`. `upcie_server_notice()` sends a notice from any thread,
+and drops it instead when the outbox holds as many messages as the domain
+allows for that notice. `upcie_server_outbox()` and the domain's `drained`
+callback let a domain hold back what it sends until an outbox empties. `upcie_server_adopt()` takes a socket connected by other
 means.
 
 The server fills in what it opened: the devices, with their status entries

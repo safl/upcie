@@ -507,6 +507,14 @@ a command that wants a reply, and MUST NOT wait for a client on the
 connection. A client's commands MUST want a reply. This version defines no
 notices; a domain MAY define its own.
 
+A server MUST deliver its replies and notices to a client in the order it
+sends them, and MUST NOT drop a reply. What the client's socket cannot take
+yet waits at the server. A server MAY drop a notice that its domain defines
+as one it may drop, MAY stop reading a client while messages wait for it, and
+MAY end the connection of a client that leaves more waiting than the server
+holds. A client MUST NOT wait to send a command without reading what arrives
+meanwhile.
+
 These rules leave no state in which the client and the server wait for each
 other.
 
