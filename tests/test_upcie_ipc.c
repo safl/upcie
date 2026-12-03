@@ -1069,6 +1069,95 @@ test_short_status_entries_read_as_zero(void)
 	return 0;
 }
 
+/**
+ * Send a message of nbytes whose header says hdr_nfds, with nfds copies of fd
+ * attached, bypassing upcie_ipc_send()'s checks
+ */
+static int
+send_raw(int sock, uint32_t nbytes, uint32_t hdr_nfds, int fd, uint32_t nfds)
+{
+	char control[CMSG_SPACE(sizeof(int) * 16)] = {0};
+	uint8_t buf[256] = {0};
+	struct upcie_ipc_hdr *msg = (void *)buf;
+	struct iovec iov = {.iov_base = buf, .iov_len = nbytes};
+	struct msghdr hdr = {.msg_iov = &iov, .msg_iovlen = 1};
+
+	msg->nbytes = nbytes;
+	msg->nfds = hdr_nfds;
+	if (nfds) {
+		struct cmsghdr *cmsg;
+
+		hdr.msg_control = control;
+		hdr.msg_controllen = CMSG_SPACE(sizeof(int) * nfds);
+		cmsg = CMSG_FIRSTHDR(&hdr);
+		cmsg->cmsg_level = SOL_SOCKET;
+		cmsg->cmsg_type = SCM_RIGHTS;
+		cmsg->cmsg_len = CMSG_LEN(sizeof(int) * nfds);
+		for (uint32_t i = 0; i < nfds; ++i) {
+			memcpy(CMSG_DATA(cmsg) + i * sizeof(int), &fd, sizeof(fd));
+		}
+	}
+
+	return (sendmsg(sock, &hdr, 0) == (ssize_t)nbytes) ? 0 : -errno;
+}
+
+/**
+ * A message cut short, with descriptors its header does not count, or with
+ * more descriptors than the receiver takes is refused with -EPROTO, and
+ * nothing that came with it stays open; descriptors received are
+ * close-on-exec
+ */
+static int
+test_cut_messages_are_refused(void)
+{
+	const struct {
+		const char *name;
+		uint32_t nbytes, hdr_nfds, nfds;
+		size_t buf_nbytes;
+	} cases[] = {
+		{"data longer than the buffer", 128, 0, 0, 64},
+		{"a descriptor the header does not count", 64, 0, 1, 64},
+		{"fewer descriptors than the header counts", 64, 2, 1, 64},
+		{"more descriptors than the receiver takes", 64, 12, 12, 64},
+	};
+	uint64_t buf[256 / 8];
+	int fds[UPCIE_IPC_FDS_MAX], sv[2], fd, before, err;
+	uint32_t nfds = 0;
+
+	assert(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv));
+	fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+	assert(fd >= 0);
+	before = nfds_open();
+
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+		err = send_raw(sv[0], cases[i].nbytes, cases[i].hdr_nfds, fd, cases[i].nfds);
+		if (!err) {
+			err = upcie_ipc_recv(sv[1], (void *)buf, cases[i].buf_nbytes, fds, &nfds,
+					     0);
+		}
+		if ((err != -EPROTO) || nfds || (nfds_open() != before)) {
+			printf("# FAILED: %s; err(%d) nfds(%u) open(%d of %d)\n", cases[i].name,
+			       err, nfds, nfds_open(), before);
+			return -1;
+		}
+	}
+
+	err = send_raw(sv[0], 64, 1, fd, 1);
+	if (!err) {
+		err = upcie_ipc_recv(sv[1], (void *)buf, sizeof(buf), fds, &nfds, 0);
+	}
+	if (err || (nfds != 1) || !(fcntl(fds[0], F_GETFD) & FD_CLOEXEC)) {
+		printf("# FAILED: a good message; err(%d) nfds(%u)\n", err, nfds);
+		return -1;
+	}
+	upcie_ipc_fds_close(fds, &nfds);
+
+	close(fd);
+	close(sv[0]);
+	close(sv[1]);
+	return 0;
+}
+
 static int
 test_info_cap_chain_is_checked(void)
 {
@@ -1126,6 +1215,7 @@ main(void)
 		{"attach_with_unknown_values_is_refused",
 		 test_attach_with_unknown_values_is_refused},
 		{"strings_end_within_their_array", test_strings_end_within_their_array},
+		{"cut_messages_are_refused", test_cut_messages_are_refused},
 		{"short_status_entries_read_as_zero", test_short_status_entries_read_as_zero},
 		{"command_before_version_is_refused", test_command_before_version_is_refused},
 		{"status_lists_reported_mappings", test_status_lists_reported_mappings},

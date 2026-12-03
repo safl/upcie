@@ -88,11 +88,26 @@ receiver MUST treat a message with such an array that holds no NUL as
 malformed, except in the status of section 9, where the reader takes the
 whole array.
 
+The heap, a device's BARs and memory mapped with `UPCIE_IPC_OP_DMA_MAP` are
+shared: devices, the server and other clients write them while a process
+reads them. An implementation MUST access shared memory by volatile or atomic
+accesses, or by copying it out, and MUST NOT assume that two reads of it give
+the same value. In Rust this rules out a reference, `&` or `&mut`, into
+shared memory. A server that checks what a client wrote in shared memory
+MUST copy it out first and check the copy.
+
 ## 3. Transport
 
 Messages travel on a unix socket of type `SOCK_SEQPACKET`, one message per
 packet. A message and the descriptors it carries, passed as `SCM_RIGHTS`,
 arrive together or not at all.
+
+A receiver MUST receive with `MSG_CMSG_CLOEXEC`, so that no descriptor
+reaches a child process before the receiver has taken it. A receiver MUST
+treat a message whose data or descriptors were cut (`MSG_TRUNC`,
+`MSG_CTRUNC`), or which carries other than `nfds` descriptors, as malformed:
+it closes every descriptor that arrived with the message, and ends the
+connection.
 
 A server MUST admit a connection by the peer's credentials (`SO_PEERCRED`)
 before it reads from it. A server SHOULD admit, by default, only peers of its
