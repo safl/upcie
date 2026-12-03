@@ -185,6 +185,85 @@ UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_device_info, hdr) == 0, "upcie_ipc
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_device_info, info) == 32, "upcie_ipc_device_info.info")
 
 /**
+ * The layout of struct vfio_info_cap_header of <linux/vfio.h>, which starts
+ * each capability of a device's or a region's information
+ */
+struct upcie_ipc_info_cap_hdr {
+	/** What the capability is; from UPCIE_IPC_INFO_CAP_ID_BASE, the protocol's */
+	uint16_t id;
+	/** The version of its layout */
+	uint16_t version;
+	/** Offset of the next capability from the start of the information, 0 for none */
+	uint32_t next;
+};
+
+UPCIE_STATIC_ASSERT(sizeof(struct upcie_ipc_info_cap_hdr) == 8, "upcie_ipc_info_cap_hdr")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_info_cap_hdr, version) == 2, "upcie_ipc_info_cap_hdr.version")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_info_cap_hdr, next) == 4, "upcie_ipc_info_cap_hdr.next")
+
+/** The first capability ID of the protocol's; those below are the kernel's */
+#define UPCIE_IPC_INFO_CAP_ID_BASE 0x8000
+/** A device's properties: struct upcie_ipc_device_props */
+#define UPCIE_IPC_DEVICE_INFO_CAP_PROPS 0x8000
+/** The domain's properties of a device; its version is the domain's major version */
+#define UPCIE_IPC_DEVICE_INFO_CAP_DOMAIN 0x8001
+/** The version of struct upcie_ipc_device_props */
+#define UPCIE_IPC_DEVICE_PROPS_VERSION 1
+
+/**
+ * UPCIE_IPC_DEVICE_INFO_CAP_PROPS: what a device is, whatever its domain
+ *
+ * A field the server does not know is zero, a string empty.
+ */
+struct upcie_ipc_device_props {
+	/** id UPCIE_IPC_DEVICE_INFO_CAP_PROPS, version UPCIE_IPC_DEVICE_PROPS_VERSION */
+	struct upcie_ipc_info_cap_hdr hdr;
+	/** PCI Vendor ID */
+	uint16_t vendor_id;
+	/** PCI Device ID */
+	uint16_t device_id;
+	/** PCI Subsystem Vendor ID */
+	uint16_t subsystem_vendor_id;
+	/** PCI Subsystem ID */
+	uint16_t subsystem_id;
+	/** PCI Class Code: base class, sub-class and programming interface, in bits 23:0 */
+	uint32_t class_code;
+	/** PCI Revision ID */
+	uint8_t revision;
+	/** Reserved, zero */
+	uint8_t _rsvd[3];
+	/** The NUMA node the device is attached to, -1 when not known */
+	int32_t numa_node;
+	/** Reserved, zero */
+	uint32_t _rsvd2;
+	/** The device, as the server's driver names it */
+	char name[64];
+	/** The driver the server runs the device with */
+	char driver[32];
+	/** The firmware the device runs, by the version the driver read */
+	char firmware[128];
+	/** Bytes of memory on the device that clients may be given */
+	uint64_t mem_nbytes;
+	/** Of those, the bytes free when the server replied */
+	uint64_t mem_free_nbytes;
+	/** Device memory is given in multiples of this */
+	uint64_t mem_granule_nbytes;
+};
+
+UPCIE_STATIC_ASSERT(sizeof(struct upcie_ipc_device_props) == 280, "upcie_ipc_device_props")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_device_props, vendor_id) == 8, "upcie_ipc_device_props.vendor_id")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_device_props, subsystem_id) == 14, "upcie_ipc_device_props.subsystem_id")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_device_props, class_code) == 16, "upcie_ipc_device_props.class_code")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_device_props, revision) == 20, "upcie_ipc_device_props.revision")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_device_props, numa_node) == 24, "upcie_ipc_device_props.numa_node")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_device_props, name) == 32, "upcie_ipc_device_props.name")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_device_props, driver) == 96, "upcie_ipc_device_props.driver")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_device_props, firmware) == 128, "upcie_ipc_device_props.firmware")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_device_props, mem_nbytes) == 256, "upcie_ipc_device_props.mem_nbytes")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_device_props, mem_free_nbytes) == 264, "upcie_ipc_device_props.mem_free_nbytes")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_device_props, mem_granule_nbytes) == 272, "upcie_ipc_device_props.mem_granule_nbytes")
+
+/**
  * The layout of struct vfio_region_info of <linux/vfio.h>
  *
  * A client in any language reads it without the Linux headers; upcie_ipc.h

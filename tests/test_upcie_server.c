@@ -11,8 +11,10 @@
  * admits the next client as an observer when asked, counts resets and
  * releases, and reports the counts as the status's domain blob. Asked to,
  * it defers an echo, or the release of a client, to a thread of its own,
- * which answers when another client says go. The clients
- * connect to it by path, as clients of a real server do.
+ * which answers when another client says go. It describes its device by
+ * properties that change with the mappings it holds, and by a capability of
+ * its domain's. The clients connect to it by path, as clients of a real
+ * server do.
  */
 #define _GNU_SOURCE
 #include <upcie/upcie.h>
@@ -29,6 +31,19 @@
 #define DOMAIN_DEFER_RELEASE 'R'
 #define DOMAIN_GO 'G'
 #define DOMAIN_DONE_INLINE 'I'
+#define DEV_MEM_NBYTES (1024 * 1024)
+#define DEV_MAP_NBYTES 4096
+#define DEV_MEM_GRANULE_NBYTES 4096
+#define DEV_INFO_NBYTES 320
+
+/**
+ * The domain's capability: the asker's pid, which only the connection knows
+ */
+struct dev_cap {
+	struct upcie_ipc_info_cap_hdr hdr;
+	int32_t pid;
+	uint32_t _rsvd;
+};
 
 struct counts {
 	int maps;
@@ -226,6 +241,22 @@ domain_main(void *UPCIE_UNUSED(arg))
 }
 
 static int
+test_device_info(void *UPCIE_UNUSED(arg), struct upcie_server_conn *conn,
+		 uint32_t UPCIE_UNUSED(dev_index), struct upcie_ipc_device_props *props,
+		 struct upcie_ipc_info_cap_hdr *cap, size_t nbytes)
+{
+	struct dev_cap *dc = (void *)cap;
+
+	props->mem_free_nbytes = DEV_MEM_NBYTES - (uint64_t)g_counts.maps * DEV_MAP_NBYTES;
+	if (nbytes >= sizeof(*dc)) {
+		dc->hdr.version = 1;
+		dc->pid = conn->cred.pid;
+	}
+
+	return sizeof(*dc);
+}
+
+static int
 test_status(void *UPCIE_UNUSED(arg), void *buf, size_t nbytes)
 {
 	if (nbytes < sizeof(g_counts)) {
@@ -282,6 +313,15 @@ serve(void)
 	dev->info.flags = VFIO_DEVICE_FLAGS_PCI | VFIO_DEVICE_FLAGS_RESET;
 	dev->info.num_regions = VFIO_PCI_NUM_REGIONS;
 	dev->info.num_irqs = VFIO_PCI_NUM_IRQS;
+	dev->props.vendor_id = 0x1234;
+	dev->props.device_id = 0x11e8;
+	dev->props.class_code = 0x010802;
+	dev->props.revision = 2;
+	snprintf(dev->props.name, sizeof(dev->props.name), "upcie test device");
+	snprintf(dev->props.driver, sizeof(dev->props.driver), "upcie-test");
+	snprintf(dev->props.firmware, sizeof(dev->props.firmware), "1.0");
+	dev->props.mem_nbytes = DEV_MEM_NBYTES;
+	dev->props.mem_granule_nbytes = DEV_MEM_GRANULE_NBYTES;
 	srv->ndevs = 1;
 
 	srv->ops = (struct upcie_server_aspace_ops){.dma_map = test_dma_map,
@@ -293,6 +333,7 @@ serve(void)
 		.reset = test_reset,
 		.release = test_release,
 		.status = test_status,
+		.device_info = test_device_info,
 	};
 	srv->admit = test_admit;
 
@@ -494,8 +535,9 @@ test_heap_memory_belongs_to_its_client(void)
 static int
 test_region_needs_attach(void)
 {
+	uint64_t dbuf[DEV_INFO_NBYTES / 8] = {0};
+	struct vfio_device_info *dinfo = (void *)dbuf;
 	struct vfio_region_info info = {0};
-	struct vfio_device_info dinfo = {0};
 	struct upcie_ipc_attach attach;
 	struct upcie_ipc_conn conn;
 	int err, fd, heap_fd, aspace_fd;
@@ -505,8 +547,8 @@ test_region_needs_attach(void)
 		return -1;
 	}
 
-	err = upcie_ipc_conn_device_info(&conn, 0, &dinfo);
-	if (err || (dinfo.num_regions != VFIO_PCI_NUM_REGIONS)) {
+	err = upcie_ipc_conn_device_info(&conn, 0, dinfo, sizeof(dbuf));
+	if (err || (dinfo->num_regions != VFIO_PCI_NUM_REGIONS)) {
 		printf("# FAILED: device info before attach; err(%d)\n", err);
 		return -1;
 	}
@@ -722,7 +764,7 @@ test_observer_reads_only(void)
 	static uint8_t buf[SERVER_MSG_NBYTES_MAX];
 	uint8_t cmd[sizeof(struct upcie_ipc_hdr) + 1] = {0};
 	struct upcie_ipc_hdr *msg = (void *)cmd;
-	struct vfio_device_info dinfo = {0};
+	uint64_t dbuf[DEV_INFO_NBYTES / 8] = {0};
 	struct upcie_ipc_attach attach;
 	struct upcie_ipc_status *status;
 	struct upcie_ipc_conn a, obs;
@@ -749,7 +791,7 @@ test_observer_reads_only(void)
 		printf("# FAILED: an observer attached; err(%d)\n", err);
 		return -1;
 	}
-	err = upcie_ipc_conn_device_info(&obs, 0, &dinfo);
+	err = upcie_ipc_conn_device_info(&obs, 0, (void *)dbuf, sizeof(dbuf));
 	status = conn_status(&obs, buf, sizeof(buf));
 	if (err || !status) {
 		printf("# FAILED: an observer read nothing; err(%d)\n", err);
@@ -1240,6 +1282,114 @@ test_failed_version_closes(void)
 	return 0;
 }
 
+/**
+ * The device's information into info, and its properties in it; NULL on failure
+ */
+static const struct upcie_ipc_device_props *
+device_props(struct upcie_ipc_conn *conn, struct vfio_device_info *info, size_t nbytes)
+{
+	const struct upcie_ipc_info_cap_hdr *cap;
+	size_t cap_nbytes = 0;
+	int err;
+
+	memset(info, 0, nbytes);
+	err = upcie_ipc_conn_device_info(conn, 0, info, nbytes);
+	if (err || (info->argsz != DEV_INFO_NBYTES) || !(info->flags & VFIO_DEVICE_FLAGS_CAPS)) {
+		printf("# FAILED: device info; err(%d) argsz(%u)\n", err, info->argsz);
+		return NULL;
+	}
+	cap = upcie_ipc_info_cap(info, info->argsz, info->cap_offset,
+				 UPCIE_IPC_DEVICE_INFO_CAP_PROPS, &cap_nbytes);
+	if (!cap || (cap_nbytes != sizeof(struct upcie_ipc_device_props)) ||
+	    (cap->version != UPCIE_IPC_DEVICE_PROPS_VERSION)) {
+		printf("# FAILED: the properties; errno(%d) nbytes(%zu)\n", cap ? 0 : errno,
+		       cap_nbytes);
+		return NULL;
+	}
+
+	return (const void *)cap;
+}
+
+static int
+test_device_info_carries_capabilities(void)
+{
+	const size_t short_nbytes[] = {sizeof(struct vfio_device_info),
+				       sizeof(struct vfio_device_info) +
+					       sizeof(struct upcie_ipc_device_props)};
+	struct upcie_ipc_dma_map map = {
+		.flags = UPCIE_IPC_DMA_MAP_FLAG_READ,
+		.address = 0x50000000,
+		.size = DEV_MAP_NBYTES,
+		.page_size = 4096,
+	};
+	const struct upcie_ipc_device_props *props;
+	const struct upcie_ipc_info_cap_hdr *cap;
+	uint64_t buf[4096 / 8];
+	struct vfio_device_info *info = (void *)buf;
+	struct upcie_ipc_conn conn;
+	uint64_t free_before;
+	size_t cap_nbytes;
+	int err, fd = -1;
+
+	if (conn_open(&conn)) {
+		return -1;
+	}
+
+	for (size_t i = 0; i < sizeof(short_nbytes) / sizeof(*short_nbytes); ++i) {
+		memset(buf, 0xff, sizeof(buf));
+		err = upcie_ipc_conn_device_info(&conn, 0, info, short_nbytes[i]);
+		if ((err != -ENOSPC) || (info->argsz != DEV_INFO_NBYTES) || info->cap_offset ||
+		    (info->num_regions != VFIO_PCI_NUM_REGIONS)) {
+			printf("# FAILED: %zu bytes of room gave err(%d) argsz(%u) "
+			       "cap_offset(%u)\n",
+			       short_nbytes[i], err, info->argsz, info->cap_offset);
+			return -1;
+		}
+	}
+
+	props = device_props(&conn, info, sizeof(buf));
+	if (!props) {
+		return -1;
+	}
+	free_before = props->mem_free_nbytes;
+
+	fd = memfd_create("upcie-test-dev-mem", MFD_CLOEXEC);
+	if ((fd < 0) || ftruncate(fd, DEV_MAP_NBYTES) || upcie_ipc_conn_dma_map(&conn, &map, fd)) {
+		printf("# FAILED: mapping memory to see it in the properties\n");
+		return -1;
+	}
+	close(fd);
+
+	props = device_props(&conn, info, sizeof(buf));
+	if (!props || (props->vendor_id != 0x1234) || (props->device_id != 0x11e8) ||
+	    (props->class_code != 0x010802) || (props->revision != 2) ||
+	    (props->numa_node != -1) || strcmp(props->name, "upcie test device") ||
+	    strcmp(props->driver, "upcie-test") || strcmp(props->firmware, "1.0") ||
+	    (props->mem_nbytes != DEV_MEM_NBYTES) ||
+	    (props->mem_granule_nbytes != DEV_MEM_GRANULE_NBYTES) ||
+	    (free_before - props->mem_free_nbytes != DEV_MAP_NBYTES)) {
+		printf("# FAILED: the properties\n");
+		return -1;
+	}
+
+	cap = upcie_ipc_info_cap(info, info->argsz, info->cap_offset,
+				 UPCIE_IPC_DEVICE_INFO_CAP_DOMAIN, &cap_nbytes);
+	if (!cap || (cap->version != 1) || (cap_nbytes != sizeof(struct dev_cap)) ||
+	    (((const struct dev_cap *)cap)->pid != getpid())) {
+		printf("# FAILED: the domain's capability; errno(%d)\n", cap ? 0 : errno);
+		return -1;
+	}
+
+	cap = upcie_ipc_info_cap(info, info->argsz, info->cap_offset, 0x1, &cap_nbytes);
+	if (cap || (errno != ENOENT)) {
+		printf("# FAILED: a capability the server did not send was found\n");
+		return -1;
+	}
+
+	upcie_ipc_conn_close(&conn);
+	return 0;
+}
+
 int
 main(void)
 {
@@ -1251,6 +1401,7 @@ main(void)
 		{"attach_passes_heap_and_aspace", test_attach_passes_heap_and_aspace},
 		{"heap_memory_belongs_to_its_client", test_heap_memory_belongs_to_its_client},
 		{"region_needs_attach", test_region_needs_attach},
+		{"device_info_carries_capabilities", test_device_info_carries_capabilities},
 		{"reset_waits_for_the_only_user", test_reset_waits_for_the_only_user},
 		{"dma_maps_go_with_their_client", test_dma_maps_go_with_their_client},
 		{"reported_mappings_are_not_unmapped", test_reported_mappings_are_not_unmapped},

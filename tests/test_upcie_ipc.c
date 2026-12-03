@@ -748,14 +748,14 @@ test_device_info_and_unknown_device(void)
 		return -1;
 	}
 
-	err = upcie_ipc_conn_device_info(&conn, 0, &info);
+	err = upcie_ipc_conn_device_info(&conn, 0, &info, sizeof(info));
 	if (err || (info.num_regions != VFIO_PCI_NUM_REGIONS) ||
 	    (info.num_irqs != VFIO_PCI_NUM_IRQS) || !(info.flags & VFIO_DEVICE_FLAGS_PCI)) {
 		printf("# FAILED: device info; err(%d) regions(%u) irqs(%u) flags(0x%x)\n", err,
 		       info.num_regions, info.num_irqs, info.flags);
 		return -1;
 	}
-	err = upcie_ipc_conn_device_info(&conn, 1, &info);
+	err = upcie_ipc_conn_device_info(&conn, 1, &info, sizeof(info));
 	if (err != -ENODEV) {
 		printf("# FAILED: info of a device the server lacks; err(%d)\n", err);
 		return -1;
@@ -926,6 +926,49 @@ test_status_of_another_version(void)
 	return 0;
 }
 
+static int
+test_info_cap_chain_is_checked(void)
+{
+	struct {
+		const char *what;
+		uint32_t first, next_a, next_b;
+		size_t nbytes;
+		int expect;
+	} cases[] = {
+		{"a chain of two", 24, 40, 0, 64, 0},
+		{"no chain", 0, 0, 0, 64, ENOENT},
+		{"a loop", 24, 24, 0, 64, EPROTO},
+		{"a step back", 24, 40, 24, 64, EPROTO},
+		{"an unaligned capability", 28, 0, 0, 64, EPROTO},
+		{"a capability past the end", 64, 0, 0, 64, EPROTO},
+		{"a header cut by the end", 24, 56, 0, 60, EPROTO},
+		{"a next past the end of the wanted one", 24, 40, 72, 64, EPROTO},
+	};
+	uint64_t buf[64 / 8];
+
+	for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+		struct upcie_ipc_info_cap_hdr *a = (void *)((uint8_t *)buf + 24);
+		struct upcie_ipc_info_cap_hdr *b = (void *)((uint8_t *)buf + 40);
+		const struct upcie_ipc_info_cap_hdr *cap;
+		size_t cap_nbytes = 0;
+
+		memset(buf, 0, sizeof(buf));
+		*a = (struct upcie_ipc_info_cap_hdr){.id = 0x8000, .next = cases[i].next_a};
+		*b = (struct upcie_ipc_info_cap_hdr){.id = 0x8001, .next = cases[i].next_b};
+		errno = 0;
+		cap = upcie_ipc_info_cap(buf, cases[i].nbytes, cases[i].first, 0x8001,
+					 &cap_nbytes);
+		if (cases[i].expect ? (cap || (errno != cases[i].expect))
+				    : ((cap != b) || (cap_nbytes != 24))) {
+			printf("# FAILED: %s gave %p, errno(%d), nbytes(%zu)\n", cases[i].what,
+			       (const void *)cap, errno, cap_nbytes);
+			return -1;
+		}
+	}
+
+	return 0;
+}
+
 int
 main(void)
 {
@@ -946,6 +989,7 @@ main(void)
 		{"region_info_grows_to_argsz", test_region_info_grows_to_argsz},
 		{"dma_map_overlap_and_exact_unmap", test_dma_map_overlap_and_exact_unmap},
 		{"status_of_another_version", test_status_of_another_version},
+		{"info_cap_chain_is_checked", test_info_cap_chain_is_checked},
 	};
 	int nfailed = 0;
 
