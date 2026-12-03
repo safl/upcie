@@ -215,8 +215,9 @@ struct upcie_server_map {
  * A device the server serves, as the server opened it
  */
 struct upcie_server_dev {
-	struct upcie_ipc_status_dev status; ///< As the status lists it
-	struct vfio_device_info info;       ///< The reply to UPCIE_IPC_OP_DEVICE_GET_INFO
+	struct upcie_ipc_status_dev status;  ///< As the status lists it
+	struct vfio_device_info info;        ///< The reply to UPCIE_IPC_OP_DEVICE_GET_INFO
+	struct upcie_ipc_device_props props; ///< Its first capability; the base fills hdr
 };
 
 /**
@@ -286,6 +287,18 @@ struct upcie_server_domain {
 	 * bytes, or a negative errno
 	 */
 	int (*status)(void *arg, void *buf, size_t nbytes);
+
+	/**
+	 * Answer conn for a device in UPCIE_IPC_OP_DEVICE_GET_INFO: update what
+	 * changes in props, as mem_free_nbytes, and write the domain's
+	 * capability at cap, nbytes of room, setting its version and its
+	 * payload after the header. Return the capability's bytes, header
+	 * included, 0 for none, or a negative errno; bytes beyond nbytes say
+	 * the room needed, and the base sends no capability
+	 */
+	int (*device_info)(void *arg, struct upcie_server_conn *conn, uint32_t dev_index,
+			   struct upcie_ipc_device_props *props,
+			   struct upcie_ipc_info_cap_hdr *cap, size_t nbytes);
 };
 
 /**
@@ -381,6 +394,9 @@ upcie_server_init(struct upcie_server *srv)
 	srv->aspace.iova_policy = UPCIE_IPC_IOVA_POLICY_PHYS;
 	for (int i = 0; i < UPCIE_SERVER_CONNS_MAX; ++i) {
 		srv->conns[i].sock = -1;
+	}
+	for (int i = 0; i < UPCIE_SERVER_DEVS_MAX; ++i) {
+		srv->devs[i].props.numa_node = -1;
 	}
 
 	return 0;
@@ -780,6 +796,69 @@ upcie_server_status_fill(struct upcie_server *srv, struct upcie_ipc_hdr *msg, si
 }
 
 /**
+ * Answer UPCIE_IPC_OP_DEVICE_GET_INFO: the device's information, its
+ * properties, and the domain's capability; return the reply's nbytes or a
+ * negative errno
+ */
+static inline int
+upcie_server_device_info(struct upcie_server *srv, struct upcie_server_conn *conn,
+			 uint32_t dev_index, struct upcie_ipc_device_info *msg, size_t buf_nbytes)
+{
+	const size_t props_at = sizeof(msg->info);
+	const size_t domain_at = props_at + sizeof(struct upcie_ipc_device_props);
+	struct upcie_ipc_device_props *props;
+	struct upcie_ipc_info_cap_hdr *domain;
+	size_t room = buf_nbytes - sizeof(msg->hdr);
+	size_t need = domain_at;
+	int n = 0;
+
+	if (msg->info.argsz < sizeof(msg->info)) {
+		return -EINVAL;
+	}
+	if (msg->info.argsz < room) {
+		room = msg->info.argsz;
+	}
+
+	props = (void *)((uint8_t *)&msg->info + props_at);
+	domain = (void *)((uint8_t *)&msg->info + domain_at);
+	memcpy(props, &srv->devs[dev_index].props, sizeof(*props));
+	props->hdr.id = UPCIE_IPC_DEVICE_INFO_CAP_PROPS;
+	props->hdr.version = UPCIE_IPC_DEVICE_PROPS_VERSION;
+	props->hdr.next = 0;
+
+	if (srv->domain.device_info) {
+		size_t cap_room = (room > domain_at) ? (room - domain_at) : 0;
+
+		memset(domain, 0, cap_room);
+		n = srv->domain.device_info(srv->domain.arg, conn, dev_index, props, domain,
+					    cap_room);
+		if (n < 0) {
+			return n;
+		}
+		if (n && ((size_t)n < sizeof(*domain))) {
+			return -EPROTO;
+		}
+		need += (size_t)((n + 7) & ~7);
+	}
+
+	memcpy(&msg->info, &srv->devs[dev_index].info, sizeof(msg->info));
+	msg->info.flags |= VFIO_DEVICE_FLAGS_CAPS;
+	msg->info.argsz = need;
+	if (need > room) {
+		msg->info.cap_offset = 0;
+		return sizeof(*msg);
+	}
+	msg->info.cap_offset = props_at;
+	if (n) {
+		props->hdr.next = domain_at;
+		domain->id = UPCIE_IPC_DEVICE_INFO_CAP_DOMAIN;
+		domain->next = 0;
+	}
+
+	return (int)(sizeof(msg->hdr) + need);
+}
+
+/**
  * Answer one command of a client; return the reply's nbytes or a negative errno
  */
 static inline int
@@ -802,13 +881,8 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 	}
 
 	switch (cmd.op) {
-	case UPCIE_IPC_OP_DEVICE_GET_INFO: {
-		struct upcie_ipc_device_info *info = (void *)msg;
-
-		memcpy(&info->info, &srv->devs[cmd.dev_index].info, sizeof(info->info));
-		info->info.argsz = sizeof(info->info);
-		return sizeof(*info);
-	}
+	case UPCIE_IPC_OP_DEVICE_GET_INFO:
+		return upcie_server_device_info(srv, conn, cmd.dev_index, (void *)msg, buf_nbytes);
 
 	case UPCIE_IPC_OP_DEVICE_GET_REGION_INFO: {
 		struct upcie_ipc_region_info *ri = (void *)msg;
