@@ -13,8 +13,9 @@
  * it defers an echo, or the release of a client, to a thread of its own,
  * which answers when another client says go. It describes its device by
  * properties that change with the mappings it holds, and by a capability of
- * its domain's. The clients connect to it by path, as clients of a real
- * server do.
+ * its domain's. Asked to, it sends notices, more than a socket takes at once,
+ * and stops reading a connection until another client says go on. The clients
+ * connect to it by path, as clients of a real server do.
  */
 #define _GNU_SOURCE
 #include <upcie/upcie.h>
@@ -31,6 +32,27 @@
 #define DOMAIN_DEFER_RELEASE 'R'
 #define DOMAIN_GO 'G'
 #define DOMAIN_DONE_INLINE 'I'
+#define DOMAIN_NOTICES 'N'
+#define DOMAIN_HOLD 'H'
+#define DOMAIN_UNHOLD 'U'
+#define SERVER_OUTBOX_MSGS 128
+#define SERVER_OUTBOX_NBYTES (SERVER_OUTBOX_MSGS * NOTICE_NBYTES)
+#define NOTICE_NBYTES (8 * 1024)
+
+/**
+ * DOMAIN_NOTICES: send count notices, each with its number from 0, before the
+ * reply, which says how many went out or were queued and how many were dropped;
+ * drop_at as upcie_server_notice() takes it
+ */
+struct notices_cmd {
+	struct upcie_ipc_hdr hdr;
+	uint8_t what;
+	uint8_t _rsvd[3];
+	uint32_t drop_at;
+	uint32_t count;
+	uint32_t sent;
+	uint32_t dropped;
+};
 #define DEV_MEM_NBYTES (1024 * 1024)
 #define DEV_MAP_NBYTES 4096
 #define DEV_MEM_GRANULE_NBYTES 4096
@@ -76,6 +98,7 @@ static struct owed g_owed = {
 static struct upcie_server g_srv;
 static struct counts g_counts;
 static int g_admit_observer;
+static struct upcie_server_conn *g_hold_conn;
 static int g_quit;
 static int g_bar0 = -1;
 static int g_held[UPCIE_IPC_FDS_MAX];
@@ -144,6 +167,32 @@ test_handle(void *UPCIE_UNUSED(arg), struct upcie_server_conn *conn, struct upci
 		g_owed.go = 1;
 		pthread_cond_signal(&g_owed.cond);
 		pthread_mutex_unlock(&g_owed.lock);
+	} else if ((first == DOMAIN_NOTICES) && (msg->nbytes == sizeof(struct notices_cmd))) {
+		struct notices_cmd *cmd = (void *)msg;
+		static uint64_t note[NOTICE_NBYTES / 8];
+		struct upcie_ipc_hdr *hdr = (void *)note;
+
+		cmd->sent = cmd->dropped = 0;
+		for (uint32_t i = 0; i < cmd->count; ++i) {
+			int err;
+
+			hdr->op = UPCIE_IPC_OP_DOMAIN;
+			hdr->nbytes = NOTICE_NBYTES;
+			hdr->msg_id = 0;
+			note[sizeof(*hdr) / 8] = i;
+			err = upcie_server_notice(&g_srv, conn, hdr, cmd->drop_at);
+			if (err == -EAGAIN) {
+				cmd->dropped += 1;
+			} else if (err) {
+				break;
+			} else {
+				cmd->sent += 1;
+			}
+		}
+	} else if (first == DOMAIN_HOLD) {
+		g_hold_conn = conn;
+	} else if (first == DOMAIN_UNHOLD) {
+		g_hold_conn = NULL;
 	}
 	for (uint32_t i = 0; i < nfds; ++i) {
 		g_held[g_nheld++] = fds[i];
@@ -152,6 +201,12 @@ test_handle(void *UPCIE_UNUSED(arg), struct upcie_server_conn *conn, struct upci
 	}
 
 	return (int)msg->nbytes;
+}
+
+static int
+test_readable(void *UPCIE_UNUSED(arg), struct upcie_server_conn *conn)
+{
+	return conn != g_hold_conn;
 }
 
 static int
@@ -284,6 +339,7 @@ serve(void)
 		_exit(2);
 	}
 	srv->msg_nbytes_max = SERVER_MSG_NBYTES_MAX;
+	srv->outbox_max_nbytes = SERVER_OUTBOX_NBYTES;
 
 	if (dmamem_from_memfd(&dmem, NULL, SERVER_HEAP_NBYTES, 4096) ||
 	    dmamem_heap_init(&heap, &dmem, 4096) ||
@@ -334,6 +390,7 @@ serve(void)
 		.release = test_release,
 		.status = test_status,
 		.device_info = test_device_info,
+		.readable = test_readable,
 	};
 	srv->admit = test_admit;
 
@@ -1390,6 +1447,441 @@ test_device_info_carries_capabilities(void)
 	return 0;
 }
 
+/**
+ * Notices as they arrived, and whether they came in order
+ */
+struct notices_seen {
+	uint32_t count;
+	uint32_t out_of_order;
+};
+
+/**
+ * Ask for count notices, and read nothing for 100 ms so the server fills the
+ * socket; then read the notices and the reply into cmd
+ *
+ * @return 0, or the negative errno of a send or a receive, as when the server
+ *         ends the connection
+ */
+static int
+notices_ask(struct upcie_ipc_conn *conn, uint32_t count, uint32_t drop_at,
+	    struct notices_seen *seen, struct notices_cmd *cmd)
+{
+	static uint64_t buf[NOTICE_NBYTES / 8];
+	struct upcie_ipc_hdr *msg = (void *)buf;
+	int fds[UPCIE_IPC_FDS_MAX];
+	uint32_t nfds = 0;
+	int err;
+
+	memset(cmd, 0, sizeof(*cmd));
+	memset(seen, 0, sizeof(*seen));
+	cmd->hdr.op = UPCIE_IPC_OP_DOMAIN;
+	cmd->hdr.nbytes = sizeof(*cmd);
+	cmd->hdr.msg_id = 7;
+	cmd->hdr.flags = UPCIE_IPC_HDR_TYPE_COMMAND;
+	cmd->what = DOMAIN_NOTICES;
+	cmd->drop_at = drop_at;
+	cmd->count = count;
+
+	err = upcie_ipc_send(conn->sock, &cmd->hdr, NULL, 0);
+	if (err) {
+		return err;
+	}
+	usleep(100 * 1000);
+
+	for (;;) {
+		err = upcie_ipc_recv(conn->sock, msg, sizeof(buf), fds, &nfds, 0);
+		if (err) {
+			return err;
+		}
+		if (!(msg->flags & UPCIE_IPC_HDR_FLAG_NO_REPLY)) {
+			break;
+		}
+		if ((msg->nbytes != NOTICE_NBYTES) || (buf[sizeof(*msg) / 8] != seen->count)) {
+			seen->out_of_order += 1;
+		}
+		seen->count += 1;
+	}
+	if ((msg->msg_id != 7) || msg->error || (msg->nbytes != sizeof(*cmd))) {
+		return -EPROTO;
+	}
+	memcpy(cmd, msg, sizeof(*cmd));
+
+	return 0;
+}
+
+static int
+test_notices_wait_in_the_outbox(void)
+{
+	const uint32_t count = SERVER_OUTBOX_MSGS / 2 + 32;
+	struct notices_seen seen;
+	struct notices_cmd cmd;
+	struct upcie_ipc_conn conn;
+	int err;
+
+	if (conn_open(&conn)) {
+		return -1;
+	}
+	err = notices_ask(&conn, count, 0, &seen, &cmd);
+	if (err || (cmd.sent != count) || cmd.dropped || (seen.count != count) ||
+	    seen.out_of_order) {
+		printf("# FAILED: err(%d) sent(%u) dropped(%u) seen(%u) out_of_order(%u)\n", err,
+		       cmd.sent, cmd.dropped, seen.count, seen.out_of_order);
+		return -1;
+	}
+
+	upcie_ipc_conn_close(&conn);
+	return 0;
+}
+
+static int
+test_droppable_notices_are_dropped(void)
+{
+	const uint32_t count = SERVER_OUTBOX_MSGS;
+	struct notices_seen seen;
+	struct notices_cmd cmd;
+	struct upcie_ipc_conn conn;
+	int err;
+
+	if (conn_open(&conn)) {
+		return -1;
+	}
+	err = notices_ask(&conn, count, 8, &seen, &cmd);
+	if (err || !cmd.dropped || (cmd.sent + cmd.dropped != count) || (seen.count != cmd.sent) ||
+	    seen.out_of_order) {
+		printf("# FAILED: err(%d) sent(%u) dropped(%u) seen(%u) out_of_order(%u)\n", err,
+		       cmd.sent, cmd.dropped, seen.count, seen.out_of_order);
+		return -1;
+	}
+
+	upcie_ipc_conn_close(&conn);
+	return 0;
+}
+
+static int
+test_a_full_outbox_ends_the_connection(void)
+{
+	const uint32_t count = SERVER_OUTBOX_MSGS * 4;
+	struct upcie_ipc_conn conn, other;
+	struct notices_seen seen;
+	struct notices_cmd cmd;
+	int err;
+
+	if (conn_open(&conn)) {
+		return -1;
+	}
+	err = notices_ask(&conn, count, 0, &seen, &cmd);
+	upcie_ipc_conn_close(&conn);
+	if (!err || (seen.count >= count) || seen.out_of_order) {
+		printf("# FAILED: err(%d) seen(%u) out_of_order(%u)\n", err, seen.count,
+		       seen.out_of_order);
+		return -1;
+	}
+	if (conn_open(&other)) {
+		printf("# FAILED: the server stopped serving others\n");
+		return -1;
+	}
+
+	upcie_ipc_conn_close(&other);
+	return 0;
+}
+
+static int
+test_a_held_connection_is_not_read(void)
+{
+	uint8_t cmd[sizeof(struct upcie_ipc_hdr) + 1] = {0};
+	uint64_t reply[64];
+	struct upcie_ipc_hdr *msg = (void *)cmd;
+	struct upcie_ipc_conn held, other;
+	struct pollfd pfd;
+	uint32_t nfds = 0;
+	int err, fds[UPCIE_IPC_FDS_MAX];
+
+	if (conn_open(&held) || conn_open(&other)) {
+		return -1;
+	}
+	msg->op = UPCIE_IPC_OP_DOMAIN;
+	msg->nbytes = sizeof(cmd);
+	cmd[sizeof(*msg)] = DOMAIN_HOLD;
+	err = upcie_ipc_conn_request(&held, msg, sizeof(cmd), NULL, 0, NULL, NULL);
+	if (err) {
+		printf("# FAILED: hold; err(%d)\n", err);
+		return -1;
+	}
+
+	msg->op = UPCIE_IPC_OP_DOMAIN;
+	msg->nbytes = sizeof(cmd);
+	msg->msg_id = 77;
+	msg->flags = UPCIE_IPC_HDR_TYPE_COMMAND;
+	msg->nfds = 0;
+	cmd[sizeof(*msg)] = 'e';
+	err = upcie_ipc_send(held.sock, msg, NULL, 0);
+	pfd = (struct pollfd){.fd = held.sock, .events = POLLIN};
+	if (err || (poll(&pfd, 1, 200) != 0)) {
+		printf("# FAILED: a held connection was answered; err(%d)\n", err);
+		return -1;
+	}
+
+	msg->nbytes = sizeof(cmd);
+	cmd[sizeof(*msg)] = DOMAIN_UNHOLD;
+	err = upcie_ipc_conn_request(&other, msg, sizeof(cmd), NULL, 0, NULL, NULL);
+	if (err) {
+		printf("# FAILED: unhold; err(%d)\n", err);
+		return -1;
+	}
+	err = upcie_ipc_recv(held.sock, (void *)reply, sizeof(reply), fds, &nfds, 0);
+	if (err || (((struct upcie_ipc_hdr *)reply)->msg_id != 77)) {
+		printf("# FAILED: no answer once let go; err(%d)\n", err);
+		return -1;
+	}
+
+	upcie_ipc_conn_close(&held);
+	upcie_ipc_conn_close(&other);
+	return 0;
+}
+
+/**
+ * Messages numbered from 0 go to an outbox over a socketpair until the socket
+ * is full; then, with room in the socket for one, the next must queue behind
+ * them rather than go first
+ */
+static int
+test_outbox_keeps_the_order(void)
+{
+	static struct upcie_server srv;
+	struct upcie_server_conn conn = {0};
+	uint64_t buf[NOTICE_NBYTES / 8] = {0};
+	struct upcie_ipc_hdr *msg = (void *)buf;
+	int fds[UPCIE_IPC_FDS_MAX], sv[2];
+	uint32_t nfds = 0, sent = 0, next = 0;
+	int err, rc = 0;
+
+	if (upcie_server_init(&srv) ||
+	    socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv)) {
+		return -1;
+	}
+	conn.sock = sv[0];
+	msg->op = UPCIE_IPC_OP_DOMAIN;
+	msg->nbytes = NOTICE_NBYTES;
+
+	while (!conn.out_head) {
+		buf[sizeof(*msg) / 8] = sent++;
+		err = upcie_server_out_send(&srv, &conn, msg, NULL, 0);
+		if (err) {
+			printf("# FAILED: filling the socket; err(%d)\n", err);
+			return -1;
+		}
+	}
+	err = upcie_ipc_recv(sv[1], msg, sizeof(buf), fds, &nfds, MSG_DONTWAIT);
+	if (err || (buf[sizeof(*msg) / 8] != next++)) {
+		printf("# FAILED: the first message; err(%d)\n", err);
+		return -1;
+	}
+	msg->nbytes = NOTICE_NBYTES;
+	buf[sizeof(*msg) / 8] = sent++;
+	err = upcie_server_out_send(&srv, &conn, msg, NULL, 0);
+	if (err || (conn.nout != 2)) {
+		printf("# FAILED: with room in the socket; err(%d) nout(%u)\n", err, conn.nout);
+		return -1;
+	}
+
+	while (next < sent) {
+		err = upcie_server_out_flush(&conn);
+		if (!err) {
+			err = upcie_ipc_recv(sv[1], msg, sizeof(buf), fds, &nfds, MSG_DONTWAIT);
+		}
+		if (err || (buf[sizeof(*msg) / 8] != next)) {
+			printf("# FAILED: message %u; err(%d) got(%" PRIu64 ")\n", next, err,
+			       buf[sizeof(*msg) / 8]);
+			rc = -1;
+			break;
+		}
+		next += 1;
+	}
+
+	upcie_server_out_free(&conn);
+	close(sv[0]);
+	close(sv[1]);
+	upcie_server_term(&srv);
+	return rc;
+}
+
+/**
+ * Fill the socket of conn with numbered messages
+ *
+ * @return How many the socket took, or -1
+ */
+static int
+outbox_fill(struct upcie_server_conn *conn, uint64_t *buf)
+{
+	struct upcie_ipc_hdr *msg = (void *)buf;
+	int sent = 0;
+
+	msg->op = UPCIE_IPC_OP_DOMAIN;
+	msg->nbytes = NOTICE_NBYTES;
+	for (;;) {
+		buf[sizeof(*msg) / 8] = sent;
+		if (upcie_ipc_send(conn->sock, msg, NULL, MSG_DONTWAIT)) {
+			break;
+		}
+		sent += 1;
+	}
+
+	return (errno == EAGAIN) && sent ? sent : -1;
+}
+
+/**
+ * With the socket full, a message queues while the outbox holds fewer than
+ * drop_at, and one that would take the outbox past outbox_max_nbytes fails
+ * with -ENOBUFS
+ */
+static int
+test_outbox_limits(void)
+{
+	static struct upcie_server srv;
+	struct upcie_server_conn conn = {0};
+	uint64_t buf[NOTICE_NBYTES / 8] = {0};
+	struct upcie_ipc_hdr *msg = (void *)buf;
+	int sv[2], err, rc = -1;
+
+	if (upcie_server_init(&srv) ||
+	    socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv)) {
+		return -1;
+	}
+	srv.outbox_max_nbytes = 6 * NOTICE_NBYTES;
+	conn.sock = sv[0];
+	if (outbox_fill(&conn, buf) < 0) {
+		printf("# FAILED: filling the socket\n");
+		goto out;
+	}
+
+	for (int i = 0; i < 4; ++i) {
+		err = upcie_server_out_send(&srv, &conn, msg, NULL, 4);
+		if (err) {
+			printf("# FAILED: droppable %d below drop_at; err(%d)\n", i, err);
+			goto out;
+		}
+	}
+	err = upcie_server_out_send(&srv, &conn, msg, NULL, 4);
+	if ((err != -EAGAIN) || (conn.nout != 4)) {
+		printf("# FAILED: droppable at drop_at; err(%d) nout(%u)\n", err, conn.nout);
+		goto out;
+	}
+	for (int i = 0; i < 2; ++i) {
+		err = upcie_server_out_send(&srv, &conn, msg, NULL, 0);
+		if (err) {
+			printf("# FAILED: within outbox_max_nbytes; err(%d)\n", err);
+			goto out;
+		}
+	}
+	err = upcie_server_out_send(&srv, &conn, msg, NULL, 0);
+	if ((err != -ENOBUFS) || (conn.nout != 6) || (conn.out_nbytes != 6 * NOTICE_NBYTES)) {
+		printf("# FAILED: past outbox_max_nbytes; err(%d) nout(%u) out_nbytes(%" PRIu64
+		       ")\n",
+		       err, conn.nout, conn.out_nbytes);
+		goto out;
+	}
+	upcie_server_out_pop(&conn);
+	if (conn.out_nbytes != 5 * NOTICE_NBYTES) {
+		printf("# FAILED: out_nbytes(%" PRIu64 ") after a pop\n", conn.out_nbytes);
+		goto out;
+	}
+	rc = 0;
+
+out:
+	upcie_server_out_free(&conn);
+	close(sv[0]);
+	close(sv[1]);
+	upcie_server_term(&srv);
+	return rc;
+}
+
+static int g_drained;
+
+static void
+count_drained(void *UPCIE_UNUSED(arg), struct upcie_server_conn *UPCIE_UNUSED(conn))
+{
+	g_drained += 1;
+}
+
+/**
+ * A connection the server holds gets its outbox sent on POLLOUT, and the
+ * domain hears once, when the last message has gone
+ */
+static int
+test_drained_is_called_once_empty(void)
+{
+	static struct upcie_server srv;
+	uint64_t buf[NOTICE_NBYTES / 8] = {0};
+	struct upcie_ipc_hdr *msg = (void *)buf;
+	struct upcie_server_conn *conn = NULL;
+	int fds[UPCIE_IPC_FDS_MAX], sv[2];
+	uint32_t nfds = 0, nmsgs = 0;
+	uint64_t nbytes = 0;
+	int err, steps = 0, rc = -1;
+
+	if (upcie_server_init(&srv) ||
+	    socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv)) {
+		return -1;
+	}
+	srv.domain.drained = count_drained;
+	g_drained = 0;
+	if (upcie_server_adopt(&srv, sv[0])) {
+		printf("# FAILED: adopt\n");
+		return -1;
+	}
+	for (int i = 0; i < UPCIE_SERVER_CONNS_MAX; ++i) {
+		if (srv.conns[i].sock == sv[0]) {
+			conn = &srv.conns[i];
+		}
+	}
+	if (!conn) {
+		goto out;
+	}
+	// As the VERSION handshake would agree
+	conn->msg_nbytes_max = NOTICE_NBYTES;
+	if (outbox_fill(conn, buf) < 0) {
+		printf("# FAILED: filling the socket\n");
+		goto out;
+	}
+	for (int i = 0; i < 3; ++i) {
+		msg->nbytes = NOTICE_NBYTES;
+		err = upcie_server_notice(&srv, conn, msg, 0);
+		if (err) {
+			printf("# FAILED: notice; err(%d)\n", err);
+			goto out;
+		}
+	}
+	if (upcie_server_outbox(&srv, conn, &nmsgs, &nbytes) || (nmsgs != 3) ||
+	    (nbytes != 3 * NOTICE_NBYTES)) {
+		printf("# FAILED: outbox nmsgs(%u) nbytes(%" PRIu64 ")\n", nmsgs, nbytes);
+		goto out;
+	}
+
+	while (!upcie_ipc_recv(sv[1], msg, sizeof(buf), fds, &nfds, MSG_DONTWAIT)) {
+		if (conn->out_head) {
+			if (upcie_server_step(&srv, sv[0], POLLOUT)) {
+				printf("# FAILED: step\n");
+				goto out;
+			}
+			steps += 1;
+			if (conn->out_head && g_drained) {
+				printf("# FAILED: drained while %u wait\n", conn->nout);
+				goto out;
+			}
+		}
+	}
+	if (!steps || conn->out_head || (g_drained != 1)) {
+		printf("# FAILED: steps(%d) nout(%u) drained(%d)\n", steps, conn->nout, g_drained);
+		goto out;
+	}
+	rc = 0;
+
+out:
+	close(sv[1]);
+	upcie_server_term(&srv);
+	return rc;
+}
+
 int
 main(void)
 {
@@ -1402,6 +1894,13 @@ main(void)
 		{"heap_memory_belongs_to_its_client", test_heap_memory_belongs_to_its_client},
 		{"region_needs_attach", test_region_needs_attach},
 		{"device_info_carries_capabilities", test_device_info_carries_capabilities},
+		{"notices_wait_in_the_outbox", test_notices_wait_in_the_outbox},
+		{"droppable_notices_are_dropped", test_droppable_notices_are_dropped},
+		{"a_full_outbox_ends_the_connection", test_a_full_outbox_ends_the_connection},
+		{"a_held_connection_is_not_read", test_a_held_connection_is_not_read},
+		{"outbox_keeps_the_order", test_outbox_keeps_the_order},
+		{"outbox_limits", test_outbox_limits},
+		{"drained_is_called_once_empty", test_drained_is_called_once_empty},
 		{"reset_waits_for_the_only_user", test_reset_waits_for_the_only_user},
 		{"dma_maps_go_with_their_client", test_dma_maps_go_with_their_client},
 		{"reported_mappings_are_not_unmapped", test_reported_mappings_are_not_unmapped},

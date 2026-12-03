@@ -171,6 +171,18 @@ upcie_server_notify(int sock, struct upcie_ipc_hdr *msg)
 #define UPCIE_SERVER_CONNS_MAX 64  ///< Connections a server holds at once, observers included
 #define UPCIE_SERVER_DEVS_MAX 64   ///< Devices a server serves, a bit each in a client's devs
 #define UPCIE_SERVER_MAPS_MAX 1024 ///< Mappings and heap allocations, of all clients
+#define UPCIE_SERVER_OUTBOX_NBYTES (64ULL << 20) ///< Default outbox_max_nbytes
+#define UPCIE_SERVER_OUTBOX_READ_MAX 64          ///< Default outbox_read_max
+
+/**
+ * A message the client's socket could not take yet, in a connection's outbox
+ */
+struct upcie_server_out {
+	struct upcie_server_out *next;
+	uint32_t nfds;              ///< Descriptors in fds, the base's duplicates
+	int fds[UPCIE_IPC_FDS_MAX]; ///< Closed once the message is sent or dropped
+	uint64_t msg[];             ///< The message, msg->nbytes long
+};
 
 /**
  * What a server makes of a connecting peer
@@ -198,7 +210,11 @@ struct upcie_server_conn {
 	void *domain; ///< The domain's state for the connection; the base does not touch it
 	int owed;     ///< A callback returned -EINPROGRESS, and the domain owes the answer
 	int closing;  ///< The owed answer is the end of a release
-	struct upcie_ipc_hdr owed_cmd; ///< The header of the command owed an answer
+	struct upcie_ipc_hdr owed_cmd;     ///< The header of the command owed an answer
+	struct upcie_server_out *out_head; ///< The outbox, oldest first; NULL when empty
+	struct upcie_server_out *out_tail; ///< Its newest
+	uint32_t nout;                     ///< Messages in it
+	uint64_t out_nbytes;               ///< Their bytes
 };
 
 /**
@@ -289,6 +305,20 @@ struct upcie_server_domain {
 	int (*status)(void *arg, void *buf, size_t nbytes);
 
 	/**
+	 * Whether the base reads conn's next command; NULL reads every
+	 * connection. Asked at each upcie_server_pollfds(); a domain that
+	 * makes a connection readable from another thread calls
+	 * upcie_server_wake() after
+	 */
+	int (*readable)(void *arg, struct upcie_server_conn *conn);
+
+	/**
+	 * Called when conn's outbox has emptied into its socket, so the domain
+	 * can send what it held back with upcie_server_notice(); NULL for none
+	 */
+	void (*drained)(void *arg, struct upcie_server_conn *conn);
+
+	/**
 	 * Answer conn for a device in UPCIE_IPC_OP_DEVICE_GET_INFO: update what
 	 * changes in props, as mem_free_nbytes, and write the domain's
 	 * capability at cap, nbytes of room, setting its version and its
@@ -307,8 +337,11 @@ struct upcie_server_domain {
  * The base has no thread and no loop. A server polls the descriptors
  * upcie_server_pollfds() gives and calls upcie_server_step() with each that
  * is ready. It answers each command before it reads the next and never waits
- * for a client: a reply that the client's socket cannot take ends the
- * connection.
+ * for a client. A reply or a notice that the client's socket cannot take
+ * waits in the connection's outbox and goes out in order once the socket
+ * takes it. The base stops reading a connection whose outbox holds
+ * outbox_read_max messages, and ends one whose outbox would hold more than
+ * outbox_max_nbytes.
  *
  * The server sets ndevs and devs, the address space in aspace, aspace_fd,
  * heap, heap_desc_offset, ops, domain and admit, after
@@ -317,14 +350,16 @@ struct upcie_server_domain {
  * from the thread that steps.
  */
 struct upcie_server {
-	int sock;                ///< The listening socket, -1 when there is none
-	char path[108];          ///< Where it listens
-	uint32_t msg_nbytes_max; ///< The longest message the server accepts, at most
-				 ///< UPCIE_IPC_MSG_NBYTES_MAX
-	uint32_t fds_max;        ///< The most descriptors per message it accepts, at most
-				 ///< UPCIE_IPC_FDS_MAX
-	uint64_t pgsizes;        ///< The IOMMU page sizes, a bit per size, 0 without one
-	uint64_t started_s;      ///< When upcie_server_init() ran
+	int sock;                   ///< The listening socket, -1 when there is none
+	char path[108];             ///< Where it listens
+	uint32_t msg_nbytes_max;    ///< The longest message the server accepts, at most
+				    ///< UPCIE_IPC_MSG_NBYTES_MAX
+	uint32_t fds_max;           ///< The most descriptors per message it accepts, at most
+				    ///< UPCIE_IPC_FDS_MAX
+	uint64_t pgsizes;           ///< The IOMMU page sizes, a bit per size, 0 without one
+	uint64_t outbox_max_nbytes; ///< Bytes a connection's outbox holds at most
+	uint32_t outbox_read_max;   ///< Messages in an outbox that stop reading the connection
+	uint64_t started_s;         ///< When upcie_server_init() ran
 	uint32_t client_id_next;
 
 	struct upcie_server_dev devs[UPCIE_SERVER_DEVS_MAX];
@@ -388,6 +423,8 @@ upcie_server_init(struct upcie_server *srv)
 	srv->aspace_fd = -1;
 	srv->msg_nbytes_max = UPCIE_IPC_MSG_NBYTES_MAX;
 	srv->fds_max = UPCIE_IPC_FDS_MAX;
+	srv->outbox_max_nbytes = UPCIE_SERVER_OUTBOX_NBYTES;
+	srv->outbox_read_max = UPCIE_SERVER_OUTBOX_READ_MAX;
 	srv->started_s = (uint64_t)time(NULL);
 	srv->client_id_next = 1;
 	srv->aspace.kind = UPCIE_IPC_ASPACE_KIND_NONE;
@@ -402,10 +439,128 @@ upcie_server_init(struct upcie_server *srv)
 	return 0;
 }
 
+/**
+ * Wake the thread that polls, so that it asks upcie_server_pollfds() again
+ */
 static inline void
 upcie_server_wake(struct upcie_server *srv)
 {
 	ssize_t UPCIE_UNUSED(rc) = write(srv->wake[1], "", 1);
+}
+
+static inline void
+upcie_server_out_pop(struct upcie_server_conn *conn)
+{
+	struct upcie_server_out *out = conn->out_head;
+
+	conn->out_head = out->next;
+	if (!conn->out_head) {
+		conn->out_tail = NULL;
+	}
+	conn->nout -= 1;
+	conn->out_nbytes -= ((struct upcie_ipc_hdr *)out->msg)->nbytes;
+	upcie_ipc_fds_close(out->fds, &out->nfds);
+	free(out);
+}
+
+/**
+ * Drop what a connection's outbox holds
+ */
+static inline void
+upcie_server_out_free(struct upcie_server_conn *conn)
+{
+	while (conn->out_head) {
+		upcie_server_out_pop(conn);
+	}
+}
+
+/**
+ * Send what a connection's outbox holds, in order, until its socket takes no
+ * more
+ *
+ * @return 0 when the socket took all of it or is full, negative errno when
+ *         sending failed
+ */
+static inline int
+upcie_server_out_flush(struct upcie_server_conn *conn)
+{
+	while (conn->out_head) {
+		struct upcie_server_out *out = conn->out_head;
+		int err;
+
+		err = upcie_ipc_send(conn->sock, (void *)out->msg, out->nfds ? out->fds : NULL,
+				     MSG_DONTWAIT);
+		if (err == -EAGAIN) {
+			return 0;
+		}
+		if (err) {
+			return err;
+		}
+		upcie_server_out_pop(conn);
+	}
+
+	return 0;
+}
+
+/**
+ * Send a message to a connection, after what its outbox holds
+ *
+ * What the socket cannot take now goes to the outbox, with duplicates of the
+ * descriptors, so the caller keeps fds either way.
+ *
+ * @param drop_at Drop the message rather than queue it when the outbox holds
+ *                this many messages; 0 never drops
+ *
+ * @return 0 when sent or queued, -EAGAIN when dropped, -ENOBUFS when the
+ *         outbox would hold more than outbox_max_nbytes, negative errno when
+ *         sending failed
+ */
+static inline int
+upcie_server_out_send(struct upcie_server *srv, struct upcie_server_conn *conn,
+		      const struct upcie_ipc_hdr *msg, const int *fds, uint32_t drop_at)
+{
+	struct upcie_server_out *out;
+	int err;
+
+	if (!conn->out_head) {
+		err = upcie_ipc_send(conn->sock, msg, fds, MSG_DONTWAIT);
+		if (err != -EAGAIN) {
+			return err;
+		}
+	}
+	if (drop_at && (conn->nout >= drop_at)) {
+		return -EAGAIN;
+	}
+	if (conn->out_nbytes + msg->nbytes > srv->outbox_max_nbytes) {
+		return -ENOBUFS;
+	}
+
+	out = calloc(1, sizeof(*out) + msg->nbytes);
+	if (!out) {
+		return -ENOMEM;
+	}
+	memcpy(out->msg, msg, msg->nbytes);
+	for (uint32_t i = 0; i < msg->nfds; ++i) {
+		out->fds[i] = fcntl(fds[i], F_DUPFD_CLOEXEC, 0);
+		if (out->fds[i] < 0) {
+			err = -errno;
+			upcie_ipc_fds_close(out->fds, &out->nfds);
+			free(out);
+			return err;
+		}
+		out->nfds += 1;
+	}
+
+	if (conn->out_tail) {
+		conn->out_tail->next = out;
+	} else {
+		conn->out_head = out;
+	}
+	conn->out_tail = out;
+	conn->nout += 1;
+	conn->out_nbytes += msg->nbytes;
+
+	return 0;
 }
 
 static inline struct upcie_server_map *
@@ -491,6 +646,7 @@ upcie_server_release_finish(struct upcie_server *srv, struct upcie_server_conn *
 		map->used = 0;
 	}
 
+	upcie_server_out_free(conn);
 	close(conn->sock);
 	conn->sock = -1;
 	conn->domain = NULL;
@@ -664,8 +820,13 @@ upcie_server_term(struct upcie_server *srv)
 }
 
 /**
- * Fill the descriptors to poll: the wake pipe, the listening socket, and
- * every connection that is not owed an answer
+ * Fill the descriptors to poll: the wake pipe, the listening socket, and the
+ * connections
+ *
+ * A connection is polled for POLLOUT while its outbox holds messages, and for
+ * POLLIN unless it is owed an answer, its outbox holds outbox_read_max
+ * messages, or the domain's readable says not to. One owed an answer with an
+ * empty outbox is left out.
  *
  * @return How many were filled, at most max
  */
@@ -682,9 +843,25 @@ upcie_server_pollfds(struct upcie_server *srv, struct pollfd *fds, int max)
 		fds[n++] = (struct pollfd){.fd = srv->sock, .events = POLLIN};
 	}
 	for (int i = 0; (i < UPCIE_SERVER_CONNS_MAX) && (n < max); ++i) {
-		if ((srv->conns[i].sock >= 0) && !srv->conns[i].owed) {
-			fds[n++] = (struct pollfd){.fd = srv->conns[i].sock, .events = POLLIN};
+		struct upcie_server_conn *conn = &srv->conns[i];
+		short events = 0;
+
+		if (conn->sock < 0) {
+			continue;
 		}
+		if (conn->out_head) {
+			events |= POLLOUT;
+		}
+		if (!conn->owed && (conn->nout < srv->outbox_read_max) &&
+		    (!srv->domain.readable || srv->domain.readable(srv->domain.arg, conn))) {
+			events |= POLLIN;
+		}
+		// An owed connection reports a hang-up without asking, and until its
+		// answer nothing can end it
+		if (conn->owed && !events) {
+			continue;
+		}
+		fds[n++] = (struct pollfd){.fd = conn->sock, .events = events};
 	}
 	pthread_mutex_unlock(&srv->lock);
 
@@ -1159,8 +1336,27 @@ upcie_server_step_locked(struct upcie_server *srv, int fd, short revents)
 	if (!conn) {
 		return -ENOENT;
 	}
+	if (revents & POLLOUT) {
+		int queued = (conn->out_head != NULL);
+
+		if (upcie_server_out_flush(conn)) {
+			revents |= POLLERR;
+			revents &= ~POLLIN;
+		} else if (queued && !conn->out_head && srv->domain.drained) {
+			srv->domain.drained(srv->domain.arg, conn);
+		}
+	}
+	if ((revents & (POLLERR | POLLHUP | POLLNVAL)) && !(revents & POLLIN)) {
+		// Nothing more reaches the client; an owed connection ends with its answer
+		if (conn->owed) {
+			upcie_server_out_free(conn);
+			shutdown(conn->sock, SHUT_RDWR);
+		} else {
+			upcie_server_release(srv, conn);
+		}
+		return 0;
+	}
 	if (!(revents & POLLIN)) {
-		upcie_server_release(srv, conn);
 		return 0;
 	}
 
@@ -1239,7 +1435,7 @@ upcie_server_step_locked(struct upcie_server *srv, int fd, short revents)
 
 send:
 	msg->nfds = reply_nfds;
-	err = upcie_ipc_send(conn->sock, msg, reply_nfds ? reply_fds : NULL, MSG_DONTWAIT);
+	err = upcie_server_out_send(srv, conn, msg, reply_fds, 0);
 	if (err || close_after) {
 		upcie_server_release(srv, conn);
 	}
@@ -1281,8 +1477,8 @@ upcie_server_step(struct upcie_server *srv, int fd, short revents)
  * Send the answer a callback owed with -EINPROGRESS
  *
  * May be called from any thread, but not from inside a callback, which returns
- * its answer instead. A reply the client's socket cannot take ends the
- * connection.
+ * its answer instead. A reply the client's socket cannot take waits in the
+ * connection's outbox.
  *
  * @param srv The server
  * @param conn The connection the answer is owed to
@@ -1322,7 +1518,7 @@ upcie_server_send(struct upcie_server *srv, struct upcie_server_conn *conn,
 	}
 	reply->nfds = nfds;
 
-	err = upcie_ipc_send(conn->sock, reply, nfds ? fds : NULL, MSG_DONTWAIT);
+	err = upcie_server_out_send(srv, conn, reply, fds, 0);
 	if (err) {
 		shutdown(conn->sock, SHUT_RDWR);
 	}
@@ -1370,7 +1566,7 @@ upcie_server_done(struct upcie_server *srv, struct upcie_server_conn *conn, int 
 		} else {
 			upcie_server_reply_init(&reply, &conn->owed_cmd, sizeof(reply));
 		}
-		rc = upcie_ipc_send(conn->sock, &reply, NULL, MSG_DONTWAIT);
+		rc = upcie_server_out_send(srv, conn, &reply, NULL, 0);
 		if (rc) {
 			shutdown(conn->sock, SHUT_RDWR);
 		}
@@ -1380,6 +1576,91 @@ upcie_server_done(struct upcie_server *srv, struct upcie_server_conn *conn, int 
 	pthread_mutex_unlock(&srv->lock);
 
 	return rc;
+}
+
+/**
+ * Send a connection a notice, a command of the server's that wants no reply
+ *
+ * The notice goes out after what the connection's outbox holds. May be called
+ * from any thread, and from inside a callback, as before the reply to the
+ * command it answers. conn must be one whose release the domain has not seen.
+ *
+ * @param srv The server
+ * @param conn The connection
+ * @param msg The notice; its op, msg_id and nbytes are kept, and its flags
+ *            become UPCIE_IPC_HDR_TYPE_COMMAND with UPCIE_IPC_HDR_FLAG_NO_REPLY
+ * @param drop_at Drop the notice rather than queue it when the outbox holds
+ *                this many messages, for a notice the domain may drop; 0
+ *                never drops
+ *
+ * @return 0 when sent or queued, -EAGAIN when the notice was dropped,
+ *         -EMSGSIZE when it is longer than agreed, -ENOTCONN when conn has
+ *         ended, -ENOBUFS when the outbox would hold more than
+ *         outbox_max_nbytes, which ends the connection, negative errno when
+ *         sending failed, which ends it too
+ */
+static inline int
+upcie_server_notice(struct upcie_server *srv, struct upcie_server_conn *conn,
+		    struct upcie_ipc_hdr *msg, uint32_t drop_at)
+{
+	int locked, err;
+
+	// Error-checking, so a callback, which holds the lock, gets EDEADLK
+	locked = pthread_mutex_lock(&srv->lock);
+	if (locked && (locked != EDEADLK)) {
+		return -locked;
+	}
+
+	msg->flags = UPCIE_IPC_HDR_TYPE_COMMAND | UPCIE_IPC_HDR_FLAG_NO_REPLY;
+	msg->error = 0;
+	msg->nfds = 0;
+	if ((conn->sock < 0) || conn->closing) {
+		err = -ENOTCONN;
+	} else if ((msg->nbytes < sizeof(*msg)) || (msg->nbytes > conn->msg_nbytes_max)) {
+		err = -EMSGSIZE;
+	} else {
+		err = upcie_server_out_send(srv, conn, msg, NULL, drop_at);
+		if (err && (err != -EAGAIN)) {
+			shutdown(conn->sock, SHUT_RDWR);
+		}
+		upcie_server_wake(srv);
+	}
+
+	if (!locked) {
+		pthread_mutex_unlock(&srv->lock);
+	}
+
+	return err;
+}
+
+/**
+ * How much waits in a connection's outbox
+ *
+ * May be called from any thread, and from inside a callback.
+ *
+ * @param srv The server
+ * @param conn The connection
+ * @param nmsgs Set to the messages waiting
+ * @param nbytes Set to their bytes
+ *
+ * @return 0 on success, negative errno when the lock fails
+ */
+static inline int
+upcie_server_outbox(struct upcie_server *srv, struct upcie_server_conn *conn, uint32_t *nmsgs,
+		    uint64_t *nbytes)
+{
+	int locked = pthread_mutex_lock(&srv->lock);
+
+	if (locked && (locked != EDEADLK)) {
+		return -locked;
+	}
+	*nmsgs = conn->nout;
+	*nbytes = conn->out_nbytes;
+	if (!locked) {
+		pthread_mutex_unlock(&srv->lock);
+	}
+
+	return 0;
 }
 
 /**
