@@ -172,6 +172,15 @@ registrations when the client disconnects or dies.
 `dmamem_from_memfd_at()` and `dmamem_from_vaddr()`, which the second way
 needs, are on the branch `pci-dmamem`.
 
+The client's half is `upcie_ipc_mem.h`, so xNVMe, oXIO and urdma do not each
+write it. It attaches to a device, maps the heap, chooses between the two ways
+for each registration, and puts the heap's translation and every
+registration's into the registry of one dmamem. A command then translates any
+buffer with one table load, wherever its memory came from, and memory is
+mapped once however many registrations fall inside it. What stays in a client
+is its own API: xNVMe's `xnvme_buf_register()`, its reference counts per
+address and its alignment rules.
+
 ## 3. The protocol
 
 `include/upcie/upcie_ipc.h` (prefix `upcie_ipc_`) defines the protocol
@@ -672,8 +681,9 @@ different xNVMe releases work together until then.
    in uPCIe's CI without a device. The base and its test exist.
    `upcie servers` is added, and tested
    against that server. The second program of the tutorial is added.
-10. xNVMe: HOMI rebuilt on the base. The registry is written, and the socket
-    moves to `/run/upcie/`.
+10. xNVMe: HOMI rebuilt on the base, and its client registers memory through
+    `upcie_ipc_mem.h`. The registry is written, and the socket moves to
+    `/run/upcie/`.
 11. xNVMe and uPCIe: HOMI stops serving `nvme_cplane.h`, and uPCIe removes
     it and its tests.
 12. urdma: the ionic driver on `vfio-pci`, in one process, on the
