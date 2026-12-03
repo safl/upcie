@@ -79,6 +79,7 @@ bench_rr(void)
 	waitpid(pid, NULL, 0);
 	printf("socket request/reply, 1 outstanding: %.0f per s, %.2f us each\n", N_RR / t,
 	       t / N_RR * 1e6);
+	printf("json: {\"bench\": \"socket_request_reply\", \"rate\": %.0f}\n", N_RR / t);
 	close(sv[0]);
 	close(sv[1]);
 }
@@ -116,6 +117,8 @@ bench_post(int batch)
 	t = now_s() - t;
 	waitpid(pid, NULL, 0);
 	printf("socket posts, %d requests per message: %.0f requests per s\n", batch, N_POST / t);
+	printf("json: {\"bench\": \"socket_posts\", \"batch\": %d, \"rate\": %.0f}\n", batch,
+	       N_POST / t);
 	close(sv[0]);
 	close(sv[1]);
 }
@@ -190,6 +193,7 @@ bench_ring(void)
 	waitpid(pid, NULL, 0);
 	printf("shared-memory rings, polled, request and completion: %.0f requests per s\n",
 	       N_RING / t);
+	printf("json: {\"bench\": \"rings\", \"rate\": %.0f}\n", N_RING / t);
 }
 
 int

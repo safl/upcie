@@ -352,6 +352,9 @@ time_mediate(void)
 		sink_out = sink;
 		printf("mediate() alone, %u KiB: %.1f ns per request\n", sizes[s] / 1024,
 		       t / n * 1e9);
+		printf("json: {\"bench\": \"mediate_alone\", \"io_nbytes\": %u, "
+		       "\"ns_per_request\": %.2f}\n",
+		       sizes[s], t / n * 1e9);
 	}
 }
 
@@ -373,10 +376,17 @@ main(int argc, char **argv)
 		printf("%d client(s), forward without checks, 4 KiB: %.1f M per s, server busy "
 		       "%.0f%%\n",
 		       nc, rate / 1e6, *busy * 100);
+		printf("json: {\"bench\": \"standin\", \"mode\": \"forward\", \"nclients\": %d, "
+		       "\"io_nbytes\": 4096, \"rate\": %.0f, \"server_busy\": %.3f}\n",
+		       nc, rate, *busy);
 		for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
 			rate = run(nc, MEDIATE, per_client, sizes[i], busy);
 			printf("%d client(s), mediate, %u KiB: %.1f M per s, server busy %.0f%%\n",
 			       nc, sizes[i] / 1024, rate / 1e6, *busy * 100);
+			printf("json: {\"bench\": \"standin\", \"mode\": \"mediate\", "
+			       "\"nclients\": %d, \"io_nbytes\": %u, \"rate\": %.0f, "
+			       "\"server_busy\": %.3f}\n",
+			       nc, sizes[i], rate, *busy);
 		}
 	}
 	return 0;
