@@ -26,8 +26,8 @@
 #define SERVER_HEAP_PHYS 0x100000000ULL
 #define SERVER_MEMFD_IOVA 0x200000000ULL
 #define SERVER_DMABUF_PHYS 0x300000000ULL
-// Application memory on x86_64 in the layouts of ASan and TSan as well
-#define SERVER_HEAP_VA 0x7e8000000000ULL
+// Application memory in the layouts of ASan and TSan too, below where mmap() places memory
+#define SERVER_HEAP_VA 0x40000000ULL
 #define SERVER_REFUSE_NBYTES (1024 * 1024)
 #define SERVER_SHORT_DESC_NPAGES 3
 #define DOMAIN_QUIT 'Q'
