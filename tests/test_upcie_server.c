@@ -407,8 +407,10 @@ serve(void)
 	dev->props.class_code = 0x010802;
 	dev->props.revision = 2;
 	snprintf(dev->props.name, sizeof(dev->props.name), "upcie test device");
-	snprintf(dev->props.driver, sizeof(dev->props.driver), "upcie-test");
-	snprintf(dev->props.firmware, sizeof(dev->props.firmware), "1.0");
+	// Bytes after the string, and an array with no NUL, which the base pads and cuts
+	memset(dev->props.driver, 'G', sizeof(dev->props.driver));
+	memcpy(dev->props.driver, "upcie-test", sizeof("upcie-test"));
+	memset(dev->props.firmware, 'f', sizeof(dev->props.firmware));
 	dev->props.mem_nbytes = DEV_MEM_NBYTES;
 	dev->props.mem_granule_nbytes = DEV_MEM_GRANULE_NBYTES;
 	srv->ndevs = 1;
@@ -1454,7 +1456,10 @@ test_device_info_carries_capabilities(void)
 	if (!props || (props->vendor_id != 0x1234) || (props->device_id != 0x11e8) ||
 	    (props->class_code != 0x010802) || (props->revision != 2) ||
 	    (props->numa_node != -1) || strcmp(props->name, "upcie test device") ||
-	    strcmp(props->driver, "upcie-test") || strcmp(props->firmware, "1.0") ||
+	    strcmp(props->driver, "upcie-test") ||
+	    memchr(props->driver + sizeof("upcie-test"), 'G',
+		   sizeof(props->driver) - sizeof("upcie-test")) ||
+	    (strnlen(props->firmware, sizeof(props->firmware)) != sizeof(props->firmware) - 1) ||
 	    (props->mem_nbytes != DEV_MEM_NBYTES) ||
 	    (props->mem_granule_nbytes != DEV_MEM_GRANULE_NBYTES) ||
 	    (free_before - props->mem_free_nbytes != DEV_MAP_NBYTES)) {

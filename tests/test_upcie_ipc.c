@@ -34,6 +34,7 @@ enum serve_mode {
 	SERVE_CURRENT = 0,
 	SERVE_OBSERVER = 1,
 	SERVE_OTHER_VERSION = 2,
+	SERVE_LONG_DOMAIN = 3,
 };
 
 static int
@@ -224,7 +225,7 @@ serve(int sock, enum serve_mode mode)
 	struct upcie_ipc_map_report maps[SERVER_MAPS_MAX];
 	struct upcie_ipc_dma_map dma[SERVER_MAPS_MAX];
 	uint32_t agreed = UPCIE_IPC_MSG_NBYTES_BASE, agreed_fds = UPCIE_IPC_FDS_BASE;
-	int version_done = 0, nmaps = 0, ndma = 0;
+	int version_done = 0, nmaps = 0, ndma = 0, nattach = 0;
 	int bar0;
 
 	bar0 = memfd_create("upcie-test-bar0", MFD_CLOEXEC);
@@ -258,6 +259,9 @@ serve(int sock, enum serve_mode mode)
 				version, &agreed, &agreed_fds);
 			if (mode == SERVE_OTHER_VERSION) {
 				version->major = UPCIE_IPC_VERSION_MAJOR + 1;
+			}
+			if (mode == SERVE_LONG_DOMAIN) {
+				memset(version->domain_name, 'd', sizeof(version->domain_name));
 			}
 			version_done = !err;
 			close_after = (err == -EPROTONOSUPPORT);
@@ -302,6 +306,27 @@ serve(int sock, enum serve_mode mode)
 			case UPCIE_IPC_OP_DEVICE_RESET:
 				upcie_server_reply_init(msg, &req, sizeof(*msg));
 				break;
+
+			case UPCIE_IPC_OP_ATTACH: {
+				// A good reply, then one malformed field after another
+				struct upcie_ipc_attach *attach = (void *)buf;
+
+				memset((uint8_t *)attach + sizeof(*msg), 0,
+				       sizeof(*attach) - sizeof(*msg));
+				attach->aspace_kind = UPCIE_IPC_ASPACE_KIND_NONE;
+				attach->iova_policy = UPCIE_IPC_IOVA_POLICY_PHYS;
+				snprintf(attach->bdf, sizeof(attach->bdf), "0000:01:00.0");
+				if (nattach == 1) {
+					attach->aspace_kind = UPCIE_IPC_ASPACE_KIND_TYPE1 + 1;
+				} else if (nattach == 2) {
+					attach->iova_policy = 0;
+				} else if (nattach == 3) {
+					memset(attach->bdf, 'b', sizeof(attach->bdf));
+				}
+				nattach += 1;
+				upcie_server_reply_init(msg, &req, sizeof(*attach));
+				break;
+			}
 
 			case UPCIE_IPC_OP_DMA_MAP: {
 				struct upcie_ipc_dma_map *cmd = (void *)buf;
@@ -927,6 +952,124 @@ test_status_of_another_version(void)
 }
 
 static int
+test_unterminated_domain_name_is_refused(void)
+{
+	struct upcie_ipc_conn conn;
+	struct session s;
+	int err;
+
+	session_start(&s, SERVE_LONG_DOMAIN);
+	err = upcie_ipc_conn_open_sock(&conn, s.sock);
+	if (err != -EPROTO) {
+		printf("# FAILED: a domain name with no NUL; err(%d)\n", err);
+		return -1;
+	}
+
+	return session_end(&s);
+}
+
+static int
+test_attach_with_unknown_values_is_refused(void)
+{
+	const char *cases[] = {"a good reply", "an unknown aspace_kind", "an unknown iova_policy",
+			       "a bdf with no NUL"};
+	struct upcie_ipc_attach attach;
+	struct upcie_ipc_conn conn;
+	struct session s;
+	int heap_fd, aspace_fd;
+
+	if (session_open(&s, &conn, SERVE_CURRENT)) {
+		return -1;
+	}
+	for (int i = 0; i < 4; ++i) {
+		int err = upcie_ipc_conn_attach(&conn, 0, &attach, &heap_fd, &aspace_fd);
+
+		if (err != (i ? -EPROTO : 0)) {
+			printf("# FAILED: %s; err(%d)\n", cases[i], err);
+			return -1;
+		}
+	}
+
+	return session_end(&s);
+}
+
+static int
+test_strings_end_within_their_array(void)
+{
+	char str[8];
+
+	memset(str, 'x', sizeof(str));
+	if (upcie_ipc_str_check(str, sizeof(str)) != -EPROTO) {
+		printf("# FAILED: an array with no NUL passed\n");
+		return -1;
+	}
+	upcie_ipc_str_pad(str, sizeof(str));
+	if ((strnlen(str, sizeof(str)) != sizeof(str) - 1) ||
+	    upcie_ipc_str_check(str, sizeof(str))) {
+		printf("# FAILED: padding a full array\n");
+		return -1;
+	}
+
+	memset(str, 'y', sizeof(str));
+	str[2] = '\0';
+	upcie_ipc_str_pad(str, sizeof(str));
+	for (size_t i = 2; i < sizeof(str); ++i) {
+		if (str[i]) {
+			printf("# FAILED: byte %zu after the string is 0x%x\n", i, str[i]);
+			return -1;
+		}
+	}
+
+	return 0;
+}
+
+/**
+ * A status of version 1.0 read by a side whose mapping entry has a field
+ * appended: the field reads as zero, and the next entry is not read into it
+ */
+static int
+test_short_status_entries_read_as_zero(void)
+{
+	struct map_later {
+		struct upcie_ipc_status_map map;
+		uint64_t appended;
+	} out;
+	static uint8_t buf[4096];
+	struct upcie_ipc_status *status = (void *)buf;
+	struct upcie_ipc_status_map *map;
+
+	memset(buf, 0, sizeof(buf));
+	if (upcie_ipc_status_init(status, sizeof(buf), 0, 1, 2, 0)) {
+		return -1;
+	}
+	map = upcie_ipc_status_entry(status, UPCIE_IPC_STATUS_PART_MAP, 0);
+	map->iova = 0xa000;
+	map = upcie_ipc_status_entry(status, UPCIE_IPC_STATUS_PART_MAP, 1);
+	map->iova = 0xb000;
+
+	memset(&out, 0xff, sizeof(out));
+	if (upcie_ipc_status_check(status, status->nbytes) ||
+	    upcie_ipc_status_entry_copy(status, UPCIE_IPC_STATUS_PART_MAP, 0, &out, sizeof(out)) ||
+	    (out.map.iova != 0xa000) || out.appended) {
+		printf("# FAILED: iova(0x%" PRIx64 ") appended(0x%" PRIx64 ")\n", out.map.iova,
+		       out.appended);
+		return -1;
+	}
+	if (upcie_ipc_status_entry_copy(status, UPCIE_IPC_STATUS_PART_MAP, 2, &out, sizeof(out)) !=
+	    -ENOENT) {
+		printf("# FAILED: an entry past the last\n");
+		return -1;
+	}
+	status->map_nbytes = UPCIE_IPC_STATUS_MAP_NBYTES_MIN - 8;
+	if (!upcie_ipc_status_check(status, status->nbytes)) {
+		printf("# FAILED: an entry shorter than in 1.0 was accepted\n");
+		return -1;
+	}
+
+	return 0;
+}
+
+static int
 test_info_cap_chain_is_checked(void)
 {
 	struct {
@@ -979,6 +1122,11 @@ main(void)
 		{"version_agrees_on_the_smaller_limits",
 		 test_version_agrees_on_the_smaller_limits},
 		{"another_major_version_is_refused", test_another_major_version_is_refused},
+		{"unterminated_domain_name_is_refused", test_unterminated_domain_name_is_refused},
+		{"attach_with_unknown_values_is_refused",
+		 test_attach_with_unknown_values_is_refused},
+		{"strings_end_within_their_array", test_strings_end_within_their_array},
+		{"short_status_entries_read_as_zero", test_short_status_entries_read_as_zero},
 		{"command_before_version_is_refused", test_command_before_version_is_refused},
 		{"status_lists_reported_mappings", test_status_lists_reported_mappings},
 		{"domain_echoes_long_messages_and_fds", test_domain_echoes_long_messages_and_fds},
