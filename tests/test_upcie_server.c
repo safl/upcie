@@ -35,6 +35,10 @@
 #define DOMAIN_NOTICES 'N'
 #define DOMAIN_HOLD 'H'
 #define DOMAIN_UNHOLD 'U'
+#define DOMAIN_POST_LOG 'p'
+#define DOMAIN_POST_READ 'l'
+#define DOMAIN_FAIL 'F'
+#define POSTS_MAX 1024
 #define SERVER_OUTBOX_MSGS 128
 #define SERVER_OUTBOX_NBYTES (SERVER_OUTBOX_MSGS * NOTICE_NBYTES)
 #define NOTICE_NBYTES (8 * 1024)
@@ -52,6 +56,18 @@ struct notices_cmd {
 	uint32_t count;
 	uint32_t sent;
 	uint32_t dropped;
+};
+/**
+ * DOMAIN_POST_LOG: log value; DOMAIN_POST_READ: reply with how many values
+ * are logged and how many are not in the order 0, 1, 2, ..., and clear the log
+ */
+struct post_cmd {
+	struct upcie_ipc_hdr hdr;
+	uint8_t what;
+	uint8_t _rsvd[3];
+	uint32_t value;
+	uint32_t count;
+	uint32_t out_of_order;
 };
 #define DEV_MEM_NBYTES (1024 * 1024)
 #define DEV_MAP_NBYTES 4096
@@ -99,6 +115,8 @@ static struct upcie_server g_srv;
 static struct counts g_counts;
 static int g_admit_observer;
 static struct upcie_server_conn *g_hold_conn;
+static uint32_t g_posts[POSTS_MAX];
+static uint32_t g_nposts;
 static int g_quit;
 static int g_bar0 = -1;
 static int g_held[UPCIE_IPC_FDS_MAX];
@@ -167,7 +185,7 @@ test_handle(void *UPCIE_UNUSED(arg), struct upcie_server_conn *conn, struct upci
 		g_owed.go = 1;
 		pthread_cond_signal(&g_owed.cond);
 		pthread_mutex_unlock(&g_owed.lock);
-	} else if ((first == DOMAIN_NOTICES) && (msg->nbytes == sizeof(struct notices_cmd))) {
+	} else if ((first == DOMAIN_NOTICES) && (msg->nbytes >= sizeof(struct notices_cmd))) {
 		struct notices_cmd *cmd = (void *)msg;
 		static uint64_t note[NOTICE_NBYTES / 8];
 		struct upcie_ipc_hdr *hdr = (void *)note;
@@ -189,6 +207,21 @@ test_handle(void *UPCIE_UNUSED(arg), struct upcie_server_conn *conn, struct upci
 				cmd->sent += 1;
 			}
 		}
+	} else if ((first == DOMAIN_POST_LOG) && (msg->nbytes >= sizeof(struct post_cmd))) {
+		if (g_nposts < POSTS_MAX) {
+			g_posts[g_nposts++] = ((struct post_cmd *)msg)->value;
+		}
+	} else if ((first == DOMAIN_POST_READ) && (msg->nbytes >= sizeof(struct post_cmd))) {
+		struct post_cmd *cmd = (void *)msg;
+
+		cmd->count = g_nposts;
+		cmd->out_of_order = 0;
+		for (uint32_t i = 0; i < g_nposts; ++i) {
+			cmd->out_of_order += (g_posts[i] != i);
+		}
+		g_nposts = 0;
+	} else if (first == DOMAIN_FAIL) {
+		return -EIO;
 	} else if (first == DOMAIN_HOLD) {
 		g_hold_conn = conn;
 	} else if (first == DOMAIN_UNHOLD) {
@@ -1882,6 +1915,206 @@ out:
 	return rc;
 }
 
+static int
+post_what(struct upcie_ipc_conn *conn, char what)
+{
+	uint8_t cmd[sizeof(struct upcie_ipc_hdr) + 1] = {0};
+	struct upcie_ipc_hdr *msg = (void *)cmd;
+
+	msg->op = UPCIE_IPC_OP_DOMAIN;
+	msg->nbytes = sizeof(cmd);
+	cmd[sizeof(*msg)] = (uint8_t)what;
+
+	return upcie_ipc_conn_post(conn, msg, NULL, 0);
+}
+
+/**
+ * Posted commands reach the domain in order and get no reply; a stray reply
+ * would fail the request that follows them with -EPROTO
+ */
+static int
+test_posts_are_handled_in_order(void)
+{
+	const uint32_t count = 200;
+	struct upcie_ipc_conn conn;
+	struct post_cmd cmd = {0};
+	int err;
+
+	if (conn_open(&conn)) {
+		return -1;
+	}
+	for (uint32_t i = 0; i < count; ++i) {
+		cmd.hdr.op = UPCIE_IPC_OP_DOMAIN;
+		cmd.hdr.nbytes = sizeof(cmd);
+		cmd.what = DOMAIN_POST_LOG;
+		cmd.value = i;
+		err = upcie_ipc_conn_post(&conn, &cmd.hdr, NULL, 0);
+		if (err) {
+			printf("# FAILED: post %u; err(%d)\n", i, err);
+			return -1;
+		}
+	}
+	memset(&cmd, 0, sizeof(cmd));
+	cmd.hdr.op = UPCIE_IPC_OP_DOMAIN;
+	cmd.hdr.nbytes = sizeof(cmd);
+	cmd.what = DOMAIN_POST_READ;
+	err = upcie_ipc_conn_request(&conn, &cmd.hdr, sizeof(cmd), NULL, 0, NULL, NULL);
+	if (err || (cmd.count != count) || cmd.out_of_order) {
+		printf("# FAILED: err(%d) count(%u) out_of_order(%u)\n", err, cmd.count,
+		       cmd.out_of_order);
+		return -1;
+	}
+
+	upcie_ipc_conn_close(&conn);
+	return 0;
+}
+
+/**
+ * A posted command that fails ends its connection, and no other; so does a
+ * posted command of the base's
+ */
+static int
+test_a_failed_post_ends_the_connection(void)
+{
+	struct upcie_ipc_conn conn, other;
+	struct upcie_ipc_hdr msg = {0};
+	int err;
+
+	if (conn_open(&conn) || conn_open(&other)) {
+		return -1;
+	}
+	err = post_what(&conn, DOMAIN_FAIL);
+	if (err) {
+		printf("# FAILED: post; err(%d)\n", err);
+		return -1;
+	}
+	err = domain_send(&conn, DOMAIN_POST_READ);
+	if (!err) {
+		printf("# FAILED: the connection outlived a failed post\n");
+		return -1;
+	}
+	upcie_ipc_conn_close(&conn);
+
+	if (conn_open(&conn)) {
+		return -1;
+	}
+	msg.op = UPCIE_IPC_OP_STATUS;
+	msg.nbytes = sizeof(msg);
+	err = upcie_ipc_conn_post(&conn, &msg, NULL, 0);
+	if (err != -EINVAL) {
+		printf("# FAILED: post of a base op; err(%d)\n", err);
+		return -1;
+	}
+	msg.flags = UPCIE_IPC_HDR_TYPE_COMMAND | UPCIE_IPC_HDR_FLAG_NO_REPLY;
+	err = upcie_ipc_send(conn.sock, &msg, NULL, 0);
+	if (err || !domain_send(&conn, DOMAIN_POST_READ)) {
+		printf("# FAILED: the connection outlived a posted base op; err(%d)\n", err);
+		return -1;
+	}
+	upcie_ipc_conn_close(&conn);
+
+	err = domain_send(&other, DOMAIN_POST_READ);
+	if (err) {
+		printf("# FAILED: the other connection; err(%d)\n", err);
+		return -1;
+	}
+	upcie_ipc_conn_close(&other);
+	return 0;
+}
+
+/**
+ * A posted command the domain defers holds the connection until the domain's
+ * thread answers it, and that answer sends nothing
+ */
+static int
+test_a_deferred_post_sends_nothing(void)
+{
+	static uint8_t buf[SERVER_MSG_NBYTES_MAX];
+	struct upcie_ipc_status *status;
+	struct upcie_ipc_conn a, b;
+	int deferred, err;
+
+	if (conn_open(&a) || conn_open(&b)) {
+		return -1;
+	}
+	status = conn_status(&b, buf, sizeof(buf));
+	if (!status) {
+		return -1;
+	}
+	deferred = status_counts(status)->deferred;
+
+	err = post_what(&a, DOMAIN_DEFER);
+	if (err || !conn_status_deferred(&b, buf, sizeof(buf), deferred + 1)) {
+		printf("# FAILED: deferring the post; err(%d)\n", err);
+		return -1;
+	}
+	err = domain_send(&b, DOMAIN_GO);
+	if (err) {
+		printf("# FAILED: go; err(%d)\n", err);
+		return -1;
+	}
+	err = domain_send(&a, DOMAIN_POST_READ);
+	if (err) {
+		printf("# FAILED: the request after a deferred post; err(%d)\n", err);
+		return -1;
+	}
+
+	upcie_ipc_conn_close(&a);
+	upcie_ipc_conn_close(&b);
+	return 0;
+}
+
+static void
+notices_tally(void *arg, const struct upcie_ipc_hdr *msg)
+{
+	uint32_t *n = arg;
+
+	*n += (msg->nbytes == NOTICE_NBYTES);
+}
+
+/**
+ * Each post makes the domain send two notices. The server stops reading
+ * once its outbox for the client is full, and the client's socket then fills
+ * with posts; the client goes on only by reading notices while it waits to
+ * send
+ */
+static int
+test_posting_reads_notices_meanwhile(void)
+{
+	const uint32_t count = 300;
+	static uint64_t buf[4096 / 8];
+	struct notices_cmd *cmd = (void *)buf;
+	struct upcie_ipc_conn conn;
+	uint32_t seen = 0;
+	int err;
+
+	if (conn_open(&conn)) {
+		return -1;
+	}
+	conn.notice = notices_tally;
+	conn.notice_arg = &seen;
+	for (uint32_t i = 0; i < count; ++i) {
+		memset(buf, 0, sizeof(buf));
+		cmd->hdr.op = UPCIE_IPC_OP_DOMAIN;
+		cmd->hdr.nbytes = sizeof(buf);
+		cmd->what = DOMAIN_NOTICES;
+		cmd->count = 2;
+		err = upcie_ipc_conn_post(&conn, &cmd->hdr, NULL, 0);
+		if (err) {
+			printf("# FAILED: post %u; err(%d)\n", i, err);
+			return -1;
+		}
+	}
+	err = domain_send(&conn, DOMAIN_POST_READ);
+	if (err || (seen != 2 * count)) {
+		printf("# FAILED: err(%d) seen(%u) of %u\n", err, seen, 2 * count);
+		return -1;
+	}
+
+	upcie_ipc_conn_close(&conn);
+	return 0;
+}
+
 int
 main(void)
 {
@@ -1901,6 +2134,10 @@ main(void)
 		{"outbox_keeps_the_order", test_outbox_keeps_the_order},
 		{"outbox_limits", test_outbox_limits},
 		{"drained_is_called_once_empty", test_drained_is_called_once_empty},
+		{"posts_are_handled_in_order", test_posts_are_handled_in_order},
+		{"a_failed_post_ends_the_connection", test_a_failed_post_ends_the_connection},
+		{"a_deferred_post_sends_nothing", test_a_deferred_post_sends_nothing},
+		{"posting_reads_notices_meanwhile", test_posting_reads_notices_meanwhile},
 		{"reset_waits_for_the_only_user", test_reset_waits_for_the_only_user},
 		{"dma_maps_go_with_their_client", test_dma_maps_go_with_their_client},
 		{"reported_mappings_are_not_unmapped", test_reported_mappings_are_not_unmapped},

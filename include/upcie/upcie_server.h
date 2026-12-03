@@ -274,7 +274,10 @@ struct upcie_server_domain {
 	 * write the reply's payload after the header and return the reply's
 	 * nbytes, or a negative errno. Keep a received descriptor by setting
 	 * its slot in fds to -1; the base closes the rest. Descriptors put in
-	 * reply_fds are sent and not closed
+	 * reply_fds are sent and not closed. For a command with
+	 * UPCIE_IPC_HDR_FLAG_NO_REPLY in msg->flags nothing is sent, and a
+	 * negative errno ends the connection; a domain that reports such a
+	 * failure in a notice returns 0
 	 */
 	int (*handle)(void *arg, struct upcie_server_conn *conn, struct upcie_ipc_hdr *msg,
 		      size_t buf_nbytes, int *fds, uint32_t nfds, int *reply_fds,
@@ -506,8 +509,12 @@ upcie_server_out_flush(struct upcie_server_conn *conn)
  * Send a message to a connection, after what its outbox holds
  *
  * What the socket cannot take now goes to the outbox, with duplicates of the
- * descriptors, so the caller keeps fds either way.
+ * descriptors, so the caller keeps fds either way. Called with srv->lock held.
  *
+ * @param srv The server
+ * @param conn The connection
+ * @param msg The message, its header complete
+ * @param fds Its msg->nfds descriptors, or NULL
  * @param drop_at Drop the message rather than queue it when the outbox holds
  *                this many messages; 0 never drops
  *
@@ -1373,6 +1380,11 @@ upcie_server_step_locked(struct upcie_server *srv, int fd, short revents)
 	if ((cmd.flags & UPCIE_IPC_HDR_TYPE_MASK) != UPCIE_IPC_HDR_TYPE_COMMAND) {
 		n = -EPROTO;
 		close_after = 1;
+	} else if ((cmd.flags & UPCIE_IPC_HDR_FLAG_NO_REPLY) &&
+		   ((cmd.op != UPCIE_IPC_OP_DOMAIN) || !conn->version_done || conn->observer)) {
+		upcie_ipc_fds_close(fds, &nfds);
+		upcie_server_release(srv, conn);
+		return 0;
 	} else if ((cmd.op == UPCIE_IPC_OP_VERSION) && conn->version_done) {
 		n = -EPROTO;
 		close_after = 1;
@@ -1424,6 +1436,12 @@ upcie_server_step_locked(struct upcie_server *srv, int fd, short revents)
 	if (n == -EINPROGRESS) {
 		conn->owed = 1;
 		conn->owed_cmd = cmd;
+		return 0;
+	}
+	if (cmd.flags & UPCIE_IPC_HDR_FLAG_NO_REPLY) {
+		if (n < 0) {
+			upcie_server_release(srv, conn);
+		}
 		return 0;
 	}
 	if (n < 0) {
@@ -1478,7 +1496,8 @@ upcie_server_step(struct upcie_server *srv, int fd, short revents)
  *
  * May be called from any thread, but not from inside a callback, which returns
  * its answer instead. A reply the client's socket cannot take waits in the
- * connection's outbox.
+ * connection's outbox. For a command with UPCIE_IPC_HDR_FLAG_NO_REPLY nothing
+ * is sent.
  *
  * @param srv The server
  * @param conn The connection the answer is owed to
@@ -1508,6 +1527,12 @@ upcie_server_send(struct upcie_server *srv, struct upcie_server_conn *conn,
 		pthread_mutex_unlock(&srv->lock);
 		return -EINVAL;
 	}
+	if (conn->owed_cmd.flags & UPCIE_IPC_HDR_FLAG_NO_REPLY) {
+		conn->owed = 0;
+		upcie_server_wake(srv);
+		pthread_mutex_unlock(&srv->lock);
+		return 0;
+	}
 	if ((nbytes < sizeof(*reply)) || (nbytes > conn->msg_nbytes_max) ||
 	    (nfds > conn->fds_max)) {
 		upcie_server_reply_error(reply, &conn->owed_cmd, -EMSGSIZE);
@@ -1535,7 +1560,9 @@ upcie_server_send(struct upcie_server *srv, struct upcie_server_conn *conn,
  * May be called from any thread, but not from inside a callback, which returns
  * its answer instead. After a release, the base removes the
  * client's mappings, frees its heap memory and ends the connection; after a
- * command, it replies with err, or with no payload when err is 0.
+ * command, it replies with err, or with no payload when err is 0. After a
+ * command with UPCIE_IPC_HDR_FLAG_NO_REPLY it sends nothing, and a negative
+ * err ends the connection.
  *
  * @param srv The server
  * @param conn The connection the answer is owed to
@@ -1560,6 +1587,11 @@ upcie_server_done(struct upcie_server *srv, struct upcie_server_conn *conn, int 
 	}
 	if (conn->closing) {
 		upcie_server_release_finish(srv, conn);
+	} else if (conn->owed_cmd.flags & UPCIE_IPC_HDR_FLAG_NO_REPLY) {
+		if (err) {
+			shutdown(conn->sock, SHUT_RDWR);
+		}
+		conn->owed = 0;
 	} else {
 		if (err) {
 			upcie_server_reply_error(&reply, &conn->owed_cmd, err);
