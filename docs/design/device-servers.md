@@ -182,9 +182,16 @@ Unordered I/O: every request completes with its tag, and a requester that
 needs order waits for a completion. The socket stays the control path and
 sets the rings up, passing their memory as a memfd and an eventfd for wake-ups
 when a ring is idle. A socket message per I/O does not scale. On the Ryzen 7
-7840U below, `docs/design/bench/ipc_bench.c` sent 0.87M to 0.89M 64-byte
-requests per second at one request per message, and 32M to 35M per second at
-64 per message, against 120M to 124M per second through two polled rings.
+7840U below, `docs/design/bench/ipc_bench.c` sent 0.87M to 0.90M 64-byte
+requests per second at one request per message, and 34M to 35M per second at
+64 per message, against 121M to 128M per second through two polled rings. On
+the EPYC 7532 below, where the two processes have L3 caches of their own, the
+same figures were 0.44M to 0.47M, 10M to 11M and 27M to 33M.
+
+The figures in this section and the next are the minimum and maximum of three
+runs of `cijoe/tasks/bench_rings.yaml` and
+`cijoe/tasks/bench_nvme_mediation.yaml`, the latter with the matrix in
+`cijoe/configs/bench-epyc-02.toml`.
 
 The cost of mediation was measured twice. `docs/design/bench/mediate_bench.c`
 runs clients, one server and, per client, a stand-in for the device, each
@@ -195,39 +202,40 @@ random LBAs, and compares that with each client submitting to its own queue
 pair directly. The checks and the translation take 4 to 7 ns per request for
 4 KiB I/O and 14 to 25 ns for 128 KiB, where the server fills a PRP list.
 
-With the stand-in, one server core mediated 21M to 25M 4 KiB I/Os per second
-on a Ryzen 7 7840U under WSL2, where all cores share one L3 cache, and 7.4M
-per second on an EPYC 7532, where every two cores have an L3 cache of their
-own. Forwarding requests without checks was up to 37% faster. The server's
+With the stand-in and one to three clients, one server core mediated 19M to
+25M 4 KiB I/Os per second on a Ryzen 7 7840U under WSL2, where all cores share
+one L3 cache, and 5.5M to 7.5M per second on an EPYC 7532, where every two
+cores have an L3 cache of their own. Forwarding requests without checks was up
+to 36% faster. The server's
 time goes mostly to moving each request, submission entry, completion entry
 and completion between caches.
 
 With controllers, the EPYC 7532 drove four Samsung 9100 PRO on Gen4 x4 links,
 with the IOMMU translating, after an NVMe Format so that reads find
 deallocated LBAs. 4 KiB reads are limited by bandwidth: one controller gave
-1.8M IOPS, its link's limit, and the four together about 3.2M. 512-byte
+1.8M IOPS, its link's limit, and the four together 2.8M to 3.4M. 512-byte
 reads measure the command rate. One controller gave 4.0M IOPS, directly and
-mediated alike. Four controllers gave 13.0M to 13.3M IOPS to clients
-submitting directly, which spent 250 to 270 ns of their own cores per I/O,
-and 13.4M to 15.1M IOPS through one mediating server core, which was fully
-occupied at 66 to 75 ns per I/O. Direct clients that waited 2 to 20 us
-after each pass reached 16.0M IOPS, the four controllers' 4.0M each, at 42
-to 73 ns per I/O, so one mediating core, not the controllers, set the 15M.
+mediated alike. Four controllers gave 12.6M to 13.5M IOPS to four or eight
+clients submitting directly, which spent 246 to 273 ns of their own cores per
+I/O, and 13.3M to 15.2M IOPS through one mediating server core, which was
+fully occupied at 66 to 75 ns per I/O. Direct clients that waited 5 to 20 us
+after each pass reached 16.0M IOPS, the four controllers' 4.0M each, at 41
+to 64 ns per I/O, so one mediating core, not the controllers, set the 15M.
 
 The cost per I/O on either side falls as batches grow. At that load the
-server completed 490 to 1020 I/Os per pass over its clients and wrote a
+server completed 465 to 1024 I/Os per pass over its clients and wrote a
 doorbell for 2 to 3% of them, while a client polling its queue without
 waiting completed about 2 per pass and wrote nearly one doorbell per I/O.
-Waiting 20 us raised that client's batch to 80 and lowered its cost to 42
+Waiting 20 us raised that client's batch to 80 and lowered its cost to 41
 ns. With 256 commands outstanding per queue the wait cost no latency: by
 Little's law the mean latency fell from 78 to 64 us as throughput rose. At
-equal batches direct submission costs less than mediation, 42 to 47 ns
+equal batches direct submission costs less than mediation, 41 to 48 ns
 against 66 to 75 ns per I/O. When completions trickle in, as at 4 KiB, the
-server polls nearly empty queues and spends 300 to 550 ns per I/O, which
+server polls nearly empty queues and spends 290 to 560 ns per I/O, which
 measures its polling and not its capacity. When the server waited between
 passes so that 4 KiB completions collected into batches of 54 per queue, a
-client on the server's L3 cache lowered the server's cost from 82 to 54 ns
-per I/O.
+client on the server's L3 cache lowered the server's cost from 81 to 87 ns
+per I/O to 55 ns, against 44 to 45 ns for the client submitting directly.
 
 On this processor one server core therefore mediates about 15M IOPS, and
 100M IOPS takes about seven server cores, beside what the clients spend on
@@ -872,7 +880,8 @@ controller, the Samsung 9100 PRO, with reads only and one server thread. The
 clients' cost of placing requests and reaping completions in mediated mode
 was not measured, and neither were reads of written LBAs. Before the format,
 four controllers gave from 3.2M to 5.95M 4 KiB IOPS directly from one run to
-the next, and the cause was not found.
+the next, and the cause was not found; after it, three runs gave 3.0M to
+3.3M. The matrix ran once, on one day, three times per entry.
 
 What the Python `devbind`, `hugepages` and `iommu` do was taken from their
 `--help` output and from uPCIe's documentation, not from their source.
