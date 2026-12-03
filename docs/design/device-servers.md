@@ -126,6 +126,88 @@ At fd179f8a05be that is not possible: `vfio_pci_dmabuf_ops` in
 grant therefore needs a kernel change first. Which doorbell page belongs to
 which client is state of the NIC domain.
 
+### Sharing a device with clients that do not trust each other
+
+The storage arrangement is safe only among clients that trust each other. A
+device trusts its queues, its doorbells and every address in a command it
+fetches, and whoever writes those decides where the device reads and writes.
+A HOMI client writes all three. It holds all of BAR0, so it can write every
+queue's doorbell, and its commands carry IOVAs, which can name any page of the
+address space, the server's heap and other clients' memory included. Mapping
+less of BAR0 does not help: an NVMe controller places its doorbells
+`4 << CAP.DSTRD` bytes apart (`NVME_CAP_STRIDE()` in `include/linux/nvme.h`),
+so with `CAP.DSTRD` 0 every doorbell of the controller lies in one 4 KiB page.
+No check the server makes holds once a client writes to the device itself.
+HOMI is safe today because it admits only clients of its own uid.
+
+A device can be shared with clients that do not trust each other if each client
+writes only memory the device does not trust. Two arrangements do that, and
+the server chooses one per client at `UPCIE_IPC_OP_ATTACH`, from the client's
+credentials and the server's policy. A client the server trusts with the
+whole device, such as one of its own uid, keeps the storage arrangement.
+
+In the partitioned arrangement each client is given a function of its own,
+such as an SR-IOV virtual function, or a PASID on a device that tags its DMA
+by PASID. The IOMMU then gives each client an address space of its own: vfio's
+cdev attaches a PASID to an IOAS with `VFIO_DEVICE_ATTACH_IOMMUFD_PT` and the
+flag `VFIO_DEVICE_ATTACH_PASID`. The device keeps the partitions' queues and
+doorbells apart, and the client submits to the device directly. The server
+creates the partitions and assigns them. This is the only arrangement that is
+both direct and safe, and it depends on the device.
+
+In the mediated arrangement the server owns the queues, the doorbells and the
+PRP lists, in memory no client maps. A client places requests in a submission
+ring (proposed) in shared memory. The server copies each entry, checks the
+copy, translates it into an NVMe submission entry, and writes the doorbell
+once per batch. It reaps the completion queue and places completions in the
+client's completion ring (proposed). Data is not copied: buffers stay in
+client memory mapped into the address space. A request names its buffer by a
+region handle, an offset and a length, never by an address. The handle is an
+index into the client's region table (proposed), which the server holds, and
+carries a generation number, so that translation is a bounds check and an
+addition. The server checks that the opcode is on the list the domain set for
+the client, that the namespace and the LBA range are within the client's
+grant, that the length matches the LBA count and the controller's MDTS, that
+the handle's generation is current, and that the offset and length lie within
+the region. A region with I/O in flight stays pinned, and an unmap of it
+returns `EBUSY`. The server keeps the regions of a client that dies pinned
+until the device has completed that client's I/O. Each client holds a fixed
+number of the queue's command ids, its credits (proposed), so that one client
+cannot take the whole queue.
+
+Each ring is single-producer and single-consumer, with the head and the tail
+on cache lines of their own and entries of a fixed size. Every entry carries a
+tag, and completions arrive in any order. This is the model of PCIe 6.x
+Unordered I/O: every request completes with its tag, and a requester that
+needs order waits for a completion. The socket stays the control path and
+sets the rings up, passing their memory as a memfd and an eventfd for wake-ups
+when a ring is idle. A socket message per I/O does not scale. On the machine
+below, `docs/design/bench/ipc_bench.c` sent 0.87M to 0.89M 64-byte requests
+per second at one request per message, and 32M to 35M per second at 64 per
+message, against 120M to 124M per second through two polled rings.
+
+The cost of mediation was measured with `docs/design/bench/mediate_bench.c` on
+a Ryzen 7 7840U under WSL2, with the client, the server and a stand-in for the
+device each on a physical core of its own. The checks and the translation
+take 4 ns per request for 4 KiB and 8 KiB I/O and 14 ns for 128 KiB, where the
+server fills a PRP list. With two or three clients the one server core was
+busy 88 to 99% of the time and mediated 21M to 25M 4 KiB I/Os per second,
+against 22M to 27M per second when it forwarded requests without checks. The
+server's time goes to moving each request, submission entry, completion entry
+and completion between cores, not to the checks. At these rates 100M IOPS
+takes four or five server cores beside the clients' cores. A controller
+fetches submission entries and writes completion entries by DMA, and a
+doorbell is a write to MMIO; the stand-in does neither, so a controller's
+figures may differ.
+
+What the layer provides here is independent of NVMe: the rings and their
+set-up over `upcie_ipc.h`, the region table with its generations and in-flight
+counts, the credits, limits on what each client pins, a notice that a device
+was revoked, and admission by the credentials `SO_PEERCRED` gives. A domain
+provides the checks of its entries: the NVMe domain its opcodes, namespaces
+and PRPs, and a GPU server those of its batches of work, which can move from
+`UPCIE_IPC_OP_DOMAIN` to the rings.
+
 ## 2. What the layer owns
 
 ### PCIe association and bring-up
@@ -701,14 +783,18 @@ different xNVMe releases work together until then.
 13. uPCIe's NVMe driver and the NVMe tests move to xNVMe.
     uPCIe's CI then tests its layers on the `edu` device, on NVMe
     controllers as PCIe devices, and on the emulated GPU and RDMA NIC.
+14. uPCIe: the rings, the region table and the credits of the mediated
+    arrangement of section 1, with a domain under `tests/` that checks and
+    translates entries of its own. Test: a client's request that names a
+    region of another generation, a range outside its region, or an opcode
+    off its list completes with an error and reaches no queue, and an unmap of
+    a region with I/O in flight returns `EBUSY`.
 
 No step above depends on a GPU server adopting the protocol.
 
 ## 9. Open questions
 
-1. Do limits per uid on pinned memory belong in the base, which owns the
-   registrations, or in each domain?
-2. When does the protocol need a model checker? Today it cannot deadlock by
+1. When does the protocol need a model checker? Today it cannot deadlock by
    construction: one command per connection waits for a reply, the server
    never waits for a client, and a client handles notices while it waits.
    ThreadSanitizer, in CI's concurrency job, covers the server base's threads.
@@ -745,6 +831,11 @@ VRAM, were not tried. Whether a layered config can raise a switch's
 How much an IOAS mapping costs without a device attached, compared with one
 attached, was not measured. The source of `xnvme perf-buf` and
 `xnvme perf-xfer` was not read for this plan.
+
+The mediated arrangement was measured with a stand-in for the device, under
+WSL2, on one laptop processor; no controller, no IOMMU and no other processor
+was used. Which NVMe controllers offer SR-IOV, and whether any tags its DMA by
+PASID, was not checked, and the partitioned arrangement was not tried.
 
 What the Python `devbind`, `hugepages` and `iommu` do was taken from their
 `--help` output and from uPCIe's documentation, not from their source.
