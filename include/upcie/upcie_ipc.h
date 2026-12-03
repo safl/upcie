@@ -139,6 +139,29 @@ upcie_ipc_info_cap(const void *info, size_t info_nbytes, uint32_t cap_offset, ui
 }
 
 /**
+ * Whether a string field of a received message ends within its array
+ *
+ * @return 0 when it holds a NUL, -EPROTO otherwise
+ */
+static inline int
+upcie_ipc_str_check(const char *str, size_t nbytes)
+{
+	return memchr(str, '\0', nbytes) ? 0 : -EPROTO;
+}
+
+/**
+ * Make a string field fit for sending: cut it to nbytes - 1 bytes and fill
+ * the rest of the array with NUL
+ */
+static inline void
+upcie_ipc_str_pad(char *str, size_t nbytes)
+{
+	size_t len = strnlen(str, nbytes - 1);
+
+	memset(str + len, 0, nbytes - len);
+}
+
+/**
  * Lay out a status of the given counts, with zeroed entries
  *
  * @param status Where the status goes, after the reply's header
@@ -181,8 +204,10 @@ upcie_ipc_status_init(struct upcie_ipc_status *status, size_t nbytes, uint16_t n
 /**
  * Check that a received status is complete and readable by this side
  *
- * An entry shorter than this side's structure comes from a server whose
- * version this side does not read, and is refused.
+ * A length below its UPCIE_IPC_STATUS_*_NBYTES_MIN is refused. An entry
+ * shorter than this side's structure comes from a server of a lower minor
+ * version; upcie_ipc_status_entry_copy() reads it with the fields it lacks as
+ * zero.
  *
  * @param status The status, after the reply's header
  * @param nbytes Bytes received after the header
@@ -194,11 +219,12 @@ upcie_ipc_status_check(const struct upcie_ipc_status *status, size_t nbytes)
 {
 	size_t need;
 
-	if ((nbytes < sizeof(*status)) || (status->hdr_nbytes < sizeof(*status)) ||
-	    (status->dev_nbytes < sizeof(struct upcie_ipc_status_dev)) ||
-	    (status->aspace_nbytes < sizeof(struct upcie_ipc_status_aspace)) ||
-	    (status->map_nbytes < sizeof(struct upcie_ipc_status_map)) ||
-	    (status->client_nbytes < sizeof(struct upcie_ipc_status_client))) {
+	if ((nbytes < UPCIE_IPC_STATUS_HDR_NBYTES_MIN) ||
+	    (status->hdr_nbytes < UPCIE_IPC_STATUS_HDR_NBYTES_MIN) ||
+	    (status->dev_nbytes < UPCIE_IPC_STATUS_DEV_NBYTES_MIN) ||
+	    (status->aspace_nbytes < UPCIE_IPC_STATUS_ASPACE_NBYTES_MIN) ||
+	    (status->map_nbytes < UPCIE_IPC_STATUS_MAP_NBYTES_MIN) ||
+	    (status->client_nbytes < UPCIE_IPC_STATUS_CLIENT_NBYTES_MIN)) {
 		return -EPROTO;
 	}
 
@@ -215,6 +241,9 @@ upcie_ipc_status_check(const struct upcie_ipc_status *status, size_t nbytes)
 
 /**
  * The i'th entry of a part of a status
+ *
+ * The entry is as long as the status gives for its part, which may be less
+ * than this side's structure; upcie_ipc_status_entry_copy() reads it as one.
  *
  * @param status A status laid out by upcie_ipc_status_init(), or one that
  *               passed upcie_ipc_status_check()
@@ -241,6 +270,39 @@ upcie_ipc_status_entry(const struct upcie_ipc_status *status, enum upcie_ipc_sta
 	}
 
 	return (uint8_t *)status + offset + (size_t)i * sizes[part];
+}
+
+/**
+ * Copy the i'th entry of a part of a status into this side's structure
+ *
+ * What the entry gives is copied, up to out_nbytes; the fields it does not
+ * give, appended by a later minor version, are zero.
+ *
+ * @param status A status that passed upcie_ipc_status_check()
+ * @param part Which part
+ * @param i Which entry of it
+ * @param out Where the entry goes
+ * @param out_nbytes Size of the structure at out
+ *
+ * @return 0 on success, -ENOENT when the part has no entry i
+ */
+static inline int
+upcie_ipc_status_entry_copy(const struct upcie_ipc_status *status, enum upcie_ipc_status_part part,
+			    uint32_t i, void *out, size_t out_nbytes)
+{
+	const uint16_t sizes[] = {status->dev_nbytes, status->aspace_nbytes, status->map_nbytes,
+				  status->client_nbytes};
+	const void *entry = upcie_ipc_status_entry(status, part, i);
+	size_t given;
+
+	if (!entry) {
+		return -ENOENT;
+	}
+	given = (sizes[part] < out_nbytes) ? sizes[part] : out_nbytes;
+	memcpy(out, entry, given);
+	memset((uint8_t *)out + given, 0, out_nbytes - given);
+
+	return 0;
 }
 
 /**
@@ -706,7 +768,8 @@ upcie_ipc_conn_open_sock(struct upcie_ipc_conn *conn, int sock)
 	if ((version.major != UPCIE_IPC_VERSION_MAJOR) ||
 	    (version.minor > UPCIE_IPC_VERSION_MINOR) ||
 	    (version.msg_nbytes_max < UPCIE_IPC_MSG_NBYTES_BASE) ||
-	    (version.fds_max < UPCIE_IPC_FDS_BASE)) {
+	    (version.fds_max < UPCIE_IPC_FDS_BASE) ||
+	    upcie_ipc_str_check(version.domain_name, sizeof(version.domain_name))) {
 		return -EPROTO;
 	}
 
@@ -719,7 +782,6 @@ upcie_ipc_conn_open_sock(struct upcie_ipc_conn *conn, int sock)
 	conn->flags = version.flags;
 	conn->pgsizes = version.pgsizes;
 	memcpy(conn->domain_name, version.domain_name, sizeof(conn->domain_name));
-	conn->domain_name[sizeof(conn->domain_name) - 1] = '\0';
 
 	return 0;
 }
@@ -983,7 +1045,12 @@ upcie_ipc_conn_attach(struct upcie_ipc_conn *conn, uint32_t dev_index,
 		return err;
 	}
 	want = (attach->heap_nbytes ? 1 : 0) + (attach->aspace_fd ? 1 : 0);
-	if ((attach->hdr.nbytes < sizeof(*attach)) || (nfds != want)) {
+	if ((attach->hdr.nbytes < sizeof(*attach)) || (nfds != want) ||
+	    (attach->aspace_kind < UPCIE_IPC_ASPACE_KIND_NONE) ||
+	    (attach->aspace_kind > UPCIE_IPC_ASPACE_KIND_TYPE1) ||
+	    (attach->iova_policy < UPCIE_IPC_IOVA_POLICY_PHYS) ||
+	    (attach->iova_policy > UPCIE_IPC_IOVA_POLICY_ALLOC) ||
+	    upcie_ipc_str_check(attach->bdf, sizeof(attach->bdf))) {
 		upcie_ipc_fds_close(fds, &nfds);
 		return -EPROTO;
 	}

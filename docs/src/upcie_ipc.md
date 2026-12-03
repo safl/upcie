@@ -70,6 +70,24 @@ Heap
 All integers are in the host's byte order, since both ends run on one host.
 Offsets and sizes are in bytes.
 
+A field named `_rsvd` MUST be zero when sent and MUST be ignored when
+received.
+
+A field that holds a value of an enumeration, such as `kind`,
+`aspace_kind`, `iova_policy` or `backend`, MUST hold a value the agreed minor
+version defines. A server MUST fail a command that holds another value with
+`EINVAL`. A client MUST treat a reply that holds another value in a field it
+acts on, such as `aspace_kind` and `iova_policy` in the reply to
+`UPCIE_IPC_OP_ATTACH`, as malformed, and MUST NOT use what the reply passes.
+The status of section 9 is for display, and a reader of it MUST NOT reject
+it for such a value.
+
+A `char` array, such as `bdf`, `domain_name` or `name`, holds a string of at
+most its length minus one bytes, with every byte after the string NUL. A
+receiver MUST treat a message with such an array that holds no NUL as
+malformed, except in the status of section 9, where the reader takes the
+whole array.
+
 ## 3. Transport
 
 Messages travel on a unix socket of type `SOCK_SEQPACKET`, one message per
@@ -505,6 +523,7 @@ A server MAY send a client a notice, a command with
 that arrives while it waits for a reply, and wait on. A server MUST NOT send
 a command that wants a reply, and MUST NOT wait for a client on the
 connection. This version defines no notices; a domain MAY define its own.
+A client MUST ignore a notice it does not know.
 
 A client's commands MUST want a reply, except that a client MAY post a
 `UPCIE_IPC_OP_DOMAIN` command with `UPCIE_IPC_HDR_FLAG_NO_REPLY` where the
@@ -538,7 +557,12 @@ below. The entries follow at `hdr_nbytes`: `ndevs` devices, `naspaces`
 address spaces, `nmaps` mappings and `nclients` clients, in that order, each
 of the length the structure gives. A later version appends fields to an entry
 and to the structure, so a reader MUST step by the lengths given and not by
-the sizes it was built with. The domain's blob follows the entries, at
+the sizes it was built with. Each length MUST be at least the size its
+structure had in version 1.0, which `UPCIE_IPC_STATUS_*_NBYTES_MIN` gives, and
+a reader MUST reject a status with a shorter one. A reader of an entry
+shorter than its structure MUST take the fields the entry does not give as
+zero, and a version that appends a field MUST give zero the meaning "not
+given". The domain's blob follows the entries, at
 `nbytes`. When the mappings do not fit in one message, the server lists part
 of them and sets `UPCIE_IPC_STATUS_FLAG_MAPS_CUT`.
 
