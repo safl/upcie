@@ -264,7 +264,48 @@ upcie_ipc_mem_term(struct upcie_ipc_mem *mem)
 }
 
 /**
+ * Move the heap to addr, when nothing is mapped there in this process
+ *
+ * Under UPCIE_IPC_IOVA_POLICY_VA the heap's IOVA is the server's address of
+ * it, and memory this process maps gets its own address as IOVA. Mapping the
+ * heap at the server's address keeps the two apart. When the address is taken,
+ * the heap stays where it is, and a later mapping at the taken address fails
+ * as an overlap in the address space.
+ */
+static inline void
+upcie_ipc_mem_heap_move(struct upcie_ipc_mem *mem, uint64_t addr)
+{
+#ifdef MAP_FIXED_NOREPLACE
+	const uint64_t nbytes = mem->attach.heap_nbytes;
+	void *moved;
+
+	if (!addr || ((uint64_t)mem->heap == addr)) {
+		return;
+	}
+	moved = mmap((void *)addr, nbytes, PROT_READ | PROT_WRITE,
+		     MAP_SHARED | MAP_FIXED_NOREPLACE, mem->heap_fd, 0);
+	if (moved == MAP_FAILED) {
+		return;
+	}
+	// Kernels before 4.17 take the address as a hint
+	if ((uint64_t)moved != addr) {
+		munmap(moved, nbytes);
+		return;
+	}
+	munmap(mem->heap, nbytes);
+	mem->heap = moved;
+#else
+	(void)mem;
+	(void)addr;
+#endif
+}
+
+/**
  * Attach to a device, map its heap, and set up the translation
+ *
+ * Under UPCIE_IPC_IOVA_POLICY_VA, a heap described by base address is mapped
+ * at that address when it is free in this process, as
+ * upcie_ipc_mem_heap_move() describes.
  *
  * @param mem The client's memory to set up
  * @param conn An open connection, which must outlive mem
@@ -320,6 +361,16 @@ upcie_ipc_mem_init(struct upcie_ipc_mem *mem, struct upcie_ipc_conn *conn, uint3
 	if (!desc) {
 		err = -EPROTO;
 		goto failed;
+	}
+	if ((mem->attach.iova_policy == UPCIE_IPC_IOVA_POLICY_VA) &&
+	    (desc->kind == HOSTMEM_SHARED_ARITHMETIC)) {
+		upcie_ipc_mem_heap_move(mem, desc->base_addr);
+		desc = upcie_ipc_mem_desc_at(mem, mem->attach.heap_desc_offset,
+					     mem->attach.heap_nbytes);
+		if (!desc) {
+			err = -EPROTO;
+			goto failed;
+		}
 	}
 	err = upcie_ipc_mem_adopt(mem, mem->heap, mem->attach.heap_nbytes, desc, &mem->heap_reg);
 	if (err) {

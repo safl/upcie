@@ -11,6 +11,10 @@
  * a dma-buf by a table of the client's pages in reverse order, so each of the
  * three ways a translation reaches the registry gives addresses a test can
  * tell apart. Its domain reports how often it mapped and unmapped.
+ *
+ * A second server takes UPCIE_IPC_IOVA_POLICY_VA and describes its heap by a
+ * base address, as a server with an IOMMU does, for the tests of where a
+ * client maps the heap.
  */
 #define _GNU_SOURCE
 #include <upcie/upcie.h>
@@ -22,6 +26,8 @@
 #define SERVER_HEAP_PHYS 0x100000000ULL
 #define SERVER_MEMFD_IOVA 0x200000000ULL
 #define SERVER_DMABUF_PHYS 0x300000000ULL
+// Application memory on x86_64 in the layouts of ASan and TSan as well
+#define SERVER_HEAP_VA 0x7e8000000000ULL
 #define SERVER_REFUSE_NBYTES (1024 * 1024)
 #define SERVER_SHORT_DESC_NPAGES 3
 #define DOMAIN_QUIT 'Q'
@@ -37,6 +43,7 @@ static struct dmamem_heap g_heap;
 static struct counts g_counts;
 static int g_quit;
 static char g_path[108];
+static char g_va_path[108];
 
 static uint64_t
 heap_phys(uint64_t offset)
@@ -133,10 +140,10 @@ test_status(void *UPCIE_UNUSED(arg), void *buf, size_t nbytes)
 }
 
 /**
- * Set up the server and serve until a client sends DOMAIN_QUIT; never returns
+ * Set up a server and serve until a client sends DOMAIN_QUIT; never returns
  */
 static void
-serve(void)
+serve(const char *path, enum upcie_ipc_iova_policy policy)
 {
 	const uint32_t ngran = SERVER_HEAP_NBYTES >> SERVER_HEAP_GRAN_SHIFT;
 	static struct dmamem dmem;
@@ -164,11 +171,17 @@ serve(void)
 	for (uint32_t i = 0; i < ngran; ++i) {
 		desc->phys[i] = heap_phys((uint64_t)i << SERVER_HEAP_GRAN_SHIFT);
 	}
+	if (policy == UPCIE_IPC_IOVA_POLICY_VA) {
+		desc->kind = HOSTMEM_SHARED_ARITHMETIC;
+		desc->base_addr = SERVER_HEAP_VA;
+		desc->gran_shift = 0;
+		desc->nphys = 0;
+	}
 	srv->heap = &g_heap;
 	srv->heap_desc_offset = desc_offset;
 
 	srv->aspace.kind = UPCIE_IPC_ASPACE_KIND_NONE;
-	srv->aspace.iova_policy = UPCIE_IPC_IOVA_POLICY_PHYS;
+	srv->aspace.iova_policy = policy;
 	snprintf(srv->devs[0].status.bdf, sizeof(srv->devs[0].status.bdf), "0000:00:00.0");
 	srv->ndevs = 1;
 
@@ -180,7 +193,7 @@ serve(void)
 		.status = test_status,
 	};
 
-	if (upcie_server_listen(srv, g_path)) {
+	if (upcie_server_listen(srv, path)) {
 		_exit(2);
 	}
 
@@ -247,11 +260,11 @@ counts_moved(struct upcie_ipc_conn *conn, int maps, int unmaps)
 }
 
 static int
-mem_open(struct upcie_ipc_conn *conn, struct upcie_ipc_mem *mem)
+mem_open_at(const char *path, struct upcie_ipc_conn *conn, struct upcie_ipc_mem *mem)
 {
 	int err;
 
-	err = upcie_ipc_conn_open(conn, g_path);
+	err = upcie_ipc_conn_open(conn, path);
 	if (err) {
 		printf("# FAILED: upcie_ipc_conn_open(); err(%d)\n", err);
 		return err;
@@ -264,6 +277,12 @@ mem_open(struct upcie_ipc_conn *conn, struct upcie_ipc_mem *mem)
 	}
 
 	return counts_read(conn);
+}
+
+static int
+mem_open(struct upcie_ipc_conn *conn, struct upcie_ipc_mem *mem)
+{
+	return mem_open_at(g_path, conn, mem);
 }
 
 static void
@@ -640,6 +659,160 @@ test_memory_without_fd_needs_the_aspace(void)
 	return rc;
 }
 
+/**
+ * How many times this process maps the heap, by its inode in /proc/self/maps
+ */
+static int
+heap_mappings(struct upcie_ipc_mem *mem)
+{
+	unsigned long long inode;
+	char line[512];
+	struct stat st;
+	int n = 0;
+	FILE *maps;
+
+	if (fstat(mem->heap_fd, &st)) {
+		return -1;
+	}
+	maps = fopen("/proc/self/maps", "r");
+	if (!maps) {
+		return -1;
+	}
+	while (fgets(line, sizeof(line), maps)) {
+		if ((sscanf(line, "%*s %*s %*s %*s %llu", &inode) == 1) && (inode == st.st_ino)) {
+			n += 1;
+		}
+	}
+	fclose(maps);
+
+	return n;
+}
+
+/**
+ * Whether the heap translates to SERVER_HEAP_VA plus the offset
+ */
+static int
+heap_at_server_va(struct upcie_ipc_mem *mem)
+{
+	const uint64_t offsets[] = {0, 4095, 65536 + 4096 + 5, SERVER_HEAP_NBYTES - 1};
+
+	for (size_t i = 0; i < sizeof(offsets) / sizeof(*offsets); ++i) {
+		uint64_t iova = dmamem_va_to_iova(&mem->dmem, (uint8_t *)mem->heap + offsets[i]);
+
+		if (iova != SERVER_HEAP_VA + offsets[i]) {
+			printf("# FAILED: heap offset(0x%" PRIx64 ") at 0x%" PRIx64 "\n",
+			       offsets[i], iova);
+			return 0;
+		}
+	}
+
+	return 1;
+}
+
+static int
+test_heap_is_mapped_at_the_servers_address(void)
+{
+	struct upcie_ipc_conn conn;
+	struct upcie_ipc_mem mem;
+	int rc = 0;
+
+	if (mem_open_at(g_va_path, &conn, &mem)) {
+		return -1;
+	}
+	if (((uint64_t)mem.heap != SERVER_HEAP_VA) || (heap_mappings(&mem) != 1)) {
+		printf("# FAILED: the heap is at %p, mapped %d times\n", mem.heap,
+		       heap_mappings(&mem));
+		rc = -1;
+	}
+	if (!heap_at_server_va(&mem)) {
+		rc = -1;
+	}
+
+	mem_close(&conn, &mem);
+	return rc;
+}
+
+static int
+test_heap_stays_when_the_address_is_taken(void)
+{
+	struct upcie_ipc_conn conn;
+	struct upcie_ipc_mem mem;
+	void *taken;
+	int rc = 0;
+
+	taken = mmap((void *)SERVER_HEAP_VA, PAGE_NBYTES, PROT_READ,
+		     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+	if ((uint64_t)taken != SERVER_HEAP_VA) {
+		printf("# FAILED: mmap(SERVER_HEAP_VA); errno(%d)\n", errno);
+		return -1;
+	}
+	if (mem_open_at(g_va_path, &conn, &mem)) {
+		munmap(taken, PAGE_NBYTES);
+		return -1;
+	}
+	if (!mem.heap || (mem.heap == taken) || (heap_mappings(&mem) != 1)) {
+		printf("# FAILED: the heap is at %p, mapped %d times\n", mem.heap,
+		       heap_mappings(&mem));
+		rc = -1;
+	}
+	if (!heap_at_server_va(&mem)) {
+		rc = -1;
+	}
+
+	mem_close(&conn, &mem);
+	munmap(taken, PAGE_NBYTES);
+	return rc;
+}
+
+/**
+ * Fork a server at path, and wait for its socket
+ */
+static pid_t
+server_start(const char *path, enum upcie_ipc_iova_policy policy)
+{
+	pid_t pid = fork();
+
+	assert(pid >= 0);
+	if (!pid) {
+		serve(path, policy);
+	}
+	for (int i = 0; (i < 1000) && access(path, F_OK); ++i) {
+		usleep(1000);
+	}
+
+	return pid;
+}
+
+/**
+ * Send DOMAIN_QUIT to the server at path, and reap it
+ *
+ * @return 0 when it exited cleanly
+ */
+static int
+server_stop(const char *path, pid_t pid)
+{
+	uint8_t cmd[sizeof(struct upcie_ipc_hdr) + 1] = {0};
+	struct upcie_ipc_hdr *msg = (void *)cmd;
+	struct upcie_ipc_conn conn = {.sock = -1};
+	int status = 0;
+
+	msg->op = UPCIE_IPC_OP_DOMAIN;
+	msg->nbytes = sizeof(cmd);
+	cmd[sizeof(*msg)] = DOMAIN_QUIT;
+	if (upcie_ipc_conn_open(&conn, path) ||
+	    upcie_ipc_conn_request(&conn, msg, sizeof(cmd), NULL, 0, NULL, NULL)) {
+		kill(pid, SIGTERM);
+	}
+	upcie_ipc_conn_close(&conn);
+	assert(waitpid(pid, &status, 0) == pid);
+	if (!WIFEXITED(status) || WEXITSTATUS(status)) {
+		printf("# FAILED: the server at %s exited with status(0x%x)\n", path, status);
+		return -1;
+	}
+
+	return 0;
+}
+
 int
 main(void)
 {
@@ -656,25 +829,21 @@ main(void)
 		{"partial_overlap_is_refused", test_partial_overlap_is_refused},
 		{"term_undoes_what_is_left", test_term_undoes_what_is_left},
 		{"memory_without_fd_needs_the_aspace", test_memory_without_fd_needs_the_aspace},
+		{"heap_is_mapped_at_the_servers_address",
+		 test_heap_is_mapped_at_the_servers_address},
+		{"heap_stays_when_the_address_is_taken",
+		 test_heap_stays_when_the_address_is_taken},
 	};
 	char dir[] = "/tmp/upcie-test-ipc-mem-XXXXXX";
-	uint8_t cmd[sizeof(struct upcie_ipc_hdr) + 1] = {0};
-	struct upcie_ipc_hdr *msg = (void *)cmd;
-	struct upcie_ipc_conn conn = {.sock = -1};
-	int nfailed = 0, status = 0;
-	pid_t pid;
+	int nfailed = 0;
+	pid_t pid, va_pid;
 
 	assert(mkdtemp(dir));
 	snprintf(g_path, sizeof(g_path), "%s/server.sock", dir);
+	snprintf(g_va_path, sizeof(g_va_path), "%s/server-va.sock", dir);
 
-	pid = fork();
-	assert(pid >= 0);
-	if (!pid) {
-		serve();
-	}
-	for (int i = 0; (i < 1000) && access(g_path, F_OK); ++i) {
-		usleep(1000);
-	}
+	pid = server_start(g_path, UPCIE_IPC_IOVA_POLICY_PHYS);
+	va_pid = server_start(g_va_path, UPCIE_IPC_IOVA_POLICY_VA);
 
 	for (size_t i = 0; i < sizeof(tests) / sizeof(*tests); ++i) {
 		int err = tests[i].fn();
@@ -683,19 +852,8 @@ main(void)
 		nfailed += err ? 1 : 0;
 	}
 
-	msg->op = UPCIE_IPC_OP_DOMAIN;
-	msg->nbytes = sizeof(cmd);
-	cmd[sizeof(*msg)] = DOMAIN_QUIT;
-	if (upcie_ipc_conn_open(&conn, g_path) ||
-	    upcie_ipc_conn_request(&conn, msg, sizeof(cmd), NULL, 0, NULL, NULL)) {
-		kill(pid, SIGTERM);
-	}
-	upcie_ipc_conn_close(&conn);
-	assert(waitpid(pid, &status, 0) == pid);
-	if (!WIFEXITED(status) || WEXITSTATUS(status)) {
-		printf("# FAILED: the server exited with status(0x%x)\n", status);
-		nfailed += 1;
-	}
+	nfailed += server_stop(g_path, pid) ? 1 : 0;
+	nfailed += server_stop(g_va_path, va_pid) ? 1 : 0;
 	rmdir(dir);
 
 	return nfailed ? 1 : 0;
