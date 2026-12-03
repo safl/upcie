@@ -110,6 +110,7 @@ extern "C" {
 #include <upcie/dmamem_heap.h>
 #include <upcie/upcie_ipc_msg.h>
 #include <upcie/upcie_ipc.h>
+#include <upcie/upcie_ipc_mem.h>
 #include <upcie/upcie_server.h>
 
 // uPCIe NVMe libraries
