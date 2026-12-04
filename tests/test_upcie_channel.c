@@ -3997,6 +3997,79 @@ out:
 	return ret;
 }
 
+/**
+ * Send cmd on sock, step the server once, and receive its reply into reply
+ */
+static ssize_t
+step_reply(struct upcie_server *srv, int server_end, int sock, const void *cmd, size_t cmd_nbytes,
+	   void *reply, size_t reply_nbytes)
+{
+	if (send(sock, cmd, cmd_nbytes, 0) != (ssize_t)cmd_nbytes) {
+		return -1;
+	}
+	upcie_server_step(srv, server_end, POLLIN);
+
+	return recv(sock, reply, reply_nbytes, MSG_DONTWAIT);
+}
+
+/**
+ * A failed VERSION carries the server's version and limits, whether the
+ * command was short or came after the first
+ */
+static int
+test_a_failed_version_carries_the_servers_limits(void)
+{
+	static struct upcie_server srv;
+	uint8_t reply[UPCIE_IPC_MSG_NBYTES_BASE];
+	const struct upcie_ipc_version *got = (void *)reply;
+	struct upcie_ipc_version version = {.hdr = {.op = UPCIE_IPC_OP_VERSION,
+						    .nbytes = sizeof(version),
+						    .flags = UPCIE_IPC_HDR_TYPE_COMMAND},
+					    .major = UPCIE_IPC_VERSION_MAJOR,
+					    .minor = UPCIE_IPC_VERSION_MINOR,
+					    .msg_nbytes_max = UPCIE_IPC_MSG_NBYTES_MAX,
+					    .fds_max = UPCIE_IPC_FDS_MAX};
+	struct upcie_ipc_hdr hdr = version.hdr;
+	int sv[2] = {-1, -1}, ret = -1;
+	ssize_t n;
+
+	hdr.nbytes = sizeof(hdr);
+	if (upcie_server_init(&srv)) {
+		return -1;
+	}
+	for (int i = 0; i < 2; ++i) {
+		const uint32_t want = i ? EPROTO : EINVAL;
+
+		if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) ||
+		    upcie_server_adopt(&srv, sv[0])) {
+			goto out;
+		}
+		if (i && (step_reply(&srv, sv[0], sv[1], &version, sizeof(version), reply,
+				     sizeof(reply)) < (ssize_t)sizeof(*got))) {
+			goto out;
+		}
+		n = i ? step_reply(&srv, sv[0], sv[1], &version, sizeof(version), reply,
+				   sizeof(reply))
+		      : step_reply(&srv, sv[0], sv[1], &hdr, sizeof(hdr), reply, sizeof(reply));
+		if ((n < (ssize_t)sizeof(*got)) || !(got->hdr.flags & UPCIE_IPC_HDR_FLAG_ERROR) ||
+		    (got->hdr.error != want) || (got->major != UPCIE_IPC_VERSION_MAJOR) ||
+		    !got->msg_nbytes_max || !got->fds_max) {
+			printf("# FAILED: a VERSION failed with %u; n(%zd) error(%u)\n", want, n,
+			       (n >= (ssize_t)sizeof(hdr)) ? got->hdr.error : 0);
+			goto out;
+		}
+		close(sv[1]);
+		sv[1] = -1;
+	}
+	ret = 0;
+out:
+	if (sv[1] >= 0) {
+		close(sv[1]);
+	}
+	upcie_server_term(&srv);
+	return ret;
+}
+
 static enum upcie_server_admit
 refuse_all(void *UPCIE_UNUSED(arg), const struct ucred *UPCIE_UNUSED(cred))
 {
@@ -4381,6 +4454,8 @@ main(void)
 		{"a_peers_descriptors_go_to_fd_close", test_a_peers_descriptors_go_to_fd_close},
 		{"more_descriptors_than_agreed_end_the_connection",
 		 test_more_descriptors_than_agreed_end_the_connection},
+		{"a_failed_version_carries_the_servers_limits",
+		 test_a_failed_version_carries_the_servers_limits},
 		{"dma_map_arguments_are_checked", test_dma_map_arguments_are_checked},
 		{"an_answer_given_later_acts_as_one_given_at_once",
 		 test_an_answer_given_later_acts_as_one_given_at_once},
