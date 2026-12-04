@@ -427,7 +427,8 @@ struct upcie_server_aspace_ops {
 	 * UPCIE_IPC_IOVA_POLICY_VA, and *desc_offset, and *cookie to what
 	 * dma_unmap needs to tell this mapping from another of the same range,
 	 * as for one dma-buf mapped for two devices; return 0 or a negative
-	 * errno, -ERANGE for an IOVA the address space does not allow
+	 * errno, -EINVAL for an IOVA the address space does not allow, as
+	 * iommufd answers for one in a reserved range
 	 */
 	int (*dma_map)(void *arg, int fd, const struct upcie_ipc_dma_map *cmd, uint8_t aspace,
 		       enum upcie_ipc_iova_policy policy, uint64_t *iova, uint64_t *desc_offset,
