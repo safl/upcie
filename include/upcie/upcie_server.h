@@ -293,6 +293,7 @@ struct upcie_server_conn {
 	uint32_t nmaps; ///< The server's maps_max when the client was admitted; 0 for an observer
 	struct upcie_server_channel *channels[UPCIE_SERVER_CHANNELS_MAX]; ///< NULL when free
 	int kept; ///< Ended, but its channels and mappings are kept, and the slot with them
+	int stranded; ///< Kept until the server ends: its release failed and no stop took
 	struct upcie_server_out *out_head; ///< The outbox, oldest first; NULL when empty
 	struct upcie_server_out *out_tail; ///< Its newest
 	uint32_t nout;                     ///< Messages in it
@@ -524,7 +525,8 @@ struct upcie_server_domain {
 
 	/**
 	 * Make a device reach none of a client's memory, for a client that went
-	 * while regions of it are still held, after release: return 0 when the
+	 * while regions of it are still held, or whose release failed, after
+	 * release: return 0 when the
 	 * device no longer reaches the client's memory and goes on serving the
 	 * other clients, as when the domain aborted only that client's queues,
 	 * UPCIE_SERVER_STOPPED when the domain stopped all of the device's DMA,
@@ -535,7 +537,9 @@ struct upcie_server_domain {
 	 * the thread that ends the release, which after release returned
 	 * -EINPROGRESS is the caller of upcie_server_done(), and after release
 	 * for the same conn, so what it needs of the connection must outlive
-	 * release
+	 * release. It runs for every device of the client, on that one thread
+	 * and under the base's lock, so it must not wait for a thread of another
+	 * device; it returns an errno for a device it cannot stop from there
 	 */
 	int (*stop)(void *arg, struct upcie_server_conn *conn, uint32_t dev_index);
 
@@ -546,10 +550,12 @@ struct upcie_server_domain {
 	 * entered and stop using the channels. A region the domain still holds,
 	 * as under a queue whose deletion failed, keeps every mapping of the
 	 * client in place. A domain without released frees what conn->domain
-	 * points to here. Return 0, or
-	 * -EINPROGRESS and finish with upcie_server_done(). A domain that waits
-	 * for a thread that takes the base's lock, as upcie_server_done() does,
-	 * returns -EINPROGRESS
+	 * points to here. Return 0; a negative errno when a device may still
+	 * reach the client's memory, as after a failed delete of a queue in heap
+	 * memory, for which the base calls stop as for a held region; or
+	 * -EINPROGRESS and finish with upcie_server_done(), whose err works the same. A domain
+	 * that waits for a thread that takes the base's lock, as upcie_server_done() does, returns
+	 * -EINPROGRESS
 	 */
 	int (*release)(void *arg, struct upcie_server_conn *conn);
 
@@ -1617,7 +1623,7 @@ upcie_server_devices_stop(struct upcie_server *srv, struct upcie_server_conn *co
 }
 
 static inline void
-upcie_server_release_finish(struct upcie_server *srv, struct upcie_server_conn *conn)
+upcie_server_release_finish(struct upcie_server *srv, struct upcie_server_conn *conn, int failed)
 {
 	int held, keep_memory = 0;
 
@@ -1636,12 +1642,17 @@ upcie_server_release_finish(struct upcie_server *srv, struct upcie_server_conn *
 	// and completes the requests through ch->conn, which must not name
 	// another client. No region is valid any more, so later requests of the
 	// channels fail
-	if (held) {
+	// A release that failed leaves the device reaching the memory as a held
+	// region does, but no put tells when it stops, so a failed stop keeps the
+	// memory until the server ends
+	if (held || (failed && conn->devs)) {
 		int err = upcie_server_devices_stop(srv, conn);
 
 		keep_memory = err != 0;
-		UPCIE_DEBUG("FAILED: client(%u) released with regions held; stop(%d)", conn->id,
-			    err);
+		UPCIE_DEBUG("FAILED: client(%u) released with regions held(%d) or failed(%d); "
+			    "stop(%d)",
+			    conn->id, held, failed, err);
+		conn->stranded = keep_memory && !held;
 		// The domain's stop may have put the last hold already
 		held = keep_memory || upcie_server_regions_held(conn);
 		conn->kept = held;
@@ -1728,9 +1739,9 @@ upcie_server_reclaim(struct upcie_server *srv)
 	for (int i = 0; i < UPCIE_SERVER_CONNS_MAX; ++i) {
 		struct upcie_server_conn *conn = &srv->conns[i];
 
-		if (conn->kept && !upcie_server_regions_held(conn)) {
+		if (conn->kept && !conn->stranded && !upcie_server_regions_held(conn)) {
 			conn->kept = 0;
-			upcie_server_release_finish(srv, conn);
+			upcie_server_release_finish(srv, conn, 0);
 			n += 1;
 		}
 	}
@@ -1752,17 +1763,21 @@ upcie_server_reclaim(struct upcie_server *srv)
 static inline void
 upcie_server_release(struct upcie_server *srv, struct upcie_server_conn *conn)
 {
+	int err = 0;
+
 	if ((conn->sock < 0) || conn->closing) {
 		return;
 	}
-	if (srv->domain.release && (!conn->observer || srv->domain.observable) &&
-	    (srv->domain.release(srv->domain.arg, conn) == -EINPROGRESS)) {
+	if (srv->domain.release && (!conn->observer || srv->domain.observable)) {
+		err = srv->domain.release(srv->domain.arg, conn);
+	}
+	if (err == -EINPROGRESS) {
 		conn->owed = 1;
 		conn->closing = 1;
 		return;
 	}
 
-	upcie_server_release_finish(srv, conn);
+	upcie_server_release_finish(srv, conn, err < 0);
 }
 
 /**
@@ -3203,7 +3218,9 @@ upcie_server_send(struct upcie_server *srv, struct upcie_server_conn *conn,
  *
  * May be called from any thread, but not from inside a callback, which returns
  * its answer instead. After a release, the base removes the
- * client's mappings, frees its heap memory and ends the connection; after a
+ * client's mappings, frees its heap memory and ends the connection, and a
+ * negative err has it stop the client's devices first, as release's own
+ * failure does; after a
  * command, it replies with err, or with no payload when err is 0. After a
  * command with UPCIE_IPC_HDR_FLAG_NO_REPLY it sends nothing, and a negative
  * err ends the connection.
@@ -3234,7 +3251,7 @@ upcie_server_done(struct upcie_server *srv, struct upcie_server_conn *conn, int 
 	}
 	upcie_server_owed_answered(srv, conn, err);
 	if (conn->closing) {
-		upcie_server_release_finish(srv, conn);
+		upcie_server_release_finish(srv, conn, err < 0);
 	} else if (conn->owed_cmd.flags & UPCIE_IPC_HDR_FLAG_NO_REPLY) {
 		if (err) {
 			shutdown(conn->sock, SHUT_RDWR);

@@ -1014,8 +1014,10 @@ deleted, and a request completed, before the memory under it is unmapped.
 
 A server cleans up the memory of a client that went, always. A domain that
 cannot delete a queue, or cannot tell that the device has stopped using a
-region, keeps holding the region, and the server then MUST make the device
-reach none of the client's memory before it unmaps anything. The domain first
+region, keeps holding the region, or reports that its release failed when
+the queue lies in memory of the server's, as the heap, and the server then
+MUST make the device reach none of the client's memory before it unmaps
+anything. The domain first
 tries what spares the other clients, as aborting only that client's queues.
 Failing that, the server stops all of the device's DMA, as by clearing Bus
 Master Enable in the command register or by a function reset, marks the
@@ -1029,7 +1031,8 @@ client's memory as for any release. No device reaches the old IOVAs, so a
 later mapping MAY be given them. Memory the domain entered stays the
 domain's. A server that cannot stop the device MUST leave the client's
 mappings and heap allocations in place rather than let another client be
-given their IOVAs while the device reaches them. Stopping the device takes it
+given their IOVAs while the device reaches them, until a held region is let
+go or, when none is held, until the server ends. Stopping the device takes it
 from its other clients too, which is the price of the cleanup.
 
 ## 11. Channels
