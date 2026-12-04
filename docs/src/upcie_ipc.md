@@ -232,9 +232,9 @@ may not send with `EPERM`.
 A client is attached to a device after `UPCIE_IPC_OP_ATTACH` for it
 succeeds. The first `UPCIE_IPC_OP_ATTACH` that succeeds gives the client its
 arrangement and the IOVA policy. A server MUST answer
-`UPCIE_IPC_OP_DMA_MAP`, `UPCIE_IPC_OP_HEAP_ALLOC` and
-`UPCIE_IPC_OP_MAP_REPORT` with `EPERM` before then, and
-`UPCIE_IPC_OP_DEVICE_GET_REGION_INFO`, `UPCIE_IPC_OP_DEVICE_RESET` and
+`UPCIE_IPC_OP_HEAP_ALLOC` with `EPERM` before then, and
+`UPCIE_IPC_OP_DEVICE_GET_REGION_INFO`, `UPCIE_IPC_OP_DEVICE_RESET`,
+`UPCIE_IPC_OP_DMA_MAP`, `UPCIE_IPC_OP_MAP_REPORT` and
 `UPCIE_IPC_OP_CHANNEL_CREATE` with `EPERM` for a device the client is not
 attached to.
 
@@ -277,7 +277,7 @@ operation says so.
 |---|---|---|
 | `EPROTO` | yes | the message is not a command, the command comes before `VERSION`, or a `VERSION` comes after it |
 | `EINVAL` | no | the command is shorter than its operation's structure |
-| `ENODEV` | no | an operation about a device names no device with `dev_index` |
+| `ENODEV` | no | `DEVICE_GET_INFO`, `DEVICE_GET_REGION_INFO`, `DEVICE_RESET`, `ATTACH`, `DMA_MAP`, `MAP_REPORT`, `CHANNEL_CREATE`, or a `DOMAIN` command that acts on a device, names no device with `dev_index` |
 | `EIO` | no | `DEVICE_GET_REGION_INFO`, `ATTACH`, `DMA_MAP`, `CHANNEL_CREATE`, or a `DOMAIN` command that acts on a device, names a device marked `UPCIE_IPC_DEV_FLAG_FAILED`, as section 10 says |
 | `EPERM` | no | an observer sends an operation it may not send, or a client sends an operation that needs it attached, as section 5 says, and is not |
 | `ENOSYS` | no | the server does not know the operation |
@@ -667,11 +667,13 @@ mapping it reported; it reports the removal instead, and the server unmaps
 the mapping and forgets it. When the client goes, the server unmaps what the
 client reported and did not remove, since the client cannot any more. A
 server MUST refuse a report that overlaps a mapping or its heap in the same
-address space, and MUST NOT unmap a reported mapping, at a removal or at the client's release, when its
-range overlaps a mapping made after the report, so that the unmap reaches no
-other mapping the server knows of. `dev_index` names a device whose
-attachment is in the address space whose descriptor the server passed. Neither the command nor the reply
-carries a descriptor.
+address space, and MUST NOT unmap a reported mapping, at a removal or at the
+client's release, when its range overlaps a mapping made after the report,
+so that the unmap reaches no other mapping the server knows of. `dev_index`
+names a device whose attachment is in the address space whose descriptor the
+server passed. A `removed` other than zero reports a removal, which names the
+mapping by the `kind`, `iova` and `nbytes` it was reported with. Neither the
+command nor the reply carries a descriptor.
 
 ```{literalinclude} ../../include/upcie/upcie_ipc_msg.h
 :language: c
