@@ -653,11 +653,12 @@ client_own(struct upcie_ipc_conn *conn, const struct upcie_ipc_attach *attach, i
 		err = client_identify(conn, iova, own, "memory mapped through the passed iommufd");
 	}
 	if (!err) {
-		err = iommufd_ioas_unmap(&ctx, iova, OWN_NBYTES);
-	}
-	if (!err) {
 		rep.removed = 1;
 		err = upcie_ipc_conn_map_report(conn, &rep);
+	}
+	if (!err && (iommufd_ioas_unmap(&ctx, iova, OWN_NBYTES) != -ENOENT)) {
+		printf("# FAILED: the server did not unmap a mapping reported removed\n");
+		err = -EIO;
 	}
 	munmap(own, OWN_NBYTES);
 	if (err) {
