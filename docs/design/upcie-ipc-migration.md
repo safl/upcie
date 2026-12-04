@@ -52,9 +52,10 @@ the new one for one release, as section 3 of `device-servers.md` says. The
 order of xNVMe pull requests:
 
 1. Bump `subprojects/upcie.wrap` to the uPCIe release of section 1. The
-   NVMe backend opens each device with `upcie_device_open_vfio_cdev()`,
-   `upcie_device_open_uio()` or `upcie_device_open_vfio_type1()` into
-   `ctrlr->dev`, then the controller with `nvme_controller_open_dmamem()`;
+   NVMe backend opens each device into a `struct upcie_aspace` with
+   `upcie_aspace_device_open()`, into `ctrlr->dev`, takes the heap's memory
+   from it with `upcie_aspace_mem_alloc()`, and then opens the controller with
+   `nvme_controller_open_dmamem()`;
    the three `nvme_controller_open_dmamem_*()` functions and their context
    structs are gone, and `ctrlr->func` is `ctrlr->dev.func`. Nothing else
    changes, and the HOMI jobs still run `nvme_cplane`.
@@ -63,7 +64,10 @@ order of xNVMe pull requests:
    change; `test_homi.py` and `test_homi_cuse.py` cover it.
 3. A upcie_ipc listener on the server base, beside the `nvme_cplane` one:
    VERSION, observers, ATTACH, BAR0 by region information, the heap, STATUS
-   and MAP_REPORT, with HOMI's own mappers for iommufd, type1 and no IOMMU.
+   and MAP_REPORT. The devices are added with `upcie_server_dev_add()` and
+   the address space with `upcie_server_use_aspace()`, which maps client
+   memory into an iommufd; HOMI adds its own mappers for dma-bufs, type1
+   and no IOMMU.
    Every controller stays in address space 0, as all attach to one IOAS or
    container, and dma-bufs are mapped per controller in `ops.dma_map` by
    `dev_index`. New cijoe tests speak upcie_ipc from Python, as `test_homi.py` does for
