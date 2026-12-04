@@ -226,7 +226,7 @@ upcie_server_notify(int sock, struct upcie_ipc_hdr *msg)
 /** Descriptors a channel may not take: room to accept clients and receive one message */
 #define UPCIE_SERVER_FDS_RESERVE (UPCIE_SERVER_CONNS_MAX + UPCIE_IPC_RECV_FDS_MAX + 16)
 #define UPCIE_SERVER_RING_NSLOTS 256   ///< A ring's entries when the client leaves it to the server
-#define UPCIE_SERVER_RING_NSLOTS_MAX 4096 ///< A ring's entries at most
+#define UPCIE_SERVER_RING_NSLOTS_MAX 4096 ///< A ring's slots at most, unless the domain says
 
 /**
  * A message the client's socket could not take yet, in a connection's outbox
@@ -559,6 +559,8 @@ struct upcie_server_domain {
 	uint32_t sq_slot_nbytes;
 	uint32_t cq_slot_nbytes;     ///< A slot of the completion ring, and a completion, likewise
 	uint32_t sq_entry_slots_max; ///< The most slots a request may take; 0 for 1
+	/** The most slots of a ring, a power of two; 0 for UPCIE_SERVER_RING_NSLOTS_MAX */
+	uint32_t ring_nslots_max;
 
 	/**
 	 * A channel was created; start taking from it. msg holds the reply's
@@ -2005,16 +2007,16 @@ upcie_server_fds_room(const struct upcie_server *srv)
 }
 
 static inline int
-upcie_server_ring_nslots(uint32_t proposed, uint32_t *nslots)
+upcie_server_ring_nslots(uint32_t proposed, uint32_t max, uint32_t *nslots)
 {
 	if (!proposed) {
-		*nslots = UPCIE_SERVER_RING_NSLOTS;
+		*nslots = (UPCIE_SERVER_RING_NSLOTS < max) ? UPCIE_SERVER_RING_NSLOTS : max;
 		return 0;
 	}
 	if (proposed & (proposed - 1)) {
 		return -EINVAL;
 	}
-	*nslots = (proposed < UPCIE_SERVER_RING_NSLOTS_MAX) ? proposed : UPCIE_SERVER_RING_NSLOTS_MAX;
+	*nslots = (proposed < max) ? proposed : max;
 
 	return 0;
 }
@@ -2032,6 +2034,7 @@ upcie_server_channel_create(struct upcie_server *srv, struct upcie_server_conn *
 		(conn->msg_nbytes_max < buf_nbytes) ? conn->msg_nbytes_max : buf_nbytes;
 	const struct upcie_server_domain *dom = &srv->domain;
 	uint32_t esz[2] = {dom->sq_slot_nbytes, dom->cq_slot_nbytes};
+	uint32_t nslots_max = dom->ring_nslots_max ? dom->ring_nslots_max : UPCIE_SERVER_RING_NSLOTS_MAX;
 	struct upcie_server_channel *ch;
 	uint64_t page;
 	int slot = -1, err;
@@ -2048,6 +2051,9 @@ upcie_server_channel_create(struct upcie_server *srv, struct upcie_server_conn *
 		if ((esz[i] < UPCIE_IPC_RING_SLOT_NBYTES_MIN) || (esz[i] & (esz[i] - 1))) {
 			return -EINVAL;
 		}
+	}
+	if (nslots_max & (nslots_max - 1)) {
+		return -EINVAL;
 	}
 	for (int i = 0; i < UPCIE_SERVER_CHANNELS_MAX; ++i) {
 		if (!conn->channels[i]) {
@@ -2074,9 +2080,9 @@ upcie_server_channel_create(struct upcie_server *srv, struct upcie_server_conn *
 	ch->dev_index = cmd->hdr.dev_index;
 	ch->sq_slot_nbytes = dom->sq_slot_nbytes;
 	ch->cq_slot_nbytes = dom->cq_slot_nbytes;
-	err = upcie_server_ring_nslots(cmd->sq_nslots, &ch->sq_nslots);
+	err = upcie_server_ring_nslots(cmd->sq_nslots, nslots_max, &ch->sq_nslots);
 	if (!err) {
-		err = upcie_server_ring_nslots(cmd->cq_nslots, &ch->cq_nslots);
+		err = upcie_server_ring_nslots(cmd->cq_nslots, nslots_max, &ch->cq_nslots);
 	}
 	if (err) {
 		free(ch);
