@@ -162,7 +162,7 @@ step switches all of them at once. The order:
    entries for batches, completion entries for the counter page, and the
    wake path for `NOTIFY_FD`. Needs items 5 to 8. oXIO's server honours
    `UPCIE_IPC_RING_FLAG_WAKE_AT`, and its clients wait for an armed ticket
-   with `upcie_ipc_chan_wait_for()`. On WSL2, waiting for the last of 8
+   with `upcie_ipc_channel_wait_for()`. On WSL2, waiting for the last of 8
    requests at 1 us each took 37 us against 19 us when woken at every
    completion, while 32 and more requests gained; the step measures this on
    a lab host before oXIO's clients wait so for small batches.
