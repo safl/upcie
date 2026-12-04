@@ -1,0 +1,113 @@
+# Moving HOMI and oXIO to upcie_ipc
+
+This plan is kept out of `docs/src`, as `device-servers.md` is. It takes the
+protocol on `wip` at 042fc35 as its base, and the inventories the xNVMe and
+oXIO sessions made of their code on 2026-12-04: xNVMe at b5bd6b989, oXIO at
+fb07cb80. Nothing in either project uses upcie_ipc yet, and nothing below has
+run against an IOMMU or a device.
+
+## 1. What the protocol must settle before 1.0
+
+A release of uPCIe that carries upcie_ipc is the first step of both
+migrations, and it freezes the wire format of 1.0. The items below change the
+wire format or the server base, so they are settled first. Each names who
+needs it and a proposal; the ones marked as a decision are for the
+maintainer.
+
+| # | Item | Needed by | Proposal |
+|---|---|---|---|
+| 1 | Payloads longer than 64 KiB: oXIO's status blob is 80672 bytes, its profile summary 64 KiB plus 296, its batches 128 KiB | oXIO | Keep `UPCIE_IPC_MSG_NBYTES_MAX` at 64 KiB. A domain passes a longer payload as a memfd, and the reply to `STATUS` may carry one memfd holding the domain's blob. Batches split, until channels carry them |
+| 2 | The domain decides how the heap is allocated, under one lock | HOMI (2 MiB granules, queue memory from the same heap) | `heap_alloc` and `heap_free` callbacks of the domain, called by the base under its lock; the base's allocator is the default |
+| 3 | A domain command names a device that need not exist | HOMI | A base helper the domain calls, which answers `ENODEV`, `EPERM` and `EIO` as the base does for its own operations. No wire change |
+| 4 | Address spaces other than the IOMMU's: a GPU VA per context, HOMI's IOMMU domain per controller, and no IOMMU at all (oXIO's emulated card) | oXIO, HOMI | `upcie_server_region_enter()` and each mapping take an address-space index, which the status already lists per mapping and per device, and a kind `UPCIE_IPC_ASPACE_KIND_DEVICE` for a device's own addresses. Whether the mediated arrangement may run without an IOMMU is a **decision** |
+| 5 | Channel entries longer than one slot (oXIO's operations run to 5704 bytes) | oXIO | An entry spans consecutive slots, with its length in the entry's header |
+| 6 | Channels that complete in order (oXIO's queues run in order, and clients pipeline 128 operations) | oXIO | A `CHANNEL_CREATE` flag by which the domain promises completion in order |
+| 7 | A wake that does not wait behind a pending command | oXIO | An eventfd per channel, passed in the reply to `CHANNEL_CREATE`, which the client signals instead of posting `CHANNEL_WAKE` |
+| 8 | `CHANNEL_DESTROY` waits without bound for the device | oXIO | The domain may abort what the device holds, and completes each aborted request with `ECANCELED` |
+| 9 | The teardown order: `upcie_server_term()` closes a client's socket after the domain's release, while HOMI's clients fail their in-flight commands only when the socket goes | HOMI | `upcie_server_term()` shuts every client's socket down first |
+| 10 | 1024 regions per client, counting mappings, heap allocations and domain memory together | HOMI (not measured whether any workload exceeds it) | A server field for the limit |
+| 11 | The heap's descriptor is -1 for a heap without an IOMMU | HOMI | The hostmem heap keeps its memfd, so that ATTACH can pass it |
+| 12 | The name of the NVMe domain, "nvme" or "xnvme-homi", which decides whether its header lives in uPCIe or in xNVMe | HOMI | A **decision**. Under "nvme" the header stays in uPCIe beside the NVMe driver it embeds |
+
+Items 5 to 8 concern channels only, which HOMI does not use, since its
+clients drive their NVMe queues themselves. If they are not settled before
+1.0, channels go into 1.0 marked as provisional, and 1.1 defines them.
+
+Two items are not about the wire and stay with the projects. Neither
+`struct upcie_ipc_conn` nor a connection's notices are safe to use from two
+threads, so xNVMe serialises its idle check with its requests.
+`upcie_ipc_mem` serves one device; mapping the heap once for several
+devices, and mapping through a type1 container, are client-side changes in
+uPCIe that xNVMe's GPU paths need.
+
+## 2. xNVMe and HOMI
+
+xNVMe ships its client and server together, and serves the old socket beside
+the new one for one release, as section 3 of `device-servers.md` says. The
+order of xNVMe pull requests:
+
+1. Bump `subprojects/upcie.wrap` to the uPCIe release of section 1, with
+   compile fixes only. The HOMI jobs still run `nvme_cplane`.
+2. Split HOMI's NVMe operations out of the `nvme_cplane` dispatch into
+   functions both transports call, and put the heap under one lock. No wire
+   change; `test_homi.py` and `test_homi_cuse.py` cover it.
+3. A upcie_ipc listener on the server base, beside the `nvme_cplane` one:
+   VERSION, observers, ATTACH, BAR0 by region information, the heap, STATUS
+   and MAP_REPORT, with HOMI's own mappers for iommufd, type1 and no IOMMU.
+   New cijoe tests speak upcie_ipc from Python, as `test_homi.py` does for
+   `nvme_cplane` today.
+4. The NVMe domain in the server: the controller's base, admin commands,
+   queue pairs in the heap and in client memory, release with the stop
+   callback, the status blob, and dma-bufs through `iommu_map_pa`.
+5. The host client over upcie_ipc, with MAP_REPORT for
+   `xnvme_buf_register()`, and a fallback to `nvme_cplane` for an old
+   server.
+6. The GPU paths: a dma-buf mapped per controller, and queues placed in it.
+   Only HIP has a CI job; served CUDA stays uncovered.
+7. `libxnvme_cplane.h` over the observer STATUS, with its signatures
+   unchanged. It can land before step 5.
+8. One release later, the removal of the `nvme_cplane` listener, the
+   fallback and the raw `nvme_cplane` tests. xNVMe's `xnvme_buf_register()`
+   without a server still maps through `nvme_cplane_iommu_*`, which moves onto
+   `iommufd.h` and `vfioctl.h` first. `nvme_cplane.h` can leave uPCIe after
+   that.
+
+Nothing in `include/upcie/nvme/` moves into xNVMe for the migration. The
+NVMe domain embeds `nvme_controller_base`, `nvme_ioqpair` and the command and
+completion structures, and uPCIe's own NVMe server test opens controllers
+with them.
+
+## 3. oXIO
+
+oXIO ships its server, its C client and its tools in one repository, so each
+step switches all of them at once. The order:
+
+1. A Rust mirror of `upcie_ipc_msg.h` with layout tests against the C
+   header, and tests of the specification's MUSTs over a socket pair. No
+   behaviour changes.
+2. The transport. VERSION, admission with refusal by text, the outbox and
+   observers; every oXIO request becomes a `DOMAIN` command with its payload
+   unchanged, the counter and client pages pass through a `DOMAIN` command,
+   and batches are posted `DOMAIN` commands split at 64 KiB. The server, the
+   C client, the `oxio` tool, `oxio-mgmt-server` and the tests switch
+   together, and fuzzing moves to the new framing. Needs item 1. oXIO stops
+   telling a dma-buf by `fstatfs()` on the serving thread.
+3. ATTACH with the domain's attach callback for context quotas, and release
+   with the stop callback, which destroys or resets the context.
+4. Memory as regions: registered memfds and imports become `DMA_MAP` and
+   `DMA_UNMAP`, and the client drains its queues before it unmaps, since
+   `DMA_UNMAP` answers `EBUSY` instead of waiting. VRAM, the heap and globals
+   are entered as domain memory. Needs item 4; the emulated card stays on
+   step 2 until it has an address space.
+5. Queues as channels: `CHANNEL_CREATE` with oXIO's payload, submission
+   entries for batches, completion entries for the counter page, and the
+   wake path for `NOTIFY_FD`. Needs items 5 to 8.
+6. The removal of oXIO's own operations, its framing and the old fuzz
+   harness.
+
+## 4. Decisions for the maintainer
+
+The name and home of the NVMe domain (item 12). Whether the mediated
+arrangement may run without an IOMMU (item 4), which oXIO's emulated card
+needs for steps 4 and 5. Whether items 5 to 8 go into 1.0, or channels ship
+as provisional.
