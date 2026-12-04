@@ -82,7 +82,12 @@ order of xNVMe pull requests:
    `xnvme_buf_register()` and `xnvme_buf_alloc()` run on any thread. One
    connection per thread would not do: a client's regions belong to its
    connection, so a buffer registered on one thread could not be freed on
-   another, and each connection takes one of the server's 64 slots.
+   another, and each connection takes one of the server's 64 slots. Every
+   allocation and registration then becomes a request over a socket,
+   serialised by the lock, where `nvme_cplane_iommu_*` is a direct call
+   today. The pull request reports xNVMe's perf-buf results, for register,
+   heap and lookup, before and after, with more than one thread, so that the
+   cost is known before it is merged.
 6. The GPU paths: a dma-buf mapped per controller, and queues placed in it.
    Only HIP has a CI job; served CUDA stays uncovered.
 7. `libxnvme_cplane.h` over the observer STATUS, with its signatures
