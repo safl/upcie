@@ -78,8 +78,15 @@ order of xNVMe pull requests:
    `DMA_MAP`. HOMI's release returns an errno when a delete of a queue in
    the heap failed or timed out, which has the base call stop before it
    frees the client's heap memory; queues in client memory are held as
-   regions instead. HOMI's stop returns 0 only when both deletes of the
-   client's queues succeeded or an abort was confirmed, and `UPCIE_SERVER_STOPPED` or an errno when a
+   regions instead. Stop runs for every controller of the client on the
+   thread that called `upcie_server_done()`, under the base's lock, and must
+   not wait for another controller's thread. HOMI's stop returns 0 for a
+   controller whose deletes succeeded, acts directly on the controller whose
+   thread it runs on, and returns an errno for any other, which has the base
+   clear Bus Master Enable; a client of several controllers whose release
+   fails on one may so fail another for all its clients. HOMI's stop returns
+   0 only when both deletes of the client's queues succeeded or an abort was
+   confirmed, and `UPCIE_SERVER_STOPPED` or an errno when a
    delete timed out, which fails the controller for every client. A reset of
    a failed controller no longer waits for its other clients, so HOMI needs a
    path that sets the controller up again after the reset: a new admin

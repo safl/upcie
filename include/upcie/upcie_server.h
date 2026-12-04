@@ -536,7 +536,9 @@ struct upcie_server_domain {
 	 * the thread that ends the release, which after release returned
 	 * -EINPROGRESS is the caller of upcie_server_done(), and after release
 	 * for the same conn, so what it needs of the connection must outlive
-	 * release
+	 * release. It runs for every device of the client, on that one thread
+	 * and under the base's lock, so it must not wait for a thread of another
+	 * device; it returns an errno for a device it cannot stop from there
 	 */
 	int (*stop)(void *arg, struct upcie_server_conn *conn, uint32_t dev_index);
 
