@@ -211,6 +211,8 @@ upcie_server_notify(int sock, struct upcie_ipc_hdr *msg)
 }
 
 #define UPCIE_SERVER_CONNS_MAX 64  ///< Connections a server holds at once, observers included
+/** Descriptors the base keeps open for owners whose closes are at the server's bound */
+#define UPCIE_SERVER_PARKED_MAX 1024
 #define UPCIE_SERVER_DEVS_MAX 64   ///< Devices a server serves, a bit each in a client's devs
 #define UPCIE_SERVER_MAPS_MAX 1024 ///< Mappings and heap allocations of one client
 #define UPCIE_SERVER_OUTBOX_NBYTES (64ULL << 20) ///< Default outbox_max_nbytes
@@ -578,18 +580,28 @@ struct upcie_server_domain {
 struct upcie_server {
 	/**
 	 * Close a descriptor a peer sent, or a connection's socket, on a thread
-	 * that serves no client; NULL closes it on the thread that steps.
-	 * close() waits on the peer for a file of a FUSE file system the peer
-	 * serves, without bound when the peer never answers, and closing a
-	 * connection's socket releases the descriptors of messages not yet
-	 * received. A server that waits on the thread that steps serves no client
-	 * meanwhile, and one closer that waits holds back every later close, so
-	 * the server bounds what waits, and at the bound waits in fd_close until
-	 * a descriptor has been closed. The base starts no thread, so the server
-	 * brings its own, and sets this after upcie_server_init().
+	 * that serves no client, without waiting; NULL closes it on the thread
+	 * that steps. close() waits on the peer for a file of a FUSE file system
+	 * the peer serves, without bound when the peer never answers. A server
+	 * that waits on the thread that steps serves no client meanwhile, and a
+	 * close that waits holds back every close queued behind it, so the
+	 * server queues the closes of each owner, the uid of the peer that sent
+	 * the descriptor, apart from other owners' and bounds what waits per
+	 * owner. The base starts no thread, so the server brings its own, and
+	 * sets this after upcie_server_init().
 	 */
-	void (*fd_close)(void *arg, int fd);
-	void *fd_close_arg;
+	void (*fd_close)(void *arg, int fd, uid_t owner);
+
+	/**
+	 * 1 when the closes of owner that wait are at the server's bound; the
+	 * base then reads no connection of owner, keeps what owner closes
+	 * instead of calling fd_close, up to UPCIE_SERVER_PARKED_MAX, and
+	 * accepts no connection while that could fill. The server calls
+	 * upcie_server_wake() when one of owner's closes is done. NULL for no
+	 * bound
+	 */
+	int (*fd_close_full)(void *arg, uid_t owner);
+	void *fd_close_arg; ///< Passed to fd_close and fd_close_full
 
 	int sock;                   ///< The listening socket, -1 when there is none
 	char path[108];             ///< Where it listens
@@ -631,6 +643,11 @@ struct upcie_server {
 	pthread_mutex_t lock; ///< Held by a step, and by an answer from another thread
 	int wake[2];          ///< A pipe; an answer from another thread wakes the poll with it
 	uint32_t wakes_pending; ///< A channel owes a CHANNEL_WAKE notice; atomic
+	struct {
+		int fd;
+		uid_t owner;
+	} parked[UPCIE_SERVER_PARKED_MAX]; ///< Kept from fd_close while their owner is at its bound
+	uint32_t nparked;
 	uint8_t buf[UPCIE_IPC_MSG_NBYTES_MAX] __attribute__((aligned(8))); ///< Holds a message, so aligned as one
 };
 
@@ -717,16 +734,74 @@ upcie_server_out_pop(struct upcie_server_conn *conn)
  * ENOTSOCK for anything else, so that only a FUSE file can make the close wait.
  */
 static inline void
-upcie_server_fd_close(struct upcie_server *srv, int fd)
+upcie_server_fd_close(struct upcie_server *srv, int fd, uid_t owner)
 {
 	const struct linger off = {0};
 
 	setsockopt(fd, SOL_SOCKET, SO_LINGER, &off, sizeof(off));
+	// The server bounds what waits per owner, so the base keeps what the
+	// owner closes past its bound, as from connections it keeps opening
+	if (srv->fd_close_full && (srv->nparked < UPCIE_SERVER_PARKED_MAX) &&
+	    srv->fd_close_full(srv->fd_close_arg, owner)) {
+		srv->parked[srv->nparked].fd = fd;
+		srv->parked[srv->nparked].owner = owner;
+		srv->nparked += 1;
+		return;
+	}
 	if (srv->fd_close) {
-		srv->fd_close(srv->fd_close_arg, fd);
+		srv->fd_close(srv->fd_close_arg, fd, owner);
 	} else {
 		close(fd);
 	}
+}
+
+/**
+ * Hand fd_close what the base kept of owners now below their bound; with all,
+ * everything it kept, as when the server ends
+ */
+static inline void
+upcie_server_parked_close(struct upcie_server *srv, int all)
+{
+	uint32_t kept = 0;
+
+	for (uint32_t i = 0; i < srv->nparked; ++i) {
+		int fd = srv->parked[i].fd;
+		uid_t owner = srv->parked[i].owner;
+
+		if (!all && srv->fd_close_full(srv->fd_close_arg, owner)) {
+			srv->parked[kept++] = srv->parked[i];
+			continue;
+		}
+		if (srv->fd_close) {
+			srv->fd_close(srv->fd_close_arg, fd, owner);
+		} else {
+			close(fd);
+		}
+	}
+	srv->nparked = kept;
+}
+
+/**
+ * Whether the base takes more from peers, a connection or a message: not
+ * while what it keeps of owners at their bound could fill with the
+ * descriptors of one message and the socket of every connection, since
+ * closing a peer's socket can wait as closing what the peer sent can
+ */
+static inline int
+upcie_server_parking_room(const struct upcie_server *srv)
+{
+	return srv->nparked + UPCIE_SERVER_CONNS_MAX + UPCIE_IPC_RECV_FDS_MAX <
+	       UPCIE_SERVER_PARKED_MAX;
+}
+
+/**
+ * Whether the closes of the connection's owner are at the server's bound, so
+ * that the base reads nothing more from it
+ */
+static inline int
+upcie_server_closes_full(const struct upcie_server *srv, const struct upcie_server_conn *conn)
+{
+	return srv->fd_close_full && srv->fd_close_full(srv->fd_close_arg, conn->cred.uid);
 }
 
 /**
@@ -734,11 +809,11 @@ upcie_server_fd_close(struct upcie_server *srv, int fd)
  * a descriptor of -1 was taken and is skipped
  */
 static inline void
-upcie_server_fds_close(struct upcie_server *srv, int *fds, uint32_t *nfds)
+upcie_server_fds_close(struct upcie_server *srv, uid_t owner, int *fds, uint32_t *nfds)
 {
 	for (uint32_t i = 0; i < *nfds; ++i) {
 		if (fds[i] >= 0) {
-			upcie_server_fd_close(srv, fds[i]);
+			upcie_server_fd_close(srv, fds[i], owner);
 		}
 	}
 	*nfds = 0;
@@ -1218,7 +1293,7 @@ upcie_server_release_finish(struct upcie_server *srv, struct upcie_server_conn *
 
 	upcie_server_out_free(conn);
 	if (conn->sock >= 0) {
-		upcie_server_fd_close(srv, conn->sock);
+		upcie_server_fd_close(srv, conn->sock, conn->cred.uid);
 	}
 	conn->sock = -1;
 	conn->domain = NULL;
@@ -1300,7 +1375,7 @@ upcie_server_adopt(struct upcie_server *srv, int sock)
 
 	err = upcie_server_peer_cred(sock, &cred);
 	if (err) {
-		upcie_server_fd_close(srv, sock);
+		upcie_server_fd_close(srv, sock, (uid_t)-1);
 		return err;
 	}
 	if (srv->admit) {
@@ -1314,7 +1389,7 @@ upcie_server_adopt(struct upcie_server *srv, int sock)
 	if ((admit == UPCIE_SERVER_ADMIT_REFUSE) ||
 	    ((admit == UPCIE_SERVER_ADMIT_MEDIATED) &&
 	     ((srv->aspace.kind == UPCIE_IPC_ASPACE_KIND_NONE) || !srv->pin_max_nbytes))) {
-		upcie_server_fd_close(srv, sock);
+		upcie_server_fd_close(srv, sock, cred.uid);
 		return -EPERM;
 	}
 
@@ -1325,14 +1400,14 @@ upcie_server_adopt(struct upcie_server *srv, int sock)
 		}
 	}
 	if (!conn) {
-		upcie_server_fd_close(srv, sock);
+		upcie_server_fd_close(srv, sock, cred.uid);
 		return -EMFILE;
 	}
 
 	if (admit != UPCIE_SERVER_ADMIT_OBSERVER) {
 		maps = calloc(UPCIE_SERVER_MAPS_MAX, sizeof(*maps));
 		if (!maps) {
-			upcie_server_fd_close(srv, sock);
+			upcie_server_fd_close(srv, sock, cred.uid);
 			return -ENOMEM;
 		}
 	}
@@ -1428,6 +1503,7 @@ upcie_server_term(struct upcie_server *srv)
 		unlink(srv->path);
 		srv->sock = -1;
 	}
+	upcie_server_parked_close(srv, 1);
 	pthread_mutex_unlock(&srv->lock);
 
 	close(srv->wake[0]);
@@ -1456,7 +1532,7 @@ upcie_server_pollfds(struct upcie_server *srv, struct pollfd *fds, int max)
 	if (n < max) {
 		fds[n++] = (struct pollfd){.fd = srv->wake[0], .events = POLLIN};
 	}
-	if ((srv->sock >= 0) && (n < max)) {
+	if ((srv->sock >= 0) && (n < max) && upcie_server_parking_room(srv)) {
 		fds[n++] = (struct pollfd){.fd = srv->sock, .events = POLLIN};
 	}
 	for (int i = 0; (i < UPCIE_SERVER_CONNS_MAX) && (n < max); ++i) {
@@ -1470,6 +1546,7 @@ upcie_server_pollfds(struct upcie_server *srv, struct pollfd *fds, int max)
 			events |= POLLOUT;
 		}
 		if (!conn->owed && (conn->nout < srv->outbox_read_max) &&
+		    !upcie_server_closes_full(srv, conn) && upcie_server_parking_room(srv) &&
 		    (!srv->domain.readable || srv->domain.readable(srv->domain.arg, conn))) {
 			events |= POLLIN;
 		}
@@ -2291,8 +2368,12 @@ upcie_server_step_locked(struct upcie_server *srv, int fd, short revents)
 	int n, err, close_after = 0;
 
 	if (fd == srv->sock) {
-		int sock = accept4(srv->sock, NULL, NULL, SOCK_CLOEXEC);
+		int sock;
 
+		if (!upcie_server_parking_room(srv)) {
+			return 0;
+		}
+		sock = accept4(srv->sock, NULL, NULL, SOCK_CLOEXEC);
 		if (sock < 0) {
 			return ((errno == EAGAIN) || (errno == EINTR)) ? 0 : -errno;
 		}
@@ -2332,13 +2413,14 @@ upcie_server_step_locked(struct upcie_server *srv, int fd, short revents)
 		}
 		return 0;
 	}
-	if (!(revents & POLLIN)) {
+	if (!(revents & POLLIN) || upcie_server_closes_full(srv, conn) ||
+	    !upcie_server_parking_room(srv)) {
 		return 0;
 	}
 
 	err = upcie_ipc_recv_all(conn->sock, msg, conn->msg_nbytes_max, fds, &nfds, MSG_DONTWAIT);
 	if (err) {
-		upcie_server_fds_close(srv, fds, &nfds);
+		upcie_server_fds_close(srv, conn->cred.uid, fds, &nfds);
 	}
 	if (err == -EAGAIN) {
 		return 0;
@@ -2356,7 +2438,7 @@ upcie_server_step_locked(struct upcie_server *srv, int fd, short revents)
 	} else if ((cmd.flags & UPCIE_IPC_HDR_FLAG_NO_REPLY) &&
 		   (((cmd.op != UPCIE_IPC_OP_DOMAIN) && (cmd.op != UPCIE_IPC_OP_CHANNEL_WAKE)) ||
 		    !conn->version_done || conn->observer)) {
-		upcie_server_fds_close(srv, fds, &nfds);
+		upcie_server_fds_close(srv, conn->cred.uid, fds, &nfds);
 		upcie_server_release(srv, conn);
 		return 0;
 	} else if ((cmd.op == UPCIE_IPC_OP_VERSION) && conn->version_done) {
@@ -2386,7 +2468,7 @@ upcie_server_step_locked(struct upcie_server *srv, int fd, short revents)
 			conn->version_done = !err;
 			close_after = (err != 0);
 			n = (int)version->hdr.nbytes;
-			upcie_server_fds_close(srv, fds, &nfds);
+			upcie_server_fds_close(srv, conn->cred.uid, fds, &nfds);
 			goto send;
 		}
 	} else if (!conn->version_done) {
@@ -2404,7 +2486,7 @@ upcie_server_step_locked(struct upcie_server *srv, int fd, short revents)
 		}
 	}
 
-	upcie_server_fds_close(srv, fds, &nfds);
+	upcie_server_fds_close(srv, conn->cred.uid, fds, &nfds);
 
 	if (n == -EINPROGRESS) {
 		conn->owed = 1;
@@ -2470,6 +2552,11 @@ upcie_server_step(struct upcie_server *srv, int fd, short revents)
 			for (int i = 0; i < UPCIE_SERVER_CONNS_MAX; ++i) {
 				upcie_server_wakes_flush(&srv->conns[i]);
 			}
+			pthread_mutex_unlock(&srv->lock);
+		}
+		if (srv->nparked) {
+			pthread_mutex_lock(&srv->lock);
+			upcie_server_parked_close(srv, 0);
 			pthread_mutex_unlock(&srv->lock);
 		}
 		return 0;
