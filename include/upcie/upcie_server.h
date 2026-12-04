@@ -614,10 +614,14 @@ struct upcie_server_domain {
 	int (*channel_close)(void *arg, struct upcie_server_channel *ch);
 
 	/**
-	 * Write the domain's blob of the status, nbytes of room; return its
-	 * bytes, or a negative errno
+	 * Write the domain's blob of the status, nbytes of room, at least
+	 * status_nbytes when the message has that much; return its bytes, or a
+	 * negative errno
 	 */
 	int (*status)(void *arg, void *buf, size_t nbytes);
+
+	/** The most bytes status writes, which the base keeps from the map entries */
+	uint32_t status_nbytes;
 
 	/**
 	 * Whether the base reads conn's next command; NULL reads every
@@ -1994,6 +1998,7 @@ upcie_server_status_fill(struct upcie_server *srv, const struct upcie_server_con
 {
 	struct upcie_ipc_status *status = (void *)((uint8_t *)msg + sizeof(*msg));
 	size_t avail = buf_nbytes - sizeof(*msg);
+	size_t blob = srv->domain.status ? srv->domain.status_nbytes : 0;
 	uint32_t nmaps = 0;
 	uint16_t nclients = 0, nmaps_fit;
 	uint64_t heap_used = 0;
@@ -2012,9 +2017,10 @@ upcie_server_status_fill(struct upcie_server *srv, const struct upcie_server_con
 	}
 
 	nmaps_fit = (nmaps < UINT16_MAX) ? (uint16_t)nmaps : UINT16_MAX;
+	// The maps give way to the domain's blob, which a reader may need whole
 	for (;;) {
-		err = upcie_ipc_status_init(status, avail, srv->ndevs, srv->naspaces, nmaps_fit,
-					    nclients);
+		err = upcie_ipc_status_init(status, (blob < avail) ? avail - blob : 0, srv->ndevs,
+					    srv->naspaces, nmaps_fit, nclients);
 		if (!err || !nmaps_fit) {
 			break;
 		}
