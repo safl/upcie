@@ -3783,6 +3783,168 @@ out:
 	return ret;
 }
 
+struct wait_later {
+	struct upcie_ipc_chan *chan;
+	uint32_t count; ///< For upcie_ipc_chan_wait_for(), or 0 for upcie_ipc_chan_wait()
+	int err;
+	int done;
+};
+
+static void *
+wait_main(void *arg)
+{
+	struct wait_later *w = arg;
+
+	w->err = w->count ? upcie_ipc_chan_wait_for(w->chan, w->count, 5000)
+			  : upcie_ipc_chan_wait(w->chan, 5000);
+	__atomic_store_n(&w->done, 1, __ATOMIC_RELEASE);
+	return NULL;
+}
+
+/**
+ * Publish one completion and return the wake-ups that reached the client
+ */
+static int
+publish_one(struct upcie_server_channel *ch, int client_fd)
+{
+	char byte;
+	int n = 0;
+
+	ch->cq_tail += 1;
+	upcie_server_channel_publish(ch);
+	while (recv(client_fd, &byte, 1, MSG_DONTWAIT) == 1) {
+		n += 1;
+	}
+	return n;
+}
+
+/**
+ * A client that waits for the last of 8 requests in flight is woken once, at
+ * the 8th completion, also when the tail wraps; without
+ * UPCIE_IPC_RING_FLAG_WAKE_AT, at every completion
+ */
+static int
+test_a_waiting_client_is_woken_once(void)
+{
+	static struct upcie_ipc_ring cq __attribute__((aligned(64)));
+	struct upcie_server_channel ch = {0};
+	struct upcie_ipc_chan chan = {0};
+	struct wait_later w = {.chan = &chan};
+	const uint32_t m = 8;
+	uint32_t wakes, at;
+	pthread_t thr;
+	int sv[2], ret = -1;
+
+	if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv)) {
+		return -1;
+	}
+	ch.cq = &cq;
+	ch.wake_fd = sv[0];
+	chan.cq = &cq;
+	chan.wake_fd = sv[1];
+	chan.info.cq_nslots = m;
+
+	cq.flags = UPCIE_IPC_RING_FLAG_NEED_WAKEUP;
+	wakes = 0;
+	for (uint32_t i = 0; i < m; ++i) {
+		wakes += (uint32_t)publish_one(&ch, sv[1]);
+	}
+	if (wakes != m) {
+		printf("# FAILED: without the flag; wakes(%u)\n", wakes);
+		goto out;
+	}
+
+	ch.cq_tail = UINT32_MAX - 3;
+	ch.cq_published = ch.cq_tail;
+	cq.wake_at = ch.cq_tail + m;
+	cq.flags = UPCIE_IPC_RING_FLAG_NEED_WAKEUP | UPCIE_IPC_RING_FLAG_WAKE_AT;
+	wakes = 0;
+	at = 0;
+	for (uint32_t i = 1; i <= m; ++i) {
+		int n = publish_one(&ch, sv[1]);
+
+		wakes += (uint32_t)n;
+		at = (n && !at) ? i : at;
+	}
+	if ((wakes != 1) || (at != m)) {
+		printf("# FAILED: with the flag; wakes(%u) at(%u)\n", wakes, at);
+		goto out;
+	}
+
+	cq.flags = 0;
+	chan.cq_head = ch.cq_tail;
+	w.count = chan.cq_head + m;
+	if (pthread_create(&thr, NULL, wait_main, &w)) {
+		goto out;
+	}
+	for (int i = 0; (i < 1000) && !(__atomic_load_n(&cq.flags, __ATOMIC_ACQUIRE) &
+					UPCIE_IPC_RING_FLAG_WAKE_AT);
+	     ++i) {
+		usleep(1000);
+	}
+	if (!(cq.flags & UPCIE_IPC_RING_FLAG_WAKE_AT) || (cq.wake_at != w.count)) {
+		printf("# FAILED: wait_for asked for no threshold; wake_at(%u)\n", cq.wake_at);
+		ch.cq_tail += m;
+		upcie_server_channel_publish(&ch);
+		pthread_join(thr, NULL);
+		goto out;
+	}
+	for (uint32_t i = 1; i < m; ++i) {
+		ch.cq_tail += 1;
+		upcie_server_channel_publish(&ch);
+	}
+	usleep(20000);
+	if (__atomic_load_n(&w.done, __ATOMIC_ACQUIRE)) {
+		printf("# FAILED: wait_for returned before the last completion\n");
+		pthread_join(thr, NULL);
+		goto out;
+	}
+	ch.cq_tail += 1;
+	upcie_server_channel_publish(&ch);
+	pthread_join(thr, NULL);
+	if (w.err || cq.flags) {
+		printf("# FAILED: wait_for; err(%d) flags(0x%x)\n", w.err, cq.flags);
+		goto out;
+	}
+	chan.cq_head = ch.cq_tail;
+
+	if ((upcie_ipc_chan_wait_for(&chan, chan.cq_head - 1, 10) != 0) ||
+	    (upcie_ipc_chan_wait_for(&chan, chan.cq_head + m + 1, 10) != -EINVAL) ||
+	    (upcie_ipc_chan_wait_for(&chan, chan.cq_head + 1, 10) != -ETIMEDOUT) || cq.flags) {
+		printf("# FAILED: wait_for beyond the ring, or a timeout\n");
+		goto out;
+	}
+	ch.cq_tail += m - 1;
+	upcie_server_channel_publish(&ch);
+	if ((upcie_ipc_chan_wait_for(&chan, chan.cq_head + m, 10) != -ETIMEDOUT) ||
+	    (upcie_ipc_chan_wait_for(&chan, chan.cq_head + m - 1, 10) != 0)) {
+		printf("# FAILED: wait_for with completions short of the count\n");
+		goto out;
+	}
+	ch.cq_tail += 1;
+	upcie_server_channel_publish(&ch);
+	chan.cq_head = ch.cq_tail;
+
+	// upcie_ipc_chan_wait() still returns at the first completion
+	w = (struct wait_later){.chan = &chan};
+	if (pthread_create(&thr, NULL, wait_main, &w)) {
+		goto out;
+	}
+	usleep(20000);
+	ch.cq_tail += 1;
+	upcie_server_channel_publish(&ch);
+	pthread_join(thr, NULL);
+	if (w.err) {
+		printf("# FAILED: wait; err(%d)\n", w.err);
+		goto out;
+	}
+	ret = 0;
+out:
+	close(sv[0]);
+	close(sv[1]);
+	return ret;
+}
+
 static int g_release_err; ///< What failing_release() returns
 
 static int
@@ -4689,6 +4851,7 @@ main(void)
 		{"a_failed_version_carries_the_servers_limits",
 		 test_a_failed_version_carries_the_servers_limits},
 		{"maps_give_way_to_the_domains_blob", test_maps_give_way_to_the_domains_blob},
+		{"a_waiting_client_is_woken_once", test_a_waiting_client_is_woken_once},
 		{"a_failed_release_stops_the_device", test_a_failed_release_stops_the_device},
 		{"dma_map_arguments_are_checked", test_dma_map_arguments_are_checked},
 		{"an_answer_given_later_acts_as_one_given_at_once",

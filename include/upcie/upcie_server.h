@@ -3449,7 +3449,7 @@ upcie_server_channel_complete(struct upcie_server_channel *ch, const void *cpl)
 
 /**
  * Make the completions placed since the last call visible to the client, and
- * wake it when it asked to be woken
+ * wake it when it asked to be woken and tail reached the count it waits for
  *
  * The wake-up is a message on the channel's wake socket, sent without
  * waiting; when the client's end holds as many as it takes, a wake-up waits
@@ -3458,12 +3458,22 @@ upcie_server_channel_complete(struct upcie_server_channel *ch, const void *cpl)
 static inline void
 upcie_server_channel_publish(struct upcie_server_channel *ch)
 {
+	uint32_t flags;
+
 	if (ch->cq_published == ch->cq_tail) {
 		return;
 	}
 	ch->cq_published = ch->cq_tail;
 	__atomic_store_n(&ch->cq->tail, ch->cq_tail, __ATOMIC_SEQ_CST);
-	if (__atomic_load_n(&ch->cq->flags, __ATOMIC_SEQ_CST) & UPCIE_IPC_RING_FLAG_NEED_WAKEUP) {
+	flags = __atomic_load_n(&ch->cq->flags, __ATOMIC_SEQ_CST);
+	if (!(flags & UPCIE_IPC_RING_FLAG_NEED_WAKEUP)) {
+		return;
+	}
+	if ((flags & UPCIE_IPC_RING_FLAG_WAKE_AT) &&
+	    ((int32_t)(ch->cq_tail - __atomic_load_n(&ch->cq->wake_at, __ATOMIC_ACQUIRE)) < 0)) {
+		return;
+	}
+	{
 		ssize_t UPCIE_UNUSED(rc) = send(ch->wake_fd, "", 1, MSG_DONTWAIT | MSG_NOSIGNAL);
 	}
 }

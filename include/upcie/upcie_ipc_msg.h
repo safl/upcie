@@ -832,8 +832,10 @@ struct upcie_ipc_ring {
 	uint32_t head;
 	/** Written by the consumer: UPCIE_IPC_RING_FLAG_* */
 	uint32_t flags;
+	/** Written by the consumer: the tail it waits for, with UPCIE_IPC_RING_FLAG_WAKE_AT */
+	uint32_t wake_at;
 	/** Reserved */
-	uint8_t _rsvd0[56];
+	uint8_t _rsvd0[52];
 	/** Written by the producer: the entries it has placed, from 0, wrapping at 2^32 */
 	uint32_t tail;
 	/** Reserved */
@@ -843,6 +845,7 @@ struct upcie_ipc_ring {
 UPCIE_STATIC_ASSERT(sizeof(struct upcie_ipc_ring) == 128, "upcie_ipc_ring")
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_ring, head) == 0, "upcie_ipc_ring.head")
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_ring, flags) == 4, "upcie_ipc_ring.flags")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_ring, wake_at) == 8, "upcie_ipc_ring.wake_at")
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_ring, tail) == 64, "upcie_ipc_ring.tail")
 
 /** In flags: the consumer waits for the producer's tail, and a wake-up */
@@ -852,6 +855,11 @@ UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_ring, tail) == 64, "upcie_ipc_ring
  * the completion ring, since every credit is held, and a wake-up
  */
 #define UPCIE_IPC_RING_FLAG_NEED_CREDIT 0x2U
+/**
+ * In the completion ring's flags, with NEED_WAKEUP: wake the client only once
+ * tail has reached wake_at
+ */
+#define UPCIE_IPC_RING_FLAG_WAKE_AT 0x4U
 
 /** The shortest slot of either ring */
 #define UPCIE_IPC_RING_SLOT_NBYTES_MIN 16

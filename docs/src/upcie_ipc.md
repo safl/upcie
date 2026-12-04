@@ -1166,6 +1166,17 @@ resumes. The client waits while the completion ring is empty, sets
 `UPCIE_IPC_RING_FLAG_NEED_CREDIT` while every credit is held, and depends on
 the submission ring's `tail` and the completion ring's `head`.
 
+A client that waits for more than one completion MAY write, in the completion
+ring's `wake_at`, the `tail` it waits for, and set
+`UPCIE_IPC_RING_FLAG_WAKE_AT` together with `UPCIE_IPC_RING_FLAG_NEED_WAKEUP`.
+It writes `wake_at` before the flags, with release ordering, and `wake_at`
+MUST lie at most the completion ring's `nslots` past its `head`. The server
+reads `wake_at` after it reads the flags, with acquire ordering, and MUST wake
+the client once the `tail` it writes has reached `wake_at`,
+computed modulo 2^32, and SHOULD NOT wake it before. The client MUST read
+`tail` again after every wake-up, so a server that wakes it earlier is
+correct, only slower. Without the flag, the server ignores `wake_at`.
+
 The server writes the completion ring's `tail`, then reads its `flags`, and
 wakes the client when `UPCIE_IPC_RING_FLAG_NEED_WAKEUP` is set. The client
 writes the submission ring's `tail`, then reads the submission ring's
