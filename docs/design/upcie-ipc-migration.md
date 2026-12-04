@@ -29,12 +29,10 @@ maintainer.
 | 9 | The teardown order: `upcie_server_term()` closes a client's socket after the domain's release, while HOMI's clients fail their in-flight commands only when the socket goes | HOMI | `upcie_server_term()` shuts every client's socket down first |
 | 10 | 1024 regions per client, counting mappings, heap allocations and domain memory together | HOMI (not measured whether any workload exceeds it) | A server field for the limit |
 | 11 | The heap's descriptor is -1 for a heap without an IOMMU | HOMI | The hostmem heap keeps its memfd, so that ATTACH can pass it |
-| 12 | The name of the NVMe domain, and where its header lives | HOMI | Decided: "nvme", with `include/upcie/nvme/nvme_ipc_msg.h` in uPCIe beside the NVMe structures it embeds. It moves with the NVMe driver, under the same name, if the driver moves to xNVMe. Open: the header is not committed, and needs a notice that a controller was reset and the client's queues are gone before step 4 of section 2 can use it |
+| 12 | The name of the NVMe domain, and where its header lives | HOMI | Decided: "nvme", with `include/upcie/nvme/nvme_ipc_msg.h` in uPCIe beside the NVMe structures it embeds. It moves with the NVMe driver, under the same name, if the driver moves to xNVMe. Done: the header defines `NVME_IPC_OP_CTRLR_RESET`, a notice to every client of a controller whose reset succeeded, and `NVME_IPC_OP_QPAIR_FREE` hands back a queue pair lost to it |
 | 13 | A process that drives its devices itself, without a server, as xNVMe does without HOMI, has a code path of its own | xNVMe | Decided: the process serves itself. `upcie_server_connect_local()` connects a client in the server's own process over a socket pair, whose requests step the server while they wait, so the served and the unserved case are one code path |
 
-Items 2 to 11 and 13 are done on `wip`, item 1 is decided against, and in
-item 12 the name and the place are decided while the header is not
-committed.
+Items 2 to 13 are done on `wip`, and item 1 is decided against.
 
 Items 5 to 8 concern channels only, which HOMI does not use, since its
 clients drive their NVMe queues themselves. They go into 0.1, as decided, so
