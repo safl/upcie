@@ -634,8 +634,9 @@ carries a descriptor.
 
 Its own statuses:
 
-* `EOPNOTSUPP`: the server has no heap, or the client is in
-  `UPCIE_IPC_ARRANGEMENT_MEDIATED`.
+* `EOPNOTSUPP`: the server has no heap, the client is in
+  `UPCIE_IPC_ARRANGEMENT_MEDIATED`, or none of the client's attachments is in
+  an address space that holds the heap.
 * `EINVAL`: it asks for zero bytes, or for an alignment that is not a power of
   two.
 * `ENOMEM`: the allocation is larger than the heap, or does not fit in it.
