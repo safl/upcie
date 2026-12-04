@@ -155,7 +155,10 @@ serve_dma_map(struct upcie_ipc_dma_map *dma, int *ndma, struct upcie_ipc_dma_map
 	if (*ndma == SERVER_MAPS_MAX) {
 		return -ENOSPC;
 	}
+	static uint64_t region;
+
 	cmd->desc_offset = 4096 * (uint64_t)(*ndma);
+	cmd->region = ++region;
 	dma[(*ndma)++] = *cmd;
 
 	return 0;
@@ -165,7 +168,7 @@ static int
 serve_dma_unmap(struct upcie_ipc_dma_map *dma, int *ndma, const struct upcie_ipc_dma_unmap *cmd)
 {
 	for (int i = 0; i < *ndma; ++i) {
-		if ((dma[i].address == cmd->address) && (dma[i].size == cmd->size)) {
+		if (dma[i].region == cmd->region) {
 			dma[i] = dma[--(*ndma)];
 			return 0;
 		}
@@ -850,10 +853,10 @@ test_region_info_grows_to_argsz(void)
 
 /**
  * DMA_MAP refuses a range that overlaps a mapping, and DMA_UNMAP removes only
- * a mapping named by its exact address and size
+ * the mapping its region handle names
  */
 static int
-test_dma_map_overlap_and_exact_unmap(void)
+test_dma_map_overlap_and_unmap_by_region(void)
 {
 	struct upcie_ipc_dma_map map = {
 		.flags = UPCIE_IPC_DMA_MAP_FLAG_READ | UPCIE_IPC_DMA_MAP_FLAG_WRITE,
@@ -882,12 +885,12 @@ test_dma_map_overlap_and_exact_unmap(void)
 		printf("# FAILED: an overlapping dma map; err(%d)\n", err);
 		return -1;
 	}
-	err = upcie_ipc_conn_dma_unmap(&conn, 0x200000, 0x100000);
+	err = upcie_ipc_conn_dma_unmap(&conn, map.region + 1);
 	if (err != -ENOENT) {
-		printf("# FAILED: unmap of part of a mapping; err(%d)\n", err);
+		printf("# FAILED: unmap of no mapping; err(%d)\n", err);
 		return -1;
 	}
-	err = upcie_ipc_conn_dma_unmap(&conn, 0x200000, 0x200000);
+	err = upcie_ipc_conn_dma_unmap(&conn, map.region);
 	if (err) {
 		printf("# FAILED: unmap; err(%d)\n", err);
 		return -1;
@@ -1228,7 +1231,7 @@ main(void)
 		{"observer_reads_and_changes_nothing", test_observer_reads_and_changes_nothing},
 		{"device_info_and_unknown_device", test_device_info_and_unknown_device},
 		{"region_info_grows_to_argsz", test_region_info_grows_to_argsz},
-		{"dma_map_overlap_and_exact_unmap", test_dma_map_overlap_and_exact_unmap},
+		{"dma_map_overlap_and_unmap_by_region", test_dma_map_overlap_and_unmap_by_region},
 		{"status_of_another_version", test_status_of_another_version},
 		{"info_cap_chain_is_checked", test_info_cap_chain_is_checked},
 	};

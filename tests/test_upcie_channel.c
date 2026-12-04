@@ -719,7 +719,7 @@ buf_map(struct client *c, struct buf *b, uint64_t nbytes, uint32_t flags)
 static int
 buf_unmap(struct client *c, struct buf *b)
 {
-	int err = upcie_ipc_conn_dma_unmap(&c->conn, b->iova, b->nbytes);
+	int err = upcie_ipc_conn_dma_unmap(&c->conn, b->region);
 
 	if (!err) {
 		munmap(b->va, b->nbytes);
@@ -877,7 +877,7 @@ test_mediated_attach_gives_nothing_of_the_device(void)
 		printf("# FAILED: reset; err(%d)\n", err);
 		goto out;
 	}
-	err = upcie_ipc_conn_heap_alloc(&c.conn, 4096, 0, &offset);
+	err = upcie_ipc_conn_heap_alloc(&c.conn, 4096, 0, &offset, NULL);
 	if (err != -EOPNOTSUPP) {
 		printf("# FAILED: heap alloc; err(%d)\n", err);
 		goto out;
@@ -1179,7 +1179,7 @@ test_a_held_region_is_not_unmapped(void)
 		printf("# FAILED: the server did not take the request\n");
 		goto out;
 	}
-	err = upcie_ipc_conn_dma_unmap(&c.conn, b.iova, b.nbytes);
+	err = upcie_ipc_conn_dma_unmap(&c.conn, b.region);
 	if (err != -EBUSY) {
 		printf("# FAILED: unmap of a held region; err(%d)\n", err);
 		goto out;
@@ -1588,7 +1588,7 @@ test_mapping_needs_the_clients_access(void)
 	}
 	map = (struct upcie_ipc_dma_map){.flags = UPCIE_IPC_DMA_MAP_FLAG_READ, .size = BUF_NBYTES};
 	err = upcie_ipc_conn_dma_map(&c.conn, &map, ro);
-	if (err || upcie_ipc_conn_dma_unmap(&c.conn, map.address, map.size)) {
+	if (err || upcie_ipc_conn_dma_unmap(&c.conn, map.region)) {
 		printf("# FAILED: read through a read-only descriptor; err(%d)\n", err);
 		goto out;
 	}
@@ -1658,30 +1658,254 @@ out:
 	return ret;
 }
 
-static int
-test_a_described_mapping_has_no_region(void)
-{
-	struct upcie_ipc_dma_map map = {
-		.flags = UPCIE_IPC_DMA_MAP_FLAG_WRITE,
-		.size = BUF_NBYTES,
-		.page_size = DESCRIBED_PAGE_SIZE,
-	};
-	struct client c;
-	int fd, err, ret = -1;
+static uint32_t g_failed_unmaps;
 
-	fd = memfd_create("upcie-test-described", MFD_CLOEXEC);
-	if ((fd < 0) || ftruncate(fd, BUF_NBYTES) || client_open(&c, 0)) {
+static int
+failing_dma_unmap(void *UPCIE_UNUSED(arg), uint64_t UPCIE_UNUSED(iova),
+		  uint64_t UPCIE_UNUSED(size))
+{
+	g_failed_unmaps += 1;
+
+	return -EIO;
+}
+
+static int
+dispatch_map(struct upcie_server *srv, struct upcie_ipc_dma_map *map, int fd)
+{
+	int reply_fds[UPCIE_IPC_FDS_MAX];
+	uint32_t reply_nfds = 0;
+
+	map->hdr = (struct upcie_ipc_hdr){.op = UPCIE_IPC_OP_DMA_MAP,
+					  .nbytes = sizeof(*map),
+					  .flags = UPCIE_IPC_HDR_TYPE_COMMAND};
+	map->argsz = sizeof(*map) - sizeof(map->hdr);
+
+	return upcie_server_dispatch(srv, &srv->conns[0], &map->hdr, &fd, 1, reply_fds,
+				     &reply_nfds);
+}
+
+static int
+dispatch_free(struct upcie_server *srv, uint16_t op, uint64_t name)
+{
+	union {
+		struct upcie_ipc_dma_unmap unmap;
+		struct upcie_ipc_heap_alloc alloc;
+	} cmd = {0};
+	int reply_fds[UPCIE_IPC_FDS_MAX];
+	uint32_t reply_nfds = 0;
+
+	if (op == UPCIE_IPC_OP_DMA_UNMAP) {
+		cmd.unmap.hdr.nbytes = sizeof(cmd.unmap);
+		cmd.unmap.argsz = sizeof(cmd.unmap) - sizeof(cmd.unmap.hdr);
+		cmd.unmap.region = name;
+	} else {
+		cmd.alloc.hdr.nbytes = sizeof(cmd.alloc);
+		cmd.alloc.nbytes = name;
+	}
+	cmd.unmap.hdr.op = op;
+	cmd.unmap.hdr.flags = UPCIE_IPC_HDR_TYPE_COMMAND;
+	if (op == UPCIE_IPC_OP_HEAP_FREE) {
+		cmd.alloc.offset = name;
+	}
+
+	return upcie_server_dispatch(srv, &srv->conns[0], &cmd.unmap.hdr, NULL, 0, reply_fds,
+				     &reply_nfds);
+}
+
+/**
+ * Every mapping and heap allocation is a region, also one the device reaches
+ * through a description. The domain holds a region outside requests, as under
+ * a queue, which keeps it from being unmapped or freed, and it enters memory
+ * of its own, which requests name as they name the client's
+ */
+static int
+test_the_domain_holds_and_enters_regions(void)
+{
+	static struct upcie_server srv;
+	static struct dmamem dmem;
+	static struct dmamem_heap heap;
+	struct upcie_ipc_dma_map map = {.flags = UPCIE_IPC_DMA_MAP_FLAG_WRITE, .size = BUF_NBYTES};
+	struct upcie_ipc_heap_alloc alloc = {.hdr = {.op = UPCIE_IPC_OP_HEAP_ALLOC,
+						     .nbytes = sizeof(alloc),
+						     .flags = UPCIE_IPC_HDR_TYPE_COMMAND},
+					     .nbytes = 4096};
+	struct upcie_ipc_ring_buf buf = {.offset = 4096, .nbytes = 4096};
+	struct upcie_server_conn *conn;
+	struct upcie_server_map *held = NULL, *other = NULL;
+	int reply_fds[UPCIE_IPC_FDS_MAX];
+	uint32_t reply_nfds = 0;
+	uint64_t iova = 0, entered = 0, stale;
+	int sv[2], sv2[2], fd, n, ret = -1;
+
+	fd = memfd_create("upcie-test-regions", MFD_CLOEXEC);
+	if ((fd < 0) || ftruncate(fd, BUF_NBYTES) || upcie_server_init(&srv) ||
+	    socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) || upcie_server_adopt(&srv, sv[0]) ||
+	    dmamem_from_memfd(&dmem, NULL, SERVER_HEAP_NBYTES, 4096) ||
+	    dmamem_heap_init(&heap, &dmem, 4096)) {
 		return -1;
 	}
-	err = upcie_ipc_conn_dma_map(&c.conn, &map, fd);
-	if (err || map.region || upcie_ipc_conn_dma_unmap(&c.conn, map.address, map.size)) {
-		printf("# FAILED: err(%d) region(0x%" PRIx64 ")\n", err, map.region);
+	srv.ndevs = 1;
+	srv.heap = &heap;
+	srv.aspace.kind = UPCIE_IPC_ASPACE_KIND_NONE;
+	srv.aspace.iova_policy = UPCIE_IPC_IOVA_POLICY_PHYS;
+	srv.ops = (struct upcie_server_aspace_ops){.dma_map = test_dma_map,
+						   .dma_unmap = test_dma_unmap};
+	conn = &srv.conns[0];
+
+	// A mapping without an IOMMU, which the device reaches by its description
+	map.page_size = DESCRIBED_PAGE_SIZE;
+	n = dispatch_map(&srv, &map, fd);
+	buf.region = map.region;
+	if ((n < 0) || !map.region ||
+	    upcie_server_region_get(conn, &buf, UPCIE_IPC_DMA_MAP_FLAG_WRITE, &iova, &held) ||
+	    (held->desc_offset != map.desc_offset)) {
+		printf("# FAILED: a described mapping; n(%d) region(0x%" PRIx64 ")\n", n,
+		       map.region);
 		goto out;
 	}
+	n = dispatch_free(&srv, UPCIE_IPC_OP_DMA_UNMAP, map.region);
+	if (n != -EBUSY) {
+		printf("# FAILED: unmap of a region the domain holds; n(%d)\n", n);
+		goto out;
+	}
+	upcie_server_region_put(held);
+	if (upcie_server_region_remove(conn, map.region) != -ENOENT) {
+		printf("# FAILED: the domain removed the client's mapping\n");
+		goto out;
+	}
+	srv.ops.dma_unmap = failing_dma_unmap;
+	n = dispatch_free(&srv, UPCIE_IPC_OP_DMA_UNMAP, map.region);
+	srv.ops.dma_unmap = test_dma_unmap;
+	if ((n != -EIO) ||
+	    upcie_server_region_get(conn, &buf, UPCIE_IPC_DMA_MAP_FLAG_WRITE, &iova, &held)) {
+		printf("# FAILED: a mapping whose unmap failed; n(%d)\n", n);
+		goto out;
+	}
+	upcie_server_region_put(held);
+	stale = map.region;
+	if ((dispatch_free(&srv, UPCIE_IPC_OP_DMA_UNMAP, map.region) < 0) ||
+	    (dispatch_free(&srv, UPCIE_IPC_OP_DMA_UNMAP, map.region) != -ENOENT)) {
+		printf("# FAILED: unmap once the domain let go\n");
+		goto out;
+	}
+	// The next mapping takes the slot, and the first handle names nothing
+	n = dispatch_map(&srv, &map, fd);
+	buf.region = stale;
+	if ((n < 0) || (map.region == stale) ||
+	    (dispatch_free(&srv, UPCIE_IPC_OP_DMA_UNMAP, stale) != -ENOENT) ||
+	    (upcie_server_region_get(conn, &buf, UPCIE_IPC_DMA_MAP_FLAG_WRITE, &iova, &held) !=
+	     -ESTALE) ||
+	    (dispatch_free(&srv, UPCIE_IPC_OP_DMA_UNMAP, map.region) < 0)) {
+		printf("# FAILED: a stale handle; n(%d)\n", n);
+		goto out;
+	}
+
+	n = upcie_server_dispatch(&srv, conn, &alloc.hdr, NULL, 0, reply_fds, &reply_nfds);
+	buf = (struct upcie_ipc_ring_buf){.region = alloc.region, .nbytes = 4096};
+	if ((n < 0) || !alloc.region ||
+	    upcie_server_region_get(conn, &buf,
+				    UPCIE_IPC_DMA_MAP_FLAG_READ | UPCIE_IPC_DMA_MAP_FLAG_WRITE, &iova,
+				    &held) ||
+	    (dispatch_free(&srv, UPCIE_IPC_OP_HEAP_FREE, alloc.offset) != -EBUSY)) {
+		printf("# FAILED: a heap allocation the domain holds; n(%d)\n", n);
+		goto out;
+	}
+	upcie_server_region_put(held);
+	if (dispatch_free(&srv, UPCIE_IPC_OP_HEAP_FREE, alloc.offset) < 0) {
+		printf("# FAILED: free once the domain let go\n");
+		goto out;
+	}
+
+	if (upcie_server_region_enter(conn, 0x10000, 8192, UPCIE_IPC_DMA_MAP_NO_DESC,
+				      UPCIE_IPC_DMA_MAP_FLAG_READ, &entered) ||
+	    !entered) {
+		printf("# FAILED: enter\n");
+		goto out;
+	}
+	buf = (struct upcie_ipc_ring_buf){.region = entered, .offset = 4096, .nbytes = 4096};
+	if (upcie_server_region_get(conn, &buf, UPCIE_IPC_DMA_MAP_FLAG_WRITE, &iova, &other) !=
+		    -EACCES ||
+	    upcie_server_region_get(conn, &buf, UPCIE_IPC_DMA_MAP_FLAG_READ, &iova, &held) ||
+	    (iova != 0x11000)) {
+		printf("# FAILED: a request naming the domain's memory; iova(0x%" PRIx64 ")\n",
+		       iova);
+		goto out;
+	}
+	// The domain's memory lies in the address space, as a client's mappings do
+	srv.aspace.iova_policy = UPCIE_IPC_IOVA_POLICY_VA;
+	map.address = 0x11000;
+	n = dispatch_map(&srv, &map, fd);
+	srv.aspace.iova_policy = UPCIE_IPC_IOVA_POLICY_PHYS;
+	if (n != -EEXIST) {
+		printf("# FAILED: a mapping over the domain's memory; n(%d)\n", n);
+		goto out;
+	}
+	if ((dispatch_free(&srv, UPCIE_IPC_OP_DMA_UNMAP, entered) != -ENOENT) ||
+	    (upcie_server_region_remove(conn, entered) != -EBUSY)) {
+		printf("# FAILED: the client or the domain removed a held region\n");
+		goto out;
+	}
+	upcie_server_region_put(held);
+	if (upcie_server_region_remove(conn, entered) ||
+	    (upcie_server_region_get(conn, &buf, UPCIE_IPC_DMA_MAP_FLAG_READ, &iova, &held) !=
+	     -ESTALE) ||
+	    (upcie_server_region_remove(conn, entered) != -ENOENT)) {
+		printf("# FAILED: after removing the domain's region\n");
+		goto out;
+	}
+	if ((upcie_server_region_enter(conn, UINT64_MAX - 4095, 8192, UPCIE_IPC_DMA_MAP_NO_DESC,
+				       UPCIE_IPC_DMA_MAP_FLAG_READ, &entered) != -EINVAL) ||
+	    upcie_server_region_enter(conn, 0x10000, 8192, 4096, UPCIE_IPC_DMA_MAP_FLAG_READ,
+				      &entered)) {
+		printf("# FAILED: enter a range that wraps, or a described one\n");
+		goto out;
+	}
+	buf = (struct upcie_ipc_ring_buf){.region = entered, .nbytes = 4096};
+	if (upcie_server_region_get(conn, &buf, UPCIE_IPC_DMA_MAP_FLAG_READ, &iova, &held) ||
+	    (held->desc_offset != 4096)) {
+		printf("# FAILED: the description of the domain's memory\n");
+		goto out;
+	}
+	upcie_server_region_put(held);
+	// Removing a region gives its slot back
+	for (int i = 0; i < 2 * UPCIE_SERVER_MAPS_MAX; ++i) {
+		uint64_t handle;
+
+		if (upcie_server_region_enter(conn, 0x20000, 4096, UPCIE_IPC_DMA_MAP_NO_DESC,
+					      UPCIE_IPC_DMA_MAP_FLAG_READ, &handle) ||
+		    upcie_server_region_remove(conn, handle)) {
+			printf("# FAILED: enter and remove %d\n", i);
+			goto out;
+		}
+	}
+	// The domain's memory and the heap count against no pin limit
+	n = upcie_server_dispatch(&srv, conn, &alloc.hdr, NULL, 0, reply_fds, &reply_nfds);
+	srv.pin_max_nbytes = BUF_NBYTES;
+	map.page_size = 4096;
+	if ((n < 0) || (dispatch_map(&srv, &map, fd) < 0) ||
+	    (dispatch_free(&srv, UPCIE_IPC_OP_DMA_UNMAP, map.region) < 0)) {
+		printf("# FAILED: a mapping up to the pin limit; n(%d)\n", n);
+		goto out;
+	}
+	// The release frees the heap allocations: the next client gets all of it
+	upcie_server_release(&srv, conn);
+	alloc.nbytes = SERVER_HEAP_NBYTES;
+	if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv2) || upcie_server_adopt(&srv, sv2[0]) ||
+	    (srv.conns[0].sock != sv2[0]) ||
+	    (upcie_server_dispatch(&srv, conn, &alloc.hdr, NULL, 0, reply_fds, &reply_nfds) < 0)) {
+		printf("# FAILED: the heap after the release\n");
+		close(sv2[1]);
+		goto out;
+	}
+	close(sv2[1]);
 	ret = 0;
 out:
-	client_close(&c);
+	upcie_server_release(&srv, conn);
+	close(sv[1]);
 	close(fd);
+	upcie_server_term(&srv);
+	dmamem_heap_term(&heap);
+	dmamem_destroy(&dmem);
 	return ret;
 }
 
@@ -1793,6 +2017,49 @@ out:
 }
 
 /**
+ * Under UPCIE_IPC_IOVA_POLICY_VA a client asks the server to choose the IOVA,
+ * as for a dma-buf, which has no address in the client; the test's mapper
+ * refuses to map at a client's address
+ */
+static int
+test_a_direct_client_lets_the_server_choose(void)
+{
+	struct upcie_ipc_dma_map map = {.flags = UPCIE_IPC_DMA_MAP_FLAG_WRITE,
+					.size = BUF_NBYTES,
+					.address = 0x40000000};
+	struct client c;
+	int fd, err, ret = -1;
+
+	fd = memfd_create("upcie-test-any-iova", MFD_CLOEXEC);
+	if ((fd < 0) || ftruncate(fd, BUF_NBYTES) || domain_say(DOMAIN_ADMIT_DIRECT) ||
+	    client_open(&c, 0)) {
+		return -1;
+	}
+	if ((c.attach.arrangement != UPCIE_IPC_ARRANGEMENT_DIRECT) ||
+	    (c.attach.iova_policy != UPCIE_IPC_IOVA_POLICY_VA)) {
+		printf("# FAILED: not direct under the VA policy\n");
+		goto out;
+	}
+	err = upcie_ipc_conn_dma_map(&c.conn, &map, fd);
+	if (err != -EINVAL) {
+		printf("# FAILED: the client's own address; err(%d)\n", err);
+		goto out;
+	}
+	map.flags |= UPCIE_IPC_DMA_MAP_FLAG_ANY_IOVA;
+	map.address = 0;
+	err = upcie_ipc_conn_dma_map(&c.conn, &map, fd);
+	if (err || !map.address || !map.region || upcie_ipc_conn_dma_unmap(&c.conn, map.region)) {
+		printf("# FAILED: an IOVA the server chooses; err(%d)\n", err);
+		goto out;
+	}
+	ret = 0;
+out:
+	client_close(&c);
+	close(fd);
+	return ret;
+}
+
+/**
  * A client asks for the mediated arrangement of a server that has no limit on
  * what such a client pins, which the server refuses, as it refuses to admit one
  */
@@ -1874,6 +2141,8 @@ test_a_late_put_outlives_the_client(void)
 		return -1;
 	}
 	srv.aspace.kind = UPCIE_IPC_ASPACE_KIND_IOMMUFD;
+	srv.ops.dma_unmap = failing_dma_unmap;
+	g_failed_unmaps = 0;
 	srv.domain = (struct upcie_server_domain){
 		.release = early_release,
 		.sq_entry_nbytes = sizeof(struct req),
@@ -1898,8 +2167,9 @@ test_a_late_put_outlives_the_client(void)
 	}
 
 	upcie_server_release(&srv, conn);
-	if ((conn->sock != -1) || !conn->kept) {
-		printf("# FAILED: the connection was not ended, or its slot not kept\n");
+	if ((conn->sock != -1) || !conn->kept || g_failed_unmaps || !map->used) {
+		printf("# FAILED: the connection was not ended, or its slot or mapping not "
+		       "kept\n");
 		goto out;
 	}
 	if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv2) || upcie_server_adopt(&srv, sv2[0])) {
@@ -2255,12 +2525,13 @@ main(void)
 		{"mapping_needs_the_clients_access", test_mapping_needs_the_clients_access},
 		{"a_full_map_table_holds_back_only_its_client",
 		 test_a_full_map_table_holds_back_only_its_client},
-		{"a_described_mapping_has_no_region", test_a_described_mapping_has_no_region},
+		{"the_domain_holds_and_enters_regions", test_the_domain_holds_and_enters_regions},
 		{"wake_notices_do_not_pile_up", test_wake_notices_do_not_pile_up},
 		{"reaping_wakes_only_a_server_short_of_credits",
 		 test_reaping_wakes_only_a_server_short_of_credits},
 		{"a_client_may_ask_for_its_arrangement", test_a_client_may_ask_for_its_arrangement},
 		{"mediated_needs_a_pin_limit", test_mediated_needs_a_pin_limit},
+		{"a_direct_client_lets_the_server_choose", test_a_direct_client_lets_the_server_choose},
 		{"a_late_put_outlives_the_client", test_a_late_put_outlives_the_client},
 		{"a_peers_descriptors_go_to_fd_close", test_a_peers_descriptors_go_to_fd_close},
 		{"a_channel_the_domain_did_not_close_stays",

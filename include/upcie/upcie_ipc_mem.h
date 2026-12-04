@@ -36,6 +36,7 @@ struct upcie_ipc_mem_map {
 	uint64_t vaddr;                 ///< Start, where the registry's backing starts
 	uint64_t nbytes;                ///< Length
 	uint64_t iova;                  ///< Where the devices reach it
+	uint64_t region;                ///< Its region handle, 0 when reported
 	int reported;                   ///< 1: mapped by this process; 0: by UPCIE_IPC_OP_DMA_MAP
 	struct upcie_ipc_mem_map *next; ///< List linkage
 };
@@ -148,10 +149,10 @@ upcie_ipc_mem_adopt(struct upcie_ipc_mem *mem, void *vaddr, uint64_t nbytes,
 }
 
 /**
- * Undo a mapping this client made
+ * Undo a mapping this client made; the server unmaps a reported one
  *
- * @return 0 on success, negative errno as upcie_ipc_conn_dma_unmap(),
- *         iommufd_ioas_unmap() or upcie_ipc_conn_map_report()
+ * @return 0 on success, negative errno as upcie_ipc_conn_dma_unmap() or
+ *         upcie_ipc_conn_map_report()
  */
 static inline int
 upcie_ipc_mem_unmap(struct upcie_ipc_mem *mem, const struct upcie_ipc_mem_map *map)
@@ -162,15 +163,9 @@ upcie_ipc_mem_unmap(struct upcie_ipc_mem *mem, const struct upcie_ipc_mem_map *m
 		.kind = UPCIE_IPC_MAP_KIND_HOST,
 		.removed = 1,
 	};
-	int err;
 
 	if (!map->reported) {
-		return upcie_ipc_conn_dma_unmap(mem->conn, map->iova, map->nbytes);
-	}
-
-	err = iommufd_ioas_unmap(&mem->aspace, map->iova, map->nbytes);
-	if (err) {
-		return err;
+		return upcie_ipc_conn_dma_unmap(mem->conn, map->region);
 	}
 
 	return upcie_ipc_conn_map_report(mem->conn, &report);
@@ -456,6 +451,7 @@ upcie_ipc_mem_register(struct upcie_ipc_mem *mem, void *vaddr, uint64_t nbytes, 
 
 		err = upcie_ipc_conn_dma_map(mem->conn, &cmd, fd);
 		map->iova = cmd.address;
+		map->region = cmd.region;
 		if (!err && (cmd.desc_offset != UPCIE_IPC_DMA_MAP_NO_DESC)) {
 			desc = upcie_ipc_mem_desc_at(mem, cmd.desc_offset, nbytes);
 			if (!desc) {
@@ -555,7 +551,7 @@ upcie_ipc_mem_heap_alloc(struct upcie_ipc_mem *mem, uint64_t nbytes, uint64_t al
 		return NULL;
 	}
 
-	err = upcie_ipc_conn_heap_alloc(mem->conn, nbytes, align, &offset);
+	err = upcie_ipc_conn_heap_alloc(mem->conn, nbytes, align, &offset, NULL);
 	if (err) {
 		errno = -err;
 		return NULL;
