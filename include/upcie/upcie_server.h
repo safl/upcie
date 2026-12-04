@@ -408,6 +408,7 @@ struct upcie_server_dev {
 	struct upcie_ipc_status_dev status;  ///< As the status lists it
 	struct vfio_device_info info;        ///< The reply to UPCIE_IPC_OP_DEVICE_GET_INFO
 	struct upcie_ipc_device_props props; ///< Its first capability; the base fills hdr
+	struct upcie_device *device;         ///< From upcie_server_dev_add(); NULL otherwise
 };
 
 /**
@@ -516,12 +517,17 @@ struct upcie_server_domain {
 	 * Fill a region's information, info_nbytes of room, as
 	 * VFIO_DEVICE_GET_REGION_INFO; return the bytes of info filled, or a
 	 * negative errno; set *fd to the region's descriptor, which is sent
-	 * and not closed, or -1
+	 * and not closed, or -1. When NULL, the base answers with
+	 * upcie_device_region_info() for a device of upcie_server_dev_add()
 	 */
 	int (*region_info)(void *arg, uint32_t dev_index, struct vfio_region_info *info,
 			   size_t info_nbytes, int *fd);
 
-	int (*reset)(void *arg, uint32_t dev_index); ///< Reset a device; 0 or a negative errno
+	/**
+	 * Reset a device; 0 or a negative errno. When NULL, the base resets a
+	 * device of upcie_server_dev_add() with upcie_device_reset()
+	 */
+	int (*reset)(void *arg, uint32_t dev_index);
 
 	/**
 	 * Make a device reach none of a client's memory, for a client that went
@@ -668,8 +674,10 @@ struct upcie_server_domain {
  * outbox_read_max messages, and ends one whose outbox would hold more than
  * outbox_max_nbytes.
  *
- * The server sets ndevs and devs, its address space in aspaces[0], aspace_fd,
- * heap, heap_desc_offset, ops, domain and admit, and adds address spaces with
+ * The server adds its devices with upcie_server_dev_add(), or sets ndevs and
+ * devs itself, sets its address space in aspaces[0] with
+ * upcie_server_use_aspace(), or aspace_fd and ops itself, sets heap,
+ * heap_desc_offset, domain and admit, and adds address spaces with
  * upcie_server_aspace_add(), after
  * upcie_server_init() and before the first step. upcie_server_send() and
  * upcie_server_done() may be called from any thread; every other function
@@ -1472,6 +1480,53 @@ upcie_server_aspace_remove(struct upcie_server *srv, uint8_t aspace)
 }
 
 /**
+ * Serve a device the server opened, as the next device index; before the
+ * first step
+ *
+ * The status, the device information and the properties are filled from it,
+ * and the base answers UPCIE_IPC_OP_DEVICE_GET_REGION_INFO and
+ * UPCIE_IPC_OP_DEVICE_RESET from it where the domain does not, and clears Bus
+ * Master Enable through it. The device stays the caller's, open until the
+ * server ends.
+ *
+ * @return The device index, -ENOSPC when the server serves as many as it can,
+ *         or the errno of upcie_device_info()
+ */
+static inline int
+upcie_server_dev_add(struct upcie_server *srv, struct upcie_device *device)
+{
+	struct upcie_server_dev *d;
+	int err;
+
+	if (srv->ndevs >= UPCIE_SERVER_DEVS_MAX) {
+		return -ENOSPC;
+	}
+	d = &srv->devs[srv->ndevs];
+	memset(d, 0, sizeof(*d));
+	err = upcie_device_info(device, &d->info);
+	if (err) {
+		return err;
+	}
+	d->device = device;
+	snprintf(d->status.bdf, sizeof(d->status.bdf), "%s", device->func.bdf);
+	d->status.vendor_id = device->func.ident.vendor_id;
+	d->status.device_id = device->func.ident.device_id;
+	d->status.backend = device->backend;
+	d->status.iommu_group = device->iommu_group;
+	for (int i = 0; i < PCI_NBARS; ++i) {
+		d->status.bars[i].nbytes = device->func.bars[i].size;
+		d->status.bars[i].mapped = device->func.bars[i].region ? 1 : 0;
+	}
+	d->props.vendor_id = device->func.ident.vendor_id;
+	d->props.device_id = device->func.ident.device_id;
+	d->props.class_code = device->func.ident.classcode & 0xFFFFFF;
+	d->props.numa_node = -1;
+	srv->ndevs += 1;
+
+	return (int)(srv->ndevs - 1);
+}
+
+/**
  * Put a device in an address space, as the IOMMU or the device itself puts
  * it; before the first step
  *
@@ -1561,7 +1616,8 @@ upcie_server_regions_held(const struct upcie_server_conn *conn)
 }
 
 /**
- * Clear Bus Master Enable of a device through its configuration space in sysfs
+ * Clear Bus Master Enable of a device through its configuration space: that of
+ * its upcie_device, or else the one in sysfs
  *
  * @return 0 on success, negative errno as open() or pci_config_bus_master_set()
  */
@@ -1570,6 +1626,10 @@ upcie_server_bus_master_clear(const struct upcie_server *srv, uint32_t dev_index
 {
 	char path[512];
 	int fd, err;
+
+	if (srv->devs[dev_index].device) {
+		return upcie_device_bus_master_set(srv->devs[dev_index].device, 0);
+	}
 
 	snprintf(path, sizeof(path), "%s/%.*s/config",
 		 srv->pci_sysfs ? srv->pci_sysfs : "/sys/bus/pci/devices", PCI_BDF_LEN,
@@ -2492,7 +2552,7 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 		size_t room;
 		int fd = -1, n;
 
-		if (!srv->domain.region_info) {
+		if (!srv->domain.region_info && !srv->devs[cmd.dev_index].device) {
 			return -ENOSYS;
 		}
 		if (ri->info.argsz < sizeof(ri->info)) {
@@ -2502,8 +2562,15 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 		if (ri->info.argsz < room) {
 			room = ri->info.argsz;
 		}
-		n = srv->domain.region_info(srv->domain.arg, cmd.dev_index,
-					    (struct vfio_region_info *)&ri->info, room, &fd);
+		if (srv->domain.region_info) {
+			n = srv->domain.region_info(srv->domain.arg, cmd.dev_index,
+						    (struct vfio_region_info *)&ri->info, room,
+						    &fd);
+		} else {
+			n = upcie_device_region_info(srv->devs[cmd.dev_index].device,
+						     (struct vfio_region_info *)&ri->info, room,
+						     &fd);
+		}
 		if (n < 0) {
 			return n;
 		}
@@ -2525,11 +2592,13 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 				return -EBUSY;
 			}
 		}
-		if (!srv->domain.reset) {
+		if (!srv->domain.reset && !srv->devs[cmd.dev_index].device) {
 			return -ENOSYS;
 		}
 		{
-			int err = srv->domain.reset(srv->domain.arg, cmd.dev_index);
+			int err = srv->domain.reset
+					  ? srv->domain.reset(srv->domain.arg, cmd.dev_index)
+					  : upcie_device_reset(srv->devs[cmd.dev_index].device);
 
 			if (err) {
 				return err;
@@ -3701,6 +3770,33 @@ upcie_server_use_iommufd(struct upcie_server *srv, struct iommufd *iommufd,
 	srv->ops = (struct upcie_server_aspace_ops){.dma_map = upcie_server_iommufd_dma_map,
 						    .dma_unmap = upcie_server_iommufd_dma_unmap,
 						    .arg = srv};
+}
+
+/**
+ * Serve an address space as aspaces[0], the one its devices are in
+ *
+ * The IOAS of an iommufd is served as upcie_server_use_iommufd() does. In a
+ * type1 container or without an IOMMU, clients use the server's heap, and
+ * UPCIE_IPC_OP_DMA_MAP is refused, as no mapper of their memory is set.
+ *
+ * @param iova_policy UPCIE_IPC_IOVA_POLICY_VA or UPCIE_IPC_IOVA_POLICY_ALLOC
+ *                    for an iommufd; the others take theirs from the kind
+ * @param pass_fd     For an iommufd, as upcie_server_use_iommufd() takes it
+ */
+static inline void
+upcie_server_use_aspace(struct upcie_server *srv, struct upcie_aspace *aspace,
+			enum upcie_ipc_iova_policy iova_policy, int pass_fd)
+{
+	if (aspace->kind == UPCIE_IPC_ASPACE_KIND_IOMMUFD) {
+		upcie_server_use_iommufd(srv, &aspace->iommufd, iova_policy, pass_fd);
+		return;
+	}
+	srv->aspaces[0].kind = aspace->kind;
+	srv->aspaces[0].iova_policy = (aspace->kind == UPCIE_IPC_ASPACE_KIND_TYPE1)
+					      ? UPCIE_IPC_IOVA_POLICY_VA
+					      : UPCIE_IPC_IOVA_POLICY_PHYS;
+	srv->aspace_fd = -1;
+	memset(&srv->ops, 0, sizeof(srv->ops));
 }
 
 /**

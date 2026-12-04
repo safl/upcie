@@ -4778,6 +4778,124 @@ out:
 	return ret;
 }
 
+/**
+ * A server that opened its device itself serves it through the device: region
+ * information, reset and Bus Master. A memfd stands in for the configuration
+ * space and for BAR 0 of a function reached through uio.
+ */
+static int
+test_a_device_the_server_opened_serves_itself(void)
+{
+	static struct upcie_server srv;
+	static uint8_t buf[UPCIE_IPC_MSG_NBYTES_MAX] __attribute__((aligned(8)));
+	struct upcie_ipc_region_info *ri = (void *)buf;
+	struct upcie_ipc_hdr reset = {.op = UPCIE_IPC_OP_DEVICE_RESET, .nbytes = sizeof(reset)};
+	struct upcie_aspace aspace = {.kind = UPCIE_IPC_ASPACE_KIND_TYPE1};
+	struct upcie_device dev;
+	struct upcie_server_conn *conn;
+	int reply_fds[UPCIE_IPC_FDS_MAX];
+	uint32_t reply_nfds = 0;
+	uint16_t cmd = PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER;
+	int sv[2], ret = -1, n, bar_fd;
+
+	upcie_device_init(&dev);
+	snprintf(dev.func.bdf, sizeof(dev.func.bdf), "0000:ff:1f.7");
+	dev.func.ident.vendor_id = 0x144d;
+	dev.backend = UPCIE_IPC_BACKEND_UIO;
+	dev.config_fd = memfd_create("config", MFD_CLOEXEC);
+	bar_fd = memfd_create("bar0", MFD_CLOEXEC);
+	dev.func.bars[0].fd = bar_fd;
+	dev.func.bars[0].size = 16384;
+	if ((dev.config_fd < 0) || ftruncate(dev.config_fd, 256) || (bar_fd < 0) ||
+	    ftruncate(bar_fd, 16384) ||
+	    upcie_device_config_write(&dev, PCI_COMMAND, &cmd, sizeof(cmd))) {
+		return -1;
+	}
+	dev.func.bars[0].region = mmap(NULL, 16384, PROT_READ | PROT_WRITE, MAP_SHARED, bar_fd, 0);
+	if ((dev.func.bars[0].region == MAP_FAILED) || upcie_server_init(&srv) ||
+	    socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) || upcie_server_adopt(&srv, sv[0])) {
+		dev.func.bars[0].region = NULL;
+		goto out;
+	}
+	conn = &srv.conns[0];
+	conn->devs = 1;
+
+	if ((upcie_server_dev_add(&srv, &dev) != 0) || (srv.ndevs != 1) ||
+	    (srv.devs[0].device != &dev) || strcmp(srv.devs[0].status.bdf, dev.func.bdf) ||
+	    (srv.devs[0].status.vendor_id != 0x144d) || (srv.devs[0].props.vendor_id != 0x144d) ||
+	    (srv.devs[0].status.backend != UPCIE_IPC_BACKEND_UIO) ||
+	    (srv.devs[0].status.iommu_group != -1) ||
+	    (srv.devs[0].status.bars[0].nbytes != 16384) || !srv.devs[0].status.bars[0].mapped ||
+	    srv.devs[0].status.bars[1].nbytes ||
+	    (srv.devs[0].info.num_regions != VFIO_PCI_NUM_REGIONS)) {
+		printf("# FAILED: dev_add\n");
+		goto out;
+	}
+
+	ri->hdr = (struct upcie_ipc_hdr){.op = UPCIE_IPC_OP_DEVICE_GET_REGION_INFO,
+					 .nbytes = sizeof(*ri)};
+	ri->info.argsz = sizeof(ri->info);
+	ri->info.index = VFIO_PCI_BAR0_REGION_INDEX;
+	n = upcie_server_dispatch(&srv, conn, &ri->hdr, NULL, 0, reply_fds, &reply_nfds);
+	if ((n != (int)sizeof(*ri)) || (ri->info.size != 16384) || (reply_nfds != 1) ||
+	    (reply_fds[0] != bar_fd)) {
+		printf("# FAILED: region info; n(%d) nfds(%u)\n", n, reply_nfds);
+		goto out;
+	}
+	reply_nfds = 0;
+
+	// Through vfio the reset is VFIO_DEVICE_RESET, which a memfd does not know
+	dev.backend = UPCIE_IPC_BACKEND_VFIO_CDEV;
+	dev.device_fd = bar_fd;
+	n = upcie_server_dispatch(&srv, conn, &reset, NULL, 0, reply_fds, &reply_nfds);
+	dev.backend = UPCIE_IPC_BACKEND_UIO;
+	dev.device_fd = -1;
+	if (n != -ENOTTY) {
+		printf("# FAILED: reset; n(%d)\n", n);
+		goto out;
+	}
+
+	if (upcie_server_bus_master_clear(&srv, 0) ||
+	    upcie_device_config_read(&dev, PCI_COMMAND, &cmd, sizeof(cmd)) ||
+	    (cmd != PCI_COMMAND_MEMORY)) {
+		printf("# FAILED: bus master clear; cmd(0x%x)\n", cmd);
+		goto out;
+	}
+
+	srv.aspace_fd = 3;
+	upcie_server_use_aspace(&srv, &aspace, UPCIE_IPC_IOVA_POLICY_ALLOC, 0);
+	if ((srv.aspaces[0].kind != UPCIE_IPC_ASPACE_KIND_TYPE1) ||
+	    (srv.aspaces[0].iova_policy != UPCIE_IPC_IOVA_POLICY_VA) || (srv.aspace_fd != -1) ||
+	    srv.ops.dma_map) {
+		printf("# FAILED: use_aspace(TYPE1)\n");
+		goto out;
+	}
+	aspace.kind = UPCIE_IPC_ASPACE_KIND_NONE;
+	upcie_server_use_aspace(&srv, &aspace, UPCIE_IPC_IOVA_POLICY_ALLOC, 0);
+	if ((srv.aspaces[0].kind != UPCIE_IPC_ASPACE_KIND_NONE) ||
+	    (srv.aspaces[0].iova_policy != UPCIE_IPC_IOVA_POLICY_PHYS)) {
+		printf("# FAILED: use_aspace(NONE)\n");
+		goto out;
+	}
+
+	// A device the base does not hold leaves both to the domain
+	srv.devs[0].device = NULL;
+	ri->hdr.nbytes = sizeof(*ri);
+	if ((upcie_server_dispatch(&srv, conn, &ri->hdr, NULL, 0, reply_fds, &reply_nfds) !=
+	     -ENOSYS) ||
+	    (upcie_server_dispatch(&srv, conn, &reset, NULL, 0, reply_fds, &reply_nfds) !=
+	     -ENOSYS)) {
+		printf("# FAILED: a device the base does not hold\n");
+		goto out;
+	}
+	ret = 0;
+out:
+	upcie_server_term(&srv);
+	close(sv[1]);
+	upcie_device_close(&dev);
+	return ret;
+}
+
 int
 main(void)
 {
@@ -4851,6 +4969,8 @@ main(void)
 		{"a_failed_version_carries_the_servers_limits",
 		 test_a_failed_version_carries_the_servers_limits},
 		{"maps_give_way_to_the_domains_blob", test_maps_give_way_to_the_domains_blob},
+		{"a_device_the_server_opened_serves_itself",
+		 test_a_device_the_server_opened_serves_itself},
 		{"a_waiting_client_is_woken_once", test_a_waiting_client_is_woken_once},
 		{"a_failed_release_stops_the_device", test_a_failed_release_stops_the_device},
 		{"dma_map_arguments_are_checked", test_dma_map_arguments_are_checked},

@@ -52,7 +52,9 @@ fixture_init(struct fixture *f)
 	    upcie_server_adopt(&f->srv, f->sv_b[0])) {
 		return -1;
 	}
-	f->srv.ndevs = 1;
+	// Described as uio describes a function, which needs no descriptor
+	upcie_device_init(&f->ctrlr.dev);
+	f->ctrlr.dev.backend = UPCIE_IPC_BACKEND_UIO;
 	f->ctrlr.base.nsqa = 8;
 	f->ctrlr.base.ncqa = 8;
 	nvme_qid_bitmap_init(f->ctrlr.qids);
@@ -337,6 +339,44 @@ out:
 	return ret;
 }
 
+/**
+ * Each controller's device is added to the server at its device index, so a
+ * server with a device of its own takes no controller
+ */
+static int
+test_a_controller_is_its_device(void)
+{
+	struct fixture f;
+	struct nvme_controller other;
+	int ret = -1;
+
+	if (fixture_init(&f)) {
+		fixture_term(&f);
+		return -1;
+	}
+	if ((f.srv.ndevs != 1) || (f.srv.devs[0].device != &f.ctrlr.dev)) {
+		printf("# FAILED: the controller's device is not device 0\n");
+		goto out;
+	}
+	memset(&other, 0, sizeof(other));
+	upcie_device_init(&other.dev);
+	other.dev.backend = UPCIE_IPC_BACKEND_UIO;
+	f.srv.ndevs = 2;
+	if ((nvme_server_ctrlr_add(&f.ns, &other) != -EINVAL) || (f.ns.nctrlrs != 1)) {
+		printf("# FAILED: a controller after a device of the server's own\n");
+		goto out;
+	}
+	f.srv.ndevs = 1;
+	if ((nvme_server_ctrlr_add(&f.ns, &other) != 1) || (f.srv.devs[1].device != &other.dev)) {
+		printf("# FAILED: a second controller\n");
+		goto out;
+	}
+	ret = 0;
+out:
+	fixture_term(&f);
+	return ret;
+}
+
 int
 main(void)
 {
@@ -346,6 +386,7 @@ main(void)
 	} tests[] = {
 		{"commands_are_checked", test_commands_are_checked},
 		{"a_reset_tells_the_clients", test_a_reset_tells_the_clients},
+		{"a_controller_is_its_device", test_a_controller_is_its_device},
 	};
 	int failed = 0;
 
