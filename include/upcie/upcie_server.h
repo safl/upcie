@@ -1577,6 +1577,13 @@ static inline void
 upcie_server_term(struct upcie_server *srv)
 {
 	pthread_mutex_lock(&srv->lock);
+	// Every client learns that the server is going before the domain's
+	// release deletes its queues, so that it fails what it has in flight
+	for (int i = 0; i < UPCIE_SERVER_CONNS_MAX; ++i) {
+		if (srv->conns[i].sock >= 0) {
+			shutdown(srv->conns[i].sock, SHUT_RDWR);
+		}
+	}
 	for (;;) {
 		struct pollfd pfd = {.fd = srv->wake[0], .events = POLLIN};
 		char drain[64];

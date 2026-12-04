@@ -2582,6 +2582,45 @@ out:
 	return ret;
 }
 
+static int g_term_peer = -1;   ///< The client's end, which term_release() reads
+static int g_term_saw_eof;     ///< term_release() found the client's end at its end
+
+static int
+term_release(void *UPCIE_UNUSED(arg), struct upcie_server_conn *UPCIE_UNUSED(conn))
+{
+	char byte;
+
+	g_term_saw_eof = recv(g_term_peer, &byte, 1, MSG_DONTWAIT) == 0;
+	return 0;
+}
+
+/**
+ * The server's end shuts down every client's socket before the domain
+ * releases the client, so the client fails its work before its queues go
+ */
+static int
+test_term_tells_clients_before_release(void)
+{
+	static struct upcie_server srv;
+	int sv[2];
+
+	if (upcie_server_init(&srv) || socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) ||
+	    upcie_server_adopt(&srv, sv[0])) {
+		return -1;
+	}
+	srv.domain.release = term_release;
+	g_term_peer = sv[1];
+	g_term_saw_eof = 0;
+	upcie_server_term(&srv);
+	close(sv[1]);
+	if (!g_term_saw_eof) {
+		printf("# FAILED: the client was released before it saw the end\n");
+		return -1;
+	}
+
+	return 0;
+}
+
 static uint32_t g_stops;      ///< Calls of early_stop()
 static int g_stop_err;        ///< What early_stop() returns
 
@@ -3215,6 +3254,7 @@ main(void)
 		{"the_base_keeps_what_an_owner_at_its_bound_closes",
 		 test_the_base_keeps_what_an_owner_at_its_bound_closes},
 		{"a_stopped_device_frees_the_memory", test_a_stopped_device_frees_the_memory},
+		{"term_tells_clients_before_release", test_term_tells_clients_before_release},
 		{"an_owner_at_its_close_bound_is_not_read",
 		 test_an_owner_at_its_close_bound_is_not_read},
 		{"a_mediated_client_gets_no_physical_address",
