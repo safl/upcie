@@ -3312,4 +3312,79 @@ upcie_server_use_iommufd(struct upcie_server *srv, struct iommufd *iommufd,
 						    .arg = srv};
 }
 
+/**
+ * Step the server until a client's socket has something to read
+ *
+ * The pump of a client in the server's own process, which upcie_server_connect_local()
+ * sets: while the client waits for a reply, it steps the server, so that one
+ * thread serves its own commands through the protocol. The client's socket is
+ * polled with the server's, so an answer another thread sends wakes it.
+ *
+ * @param arg The server
+ * @param sock The client's socket
+ *
+ * @return 0, or a negative errno of poll()
+ */
+static inline int
+upcie_server_pump(void *arg, int sock)
+{
+	struct upcie_server *srv = arg;
+	struct pollfd fds[UPCIE_SERVER_CONNS_MAX + 3];
+	int n, ready;
+
+	n = upcie_server_pollfds(srv, fds, UPCIE_SERVER_CONNS_MAX + 2);
+	fds[n++] = (struct pollfd){.fd = sock, .events = POLLIN};
+	ready = poll(fds, (nfds_t)n, -1);
+	if (ready < 0) {
+		return (errno == EINTR) ? 0 : -errno;
+	}
+	for (int i = 0; i < n - 1; ++i) {
+		if (fds[i].revents) {
+			upcie_server_step(srv, fds[i].fd, fds[i].revents);
+		}
+	}
+
+	return 0;
+}
+
+/**
+ * Connect a client in the server's own process, over a socket pair
+ *
+ * The client speaks the protocol as any other: the server admits it by its
+ * credentials, which are the process's own, and releases what it holds when
+ * it closes. Its requests step the server while they wait; the process steps
+ * the server itself too when other clients connect to it. The pump polls only
+ * the server's descriptors and the client's socket, so a domain that answers
+ * a command later, with upcie_server_done(), needs another thread to do so.
+ *
+ * @param srv The server
+ * @param conn The connection to set up
+ * @param flags UPCIE_IPC_VERSION_FLAG_OBSERVER to be an observer only, or 0
+ *
+ * @return 0 on success, negative errno as upcie_server_adopt() or
+ *         upcie_ipc_conn_open_pumped()
+ */
+static inline int
+upcie_server_connect_local(struct upcie_server *srv, struct upcie_ipc_conn *conn, uint32_t flags)
+{
+	int sv[2], err;
+
+	if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv)) {
+		return -errno;
+	}
+	pthread_mutex_lock(&srv->lock);
+	err = upcie_server_adopt(srv, sv[0]);
+	pthread_mutex_unlock(&srv->lock);
+	if (err) {
+		close(sv[1]);
+		return err;
+	}
+	err = upcie_ipc_conn_open_pumped(conn, sv[1], flags, upcie_server_pump, srv);
+	if (err) {
+		close(sv[1]);
+	}
+
+	return err;
+}
+
 #endif /* __UPCIE_SERVER_H */
