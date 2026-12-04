@@ -789,6 +789,10 @@ upcie_ipc_conn_request(struct upcie_ipc_conn *conn, struct upcie_ipc_hdr *msg, s
 		}
 
 		err = upcie_ipc_recv(conn->sock, into, into_nbytes, recv_fds, &nfds, 0);
+		if (!err && (nfds > conn->fds_max)) {
+			upcie_ipc_fds_close(recv_fds, &nfds);
+			err = -EPROTO;
+		}
 		if (recv_nfds) {
 			*recv_nfds = nfds;
 		}
