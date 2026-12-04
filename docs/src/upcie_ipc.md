@@ -410,15 +410,17 @@ Its own statuses:
 
 The command carries one descriptor: a memfd, or a dma-buf with
 `UPCIE_IPC_DMA_MAP_FLAG_DMABUF`. Under `UPCIE_IPC_IOVA_POLICY_VA` the client
-gives the IOVA in `address`, unless it sets `UPCIE_IPC_DMA_MAP_FLAG_ANY_IOVA`,
-as for a dma-buf that has no address in the client; otherwise the server
-chooses the IOVA, does not read `address`, and returns the IOVA there.
-`dev_index` names the device the client maps the memory for, which need not
-be one the client is attached to. The mapping belongs to the client. The
-reply carries no descriptor.
+gives the IOVA in `address`, unless it sets `UPCIE_IPC_DMA_MAP_FLAG_ANY_IOVA`;
+otherwise the server chooses the IOVA, does not read `address`, and returns
+the IOVA there. A server ignores `UPCIE_IPC_DMA_MAP_FLAG_ANY_IOVA` under the
+other policies. A client SHOULD set it for a dma-buf, which has no address in
+the client, and which the server may map for more than one device or client.
+`dev_index` names the device the client maps the memory for, which MUST be
+one the client is attached to. The mapping belongs to the client. The reply
+carries no descriptor.
 
-A server MUST refuse an IOVA the client chose that overlaps a mapping, and one
-the address space does not allow. A client that chooses IOVAs learns the
+A server MUST refuse an IOVA the client chose that overlaps a mapping or the
+heap, and one the address space does not allow. A client that chooses IOVAs learns the
 allowed ranges only from that refusal. The reply names the mapping's description in the
 heap, which without an IOMMU is a table of physical addresses, one per
 granule, or `UPCIE_IPC_DMA_MAP_NO_DESC` when the IOVA is all a client needs.
@@ -474,10 +476,11 @@ accesses fault.
 Its own statuses:
 
 * `EOPNOTSUPP`: the server maps no passed memory.
+* `EPERM`: the client is not attached to the device `dev_index` names.
 * `EINVAL`: its `argsz` is smaller than its payload, it carries other than
   one descriptor, its size is zero, or the IOVA the client chose wraps
   around.
-* `EEXIST`: the range overlaps a mapping.
+* `EEXIST`: the range overlaps a mapping or the heap.
 * `ERANGE`: the address space does not allow the IOVA.
 * `EACCES`: the descriptor does not allow the access the flags give the
   device, or the server requires `F_SEAL_SHRINK` and the memory is not sealed
@@ -618,15 +621,16 @@ Its own statuses:
 
 A server does not see a mapping a client makes through a passed address
 space, so the client reports it. A client that maps memory through a passed
-address space SHOULD report the mapping. The server lists a reported mapping
+address space MUST report the mapping, since the server keeps other mappings
+off only the ranges it knows of. The server lists a reported mapping
 as the client's and gives it no region handle. A client MUST NOT unmap a
 mapping it reported; it reports the removal instead, and the server unmaps
 the mapping and forgets it. When the client goes, the server unmaps what the
 client reported and did not remove, since the client cannot any more. A
-server MUST refuse a report that overlaps a mapping, and MUST NOT unmap a
-reported mapping, at a removal or at the client's release, when its range
-overlaps a mapping made after the report, so that the unmap reaches no other
-mapping. Neither the command nor the reply carries a descriptor.
+server MUST refuse a report that overlaps a mapping or its heap, and MUST NOT
+unmap a reported mapping, at a removal or at the client's release, when its
+range overlaps a mapping made after the report, so that the unmap reaches no
+other mapping the server knows of. Neither the command nor the reply carries a descriptor.
 
 ```{literalinclude} ../../include/upcie/upcie_ipc_msg.h
 :language: c
@@ -648,10 +652,10 @@ Its own statuses:
 * `EINVAL`: it reports zero bytes, a range that wraps around, or a kind other
   than `UPCIE_IPC_MAP_KIND_HOST` and `UPCIE_IPC_MAP_KIND_DMABUF`.
 * `ENOENT`: a removal names a mapping the client did not report.
-* `EEXIST`: the range overlaps a mapping.
+* `EEXIST`: the range overlaps a mapping or the heap.
 * `EBUSY`: a removal names a mapping whose range overlaps a mapping made after
   the report.
-* `ENOSPC`: the server holds as many mappings as it can.
+* `ENOSPC`: the client holds as many mappings as the server gives one client.
 
 A server that fails to unmap a removed mapping answers with that errno and
 keeps listing the mapping.
