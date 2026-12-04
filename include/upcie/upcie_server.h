@@ -2978,22 +2978,27 @@ upcie_server_step_locked(struct upcie_server *srv, int fd, short revents)
 		upcie_server_fds_close(srv, conn->cred.uid, fds, &nfds);
 		upcie_server_release(srv, conn);
 		return 0;
-	} else if ((cmd.op == UPCIE_IPC_OP_VERSION) && conn->version_done) {
-		n = -EPROTO;
-		close_after = 1;
 	} else if (cmd.op == UPCIE_IPC_OP_VERSION) {
 		struct upcie_ipc_version *version = (void *)msg;
+		uint32_t nbytes_max = (srv->msg_nbytes_max < sizeof(srv->buf))
+					      ? srv->msg_nbytes_max
+					      : (uint32_t)sizeof(srv->buf);
+		uint32_t fds_max =
+			(srv->fds_max < UPCIE_IPC_FDS_MAX) ? srv->fds_max : UPCIE_IPC_FDS_MAX;
 
+		// A failed VERSION carries the server's version and limits; the buffer
+		// past a short command holds an earlier message
 		if (cmd.nbytes < sizeof(*version)) {
-			n = -EINVAL;
+			memset((uint8_t *)msg + cmd.nbytes, 0, sizeof(*version) - cmd.nbytes);
+		}
+		if (conn->version_done || (cmd.nbytes < sizeof(*version))) {
+			n = (int)upcie_server_version_refuse(
+				version, nbytes_max, fds_max,
+				conn->version_done ? -EPROTO : -EINVAL, NULL, version);
 			close_after = 1;
+			upcie_server_fds_close(srv, conn->cred.uid, fds, &nfds);
+			goto send;
 		} else {
-			uint32_t nbytes_max = (srv->msg_nbytes_max < sizeof(srv->buf))
-						      ? srv->msg_nbytes_max
-						      : (uint32_t)sizeof(srv->buf);
-			uint32_t fds_max = (srv->fds_max < UPCIE_IPC_FDS_MAX) ? srv->fds_max
-									      : UPCIE_IPC_FDS_MAX;
-
 			if (version->flags & UPCIE_IPC_VERSION_FLAG_OBSERVER) {
 				conn->observer = 1;
 			}
