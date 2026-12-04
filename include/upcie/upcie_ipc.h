@@ -502,6 +502,10 @@ upcie_ipc_recv(int sock, struct upcie_ipc_hdr *buf, size_t buf_nbytes, int *fds,
 
 /**
  * A client's connection to a server
+ *
+ * It carries one request at a time: a client that sends from several threads
+ * takes a lock around each request, and the regions it maps belong to the
+ * connection, not to the thread.
  */
 struct upcie_ipc_conn {
 	int sock;                ///< A connected SOCK_SEQPACKET unix socket
