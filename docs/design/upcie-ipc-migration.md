@@ -6,11 +6,13 @@ oXIO sessions made of their code on 2026-12-04: xNVMe at b5bd6b989, oXIO at
 fb07cb80. Nothing in either project uses upcie_ipc yet, and nothing below has
 run against an IOMMU or a device.
 
-## 1. What the protocol must settle before 1.0
+## 1. What the protocol must settle before 0.1
 
 A release of uPCIe that carries upcie_ipc is the first step of both
-migrations, and it freezes the wire format of 1.0. The items below change the
-wire format or the server base, so they are settled first. Each names who
+migrations, as protocol version 0.1. A version 0.x is not stable, and both
+ends must speak the same one, so each change of the wire format costs every
+project a coordinated update. The items below change the wire format or the
+server base, so they are settled before 0.1. Each names who
 needs it and a proposal; the ones marked as a decision are for the
 maintainer.
 
@@ -30,7 +32,7 @@ maintainer.
 | 12 | The name of the NVMe domain, and where its header lives | HOMI | Decided: "nvme", with `include/upcie/nvme/nvme_ipc_msg.h` in uPCIe beside the NVMe structures it embeds. It moves with the NVMe driver, under the same name, if the driver moves to xNVMe |
 
 Items 5 to 8 concern channels only, which HOMI does not use, since its
-clients drive their NVMe queues themselves. They go into 1.0, as decided, so
+clients drive their NVMe queues themselves. They go into 0.1, as decided, so
 that oXIO's step 5 needs no new version.
 
 Two items are not about the wire and stay with the projects. Neither
@@ -116,4 +118,5 @@ step switches all of them at once. The order:
 
 The NVMe domain is "nvme", with its header in uPCIe (item 12). The mediated
 arrangement may run without an IOMMU (item 4). The channel items 5 to 8 go
-into 1.0.
+into 0.1. The first version is 0.1; 1.0 is kept for when the protocol is
+stable.
