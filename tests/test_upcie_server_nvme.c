@@ -527,7 +527,7 @@ client_release(struct upcie_ipc_conn *conn, const char *path, int iommu)
 	if (aspace_fd >= 0) {
 		close(aspace_fd);
 	}
-	err = upcie_ipc_conn_heap_alloc(&other, PAYLOAD_NBYTES, 0, &offset);
+	err = upcie_ipc_conn_heap_alloc(&other, PAYLOAD_NBYTES, 0, &offset, NULL);
 	if (!err && iommu) {
 		struct upcie_ipc_dma_map map = {.flags = UPCIE_IPC_DMA_MAP_FLAG_READ |
 							 UPCIE_IPC_DMA_MAP_FLAG_WRITE,
@@ -604,7 +604,7 @@ client_own(struct upcie_ipc_conn *conn, const struct upcie_ipc_attach *attach, i
 	};
 	struct upcie_ipc_map_report rep = {.kind = UPCIE_IPC_MAP_KIND_HOST, .nbytes = OWN_NBYTES};
 	struct iommufd ctx = {.fd = aspace_fd, .ioas_id = attach->ioas_id};
-	uint64_t iova;
+	uint64_t iova, region;
 	void *va, *own;
 	int err, memfd;
 
@@ -636,6 +636,7 @@ client_own(struct upcie_ipc_conn *conn, const struct upcie_ipc_attach *attach, i
 		printf("# FAILED: DMA_MAP; err(%d) address(0x%" PRIx64 ")\n", err, map.address);
 		return err ? err : -EIO;
 	}
+	region = map.region;
 	err = client_identify(conn, (uint64_t)va, va, "a memfd the server mapped");
 	if (err) {
 		return err;
@@ -647,7 +648,7 @@ client_own(struct upcie_ipc_conn *conn, const struct upcie_ipc_attach *attach, i
 		printf("# FAILED: an overlapping DMA_MAP; err(%d)\n", err);
 		return -EIO;
 	}
-	err = upcie_ipc_conn_dma_unmap(conn, (uint64_t)va, OWN_NBYTES);
+	err = upcie_ipc_conn_dma_unmap(conn, region);
 	if (err) {
 		printf("# FAILED: DMA_UNMAP; err(%d)\n", err);
 		return err;
@@ -727,7 +728,7 @@ client(const char *path)
 	}
 	desc = (const void *)(heap + attach.heap_desc_offset);
 
-	err = upcie_ipc_conn_heap_alloc(&conn, PAYLOAD_NBYTES, PAYLOAD_NBYTES, &offset);
+	err = upcie_ipc_conn_heap_alloc(&conn, PAYLOAD_NBYTES, PAYLOAD_NBYTES, &offset, NULL);
 	if (!err) {
 		err = hostmem_shared_desc_addr(desc, offset, PAYLOAD_NBYTES, &addr);
 	}

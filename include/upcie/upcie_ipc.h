@@ -1001,8 +1001,8 @@ upcie_ipc_conn_device_reset(struct upcie_ipc_conn *conn, uint32_t dev_index)
  * Make memory passed as a descriptor reachable by the devices
  *
  * @param conn The connection
- * @param map The command; its header and argsz are set here, and address and
- *            desc_offset are taken from the reply
+ * @param map The command; its header and argsz are set here, and address,
+ *            desc_offset and region are taken from the reply
  * @param fd The memfd, or with UPCIE_IPC_DMA_MAP_FLAG_DMABUF the dma-buf
  *
  * @return 0 on success, -EEXIST when the range overlaps a mapping, negative
@@ -1021,17 +1021,20 @@ upcie_ipc_conn_dma_map(struct upcie_ipc_conn *conn, struct upcie_ipc_dma_map *ma
 /**
  * Remove a mapping made by upcie_ipc_conn_dma_map()
  *
- * @return 0 on success, -ENOENT when address and size are not those of one
- *         mapping, negative errno as upcie_ipc_conn_request()
+ * @param conn The connection
+ * @param region The mapping's region handle, from the reply to the map
+ *
+ * @return 0 on success, -ENOENT when region names no current mapping of the
+ *         client's, -EBUSY when a request or the server's domain holds it,
+ *         negative errno as upcie_ipc_conn_request()
  */
 static inline int
-upcie_ipc_conn_dma_unmap(struct upcie_ipc_conn *conn, uint64_t address, uint64_t size)
+upcie_ipc_conn_dma_unmap(struct upcie_ipc_conn *conn, uint64_t region)
 {
 	struct upcie_ipc_dma_unmap unmap = {
 		.hdr = {.op = UPCIE_IPC_OP_DMA_UNMAP, .nbytes = sizeof(unmap)},
 		.argsz = sizeof(unmap) - sizeof(unmap.hdr),
-		.address = address,
-		.size = size,
+		.region = region,
 	};
 
 	return upcie_ipc_conn_request(conn, &unmap.hdr, sizeof(unmap), NULL, 0, NULL, NULL);
@@ -1114,13 +1117,14 @@ upcie_ipc_conn_attach(struct upcie_ipc_conn *conn, uint32_t dev_index,
  * @param nbytes How much
  * @param align Alignment of the start, 0 for the heap's default
  * @param offset Set to the allocation's offset in the heap
+ * @param region Set to the allocation's region handle, unless NULL
  *
  * @return 0 on success, -EOPNOTSUPP when the server has no heap, negative
  *         errno as upcie_ipc_conn_request()
  */
 static inline int
 upcie_ipc_conn_heap_alloc(struct upcie_ipc_conn *conn, uint64_t nbytes, uint64_t align,
-			  uint64_t *offset)
+			  uint64_t *offset, uint64_t *region)
 {
 	struct upcie_ipc_heap_alloc alloc = {
 		.hdr = {.op = UPCIE_IPC_OP_HEAP_ALLOC, .nbytes = sizeof(alloc)},
@@ -1132,6 +1136,9 @@ upcie_ipc_conn_heap_alloc(struct upcie_ipc_conn *conn, uint64_t nbytes, uint64_t
 	err = upcie_ipc_conn_request(conn, &alloc.hdr, sizeof(alloc), NULL, 0, NULL, NULL);
 	if (!err) {
 		*offset = alloc.offset;
+		if (region) {
+			*region = alloc.region;
+		}
 	}
 
 	return err;
@@ -1141,7 +1148,8 @@ upcie_ipc_conn_heap_alloc(struct upcie_ipc_conn *conn, uint64_t nbytes, uint64_t
  * Hand memory from upcie_ipc_conn_heap_alloc() back
  *
  * @return 0 on success, -ENOENT when the client holds no allocation at
- *         offset, negative errno as upcie_ipc_conn_request()
+ *         offset, -EBUSY when a request or the server's domain holds it,
+ *         negative errno as upcie_ipc_conn_request()
  */
 static inline int
 upcie_ipc_conn_heap_free(struct upcie_ipc_conn *conn, uint64_t offset)
@@ -1193,12 +1201,16 @@ upcie_ipc_conn_status(struct upcie_ipc_conn *conn, void *buf, size_t buf_nbytes,
 }
 
 /**
- * Report a mapping the client made, or removed, itself
+ * Report a mapping the client made itself, or ask the server to remove one
+ * it reported
  *
  * @param conn The connection
- * @param report What was mapped or removed; its header is filled here
+ * @param report What was mapped, or is to be removed; its header is filled
+ *               here
  *
- * @return 0 on success, negative errno as upcie_ipc_conn_request()
+ * @return 0 on success, -EEXIST when a mapping overlaps the range, -ENOENT
+ *         when a removal names no reported mapping, or another negative
+ *         errno as upcie_ipc_conn_request()
  */
 static inline int
 upcie_ipc_conn_map_report(struct upcie_ipc_conn *conn, struct upcie_ipc_map_report *report)

@@ -38,7 +38,7 @@ enum upcie_ipc_op {
 	UPCIE_IPC_OP_HEAP_ALLOC = 8,
 	/** Hand that memory back */
 	UPCIE_IPC_OP_HEAP_FREE = 9,
-	/** Report a mapping the client made or removed itself */
+	/** Report a mapping the client made itself, or have the server remove it */
 	UPCIE_IPC_OP_MAP_REPORT = 10,
 	/** What the server holds */
 	UPCIE_IPC_OP_STATUS = 11,
@@ -350,6 +350,8 @@ enum upcie_ipc_iova_policy {
 #define UPCIE_IPC_DMA_MAP_FLAG_WRITE 0x2U
 /** The descriptor is a dma-buf, not a memfd */
 #define UPCIE_IPC_DMA_MAP_FLAG_DMABUF 0x4U
+/** The server chooses the IOVA, under any policy */
+#define UPCIE_IPC_DMA_MAP_FLAG_ANY_IOVA 0x8U
 /** In desc_offset: the IOVA is all a client needs */
 #define UPCIE_IPC_DMA_MAP_NO_DESC 0xFFFFFFFFFFFFFFFFULL
 
@@ -375,10 +377,7 @@ struct upcie_ipc_dma_map {
 	uint32_t page_size;
 	/** Reserved, zero */
 	uint32_t _rsvd;
-	/**
-	 * Reply: the region handle by which a channel's requests name the
-	 * mapping, or 0 when they cannot name it
-	 */
+	/** Reply: the mapping's region handle */
 	uint64_t region;
 };
 
@@ -404,18 +403,18 @@ struct upcie_ipc_dma_unmap {
 	uint32_t argsz;
 	/** Command: none defined */
 	uint32_t flags;
-	/** Command: the IOVA of the mapping */
-	uint64_t address;
-	/** Command: its size */
-	uint64_t size;
+	/** Command: the mapping's region handle */
+	uint64_t region;
+	/** Reserved, zero */
+	uint64_t _rsvd;
 };
 
 UPCIE_STATIC_ASSERT(sizeof(struct upcie_ipc_dma_unmap) == 56, "upcie_ipc_dma_unmap")
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_dma_unmap, hdr) == 0, "upcie_ipc_dma_unmap.hdr")
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_dma_unmap, argsz) == 32, "upcie_ipc_dma_unmap.argsz")
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_dma_unmap, flags) == 36, "upcie_ipc_dma_unmap.flags")
-UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_dma_unmap, address) == 40, "upcie_ipc_dma_unmap.address")
-UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_dma_unmap, size) == 48, "upcie_ipc_dma_unmap.size")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_dma_unmap, region) == 40, "upcie_ipc_dma_unmap.region")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_dma_unmap, _rsvd) == 48, "upcie_ipc_dma_unmap._rsvd")
 
 /**
  * How a client uses a device it attached to
@@ -479,13 +478,16 @@ struct upcie_ipc_heap_alloc {
 	uint64_t align;
 	/** Reply, and the command when freeing: offset in the heap */
 	uint64_t offset;
+	/** Reply: the allocation's region handle */
+	uint64_t region;
 };
 
-UPCIE_STATIC_ASSERT(sizeof(struct upcie_ipc_heap_alloc) == 56, "upcie_ipc_heap_alloc")
+UPCIE_STATIC_ASSERT(sizeof(struct upcie_ipc_heap_alloc) == 64, "upcie_ipc_heap_alloc")
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_heap_alloc, hdr) == 0, "upcie_ipc_heap_alloc.hdr")
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_heap_alloc, nbytes) == 32, "upcie_ipc_heap_alloc.nbytes")
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_heap_alloc, align) == 40, "upcie_ipc_heap_alloc.align")
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_heap_alloc, offset) == 48, "upcie_ipc_heap_alloc.offset")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_heap_alloc, region) == 56, "upcie_ipc_heap_alloc.region")
 
 /**
  * What a mapping maps, in a UPCIE_IPC_OP_MAP_REPORT and in the status
@@ -501,12 +503,14 @@ enum upcie_ipc_map_kind {
 	UPCIE_IPC_MAP_KIND_DMABUF = 4,
 	/** An exported range of a BAR */
 	UPCIE_IPC_MAP_KIND_BAR = 5,
+	/** Memory of the server's, which its domain entered for the client */
+	UPCIE_IPC_MAP_KIND_DOMAIN = 6,
 	/** Entries in the per-kind counts of a client */
-	UPCIE_IPC_MAP_KIND_COUNT = 6,
+	UPCIE_IPC_MAP_KIND_COUNT = 7,
 };
 
 /**
- * UPCIE_IPC_OP_MAP_REPORT: a mapping a client made, or removed, itself
+ * UPCIE_IPC_OP_MAP_REPORT: a mapping a client made itself, or its removal
  */
 struct upcie_ipc_map_report {
 	/** The header */
@@ -521,7 +525,7 @@ struct upcie_ipc_map_report {
 	uint64_t st_ino;
 	/** Command: an enum upcie_ipc_map_kind */
 	uint32_t kind;
-	/** Command: 0 when made, 1 when removed */
+	/** Command: 0 when made, 1 for the server to unmap and forget it */
 	uint32_t removed;
 };
 
@@ -741,11 +745,13 @@ struct upcie_ipc_status_client {
 	uint64_t devs;
 	/** Its mappings, by enum upcie_ipc_map_kind */
 	uint32_t nmaps[UPCIE_IPC_MAP_KIND_COUNT];
+	/** Reserved, zero */
+	uint32_t _rsvd;
 	/** Their bytes, by enum upcie_ipc_map_kind */
 	uint64_t map_nbytes[UPCIE_IPC_MAP_KIND_COUNT];
 };
 
-UPCIE_STATIC_ASSERT(sizeof(struct upcie_ipc_status_client) == 120, "upcie_ipc_status_client")
+UPCIE_STATIC_ASSERT(sizeof(struct upcie_ipc_status_client) == 136, "upcie_ipc_status_client")
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_status_client, id) == 0, "upcie_ipc_status_client.id")
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_status_client, pid) == 4, "upcie_ipc_status_client.pid")
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_status_client, uid) == 8, "upcie_ipc_status_client.uid")
@@ -754,7 +760,8 @@ UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_status_client, comm) == 16, "upcie
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_status_client, connected_s) == 32, "upcie_ipc_status_client.connected_s")
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_status_client, devs) == 40, "upcie_ipc_status_client.devs")
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_status_client, nmaps) == 48, "upcie_ipc_status_client.nmaps")
-UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_status_client, map_nbytes) == 72, "upcie_ipc_status_client.map_nbytes")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_status_client, _rsvd) == 76, "upcie_ipc_status_client._rsvd")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_status_client, map_nbytes) == 80, "upcie_ipc_status_client.map_nbytes")
 
 /**
  * UPCIE_IPC_OP_CHANNEL_CREATE, UPCIE_IPC_OP_CHANNEL_DESTROY and
@@ -853,7 +860,7 @@ UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_ring_cpl, status) == 12, "upcie_ip
  * Memory a request names: a range of a region
  */
 struct upcie_ipc_ring_buf {
-	/** The region handle, from the reply to UPCIE_IPC_OP_DMA_MAP */
+	/** The region handle, as section 11 of the specification describes */
 	uint64_t region;
 	/** Where in the region the range starts */
 	uint64_t offset;
