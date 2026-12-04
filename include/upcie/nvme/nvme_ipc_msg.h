@@ -1,0 +1,242 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Copyright (c) Simon Andreas Frimann Lund <os@safl.dk>
+
+/**
+ * The NVMe domain of upcie_ipc.h
+ *
+ * A server holding NVMe controllers names this domain in its reply to
+ * UPCIE_IPC_OP_VERSION, as NVME_IPC_DOMAIN_NAME and NVME_IPC_DOMAIN_MAJOR. The
+ * commands of the domain travel in UPCIE_IPC_OP_DOMAIN, and their replies
+ * come back in the same struct. Each starts with struct nvme_ipc_hdr, and the
+ * dev_index of its upcie_ipc_hdr names the controller.
+ *
+ * The server does what a client of a controller must not do itself: admin
+ * commands, and creating and deleting I/O queues. A client keeps the data
+ * plane: it submits I/O on its own queues and rings its own doorbells.
+ *
+ * What the operations of nvme_cplane.h did otherwise, the protocol does for
+ * every domain. A client attaches with UPCIE_IPC_OP_ATTACH and maps BAR0 from
+ * the descriptor of UPCIE_IPC_OP_DEVICE_GET_REGION_INFO. It takes memory from
+ * the heap with UPCIE_IPC_OP_HEAP_ALLOC, and makes its own memory reachable
+ * with UPCIE_IPC_OP_DMA_MAP or UPCIE_IPC_OP_MAP_REPORT. The status of
+ * UPCIE_IPC_OP_STATUS carries struct nvme_ipc_status as the domain's blob.
+ *
+ * A client's queues are deleted when it disconnects, with the rest of what it
+ * held. When a reset of the controller succeeds, the server sends
+ * NVME_IPC_OP_CTRLR_RESET to every client attached to it.
+ *
+ * @file nvme_ipc_msg.h
+ * @version 0.13.0
+ */
+
+#ifndef __UPCIE_NVME_IPC_MSG_H
+#define __UPCIE_NVME_IPC_MSG_H
+
+// clang-format off
+
+/** The domain's name in the reply to UPCIE_IPC_OP_VERSION */
+#define NVME_IPC_DOMAIN_NAME "nvme"
+/** The domain's major version, after its name */
+#define NVME_IPC_DOMAIN_MAJOR 1
+
+/**
+ * What a command of the domain asks for
+ */
+enum nvme_ipc_op {
+	/** What the controller was opened with */
+	NVME_IPC_OP_CTRLR = 1,
+	/** An admin command, submitted on the client's behalf */
+	NVME_IPC_OP_ADMIN_CMD = 2,
+	/** An I/O queue pair in the heap */
+	NVME_IPC_OP_QPAIR_ALLOC = 3,
+	/** An I/O queue pair placed in memory the client mapped */
+	NVME_IPC_OP_QPAIR_ALLOC_AT = 4,
+	/** An I/O queue pair handed back */
+	NVME_IPC_OP_QPAIR_FREE = 5,
+	/** Notice: the controller was reset, and the client's I/O queue pairs are gone */
+	NVME_IPC_OP_CTRLR_RESET = 6,
+};
+
+/**
+ * The start of every command and reply of the domain
+ */
+struct nvme_ipc_hdr {
+	/** The protocol's header, with UPCIE_IPC_OP_DOMAIN */
+	struct upcie_ipc_hdr hdr;
+	/** An enum nvme_ipc_op */
+	uint32_t op;
+	/** Reserved, zero */
+	uint32_t _rsvd;
+};
+
+UPCIE_STATIC_ASSERT(sizeof(struct nvme_ipc_hdr) == 40, "nvme_ipc_hdr")
+UPCIE_STATIC_ASSERT(offsetof(struct nvme_ipc_hdr, op) == 32, "nvme_ipc_hdr.op")
+
+/**
+ * NVME_IPC_OP_CTRLR: what the controller was opened with
+ *
+ * A client checks base.cap against CAP read from its mapping of BAR0.
+ */
+struct nvme_ipc_ctrlr {
+	/** The header */
+	struct nvme_ipc_hdr hdr;
+	/** Reply: CAP, CC, the timeouts and the queues allocated */
+	struct nvme_controller_base base;
+};
+
+UPCIE_STATIC_ASSERT(sizeof(struct nvme_ipc_ctrlr) == 64, "nvme_ipc_ctrlr")
+UPCIE_STATIC_ASSERT(offsetof(struct nvme_ipc_ctrlr, base) == 40, "nvme_ipc_ctrlr.base")
+
+/**
+ * NVME_IPC_OP_ADMIN_CMD: an admin command, submitted on the client's behalf
+ *
+ * The client puts device addresses of its own memory in the command, as it
+ * does in its I/O commands; clients of one controller are one trust domain.
+ * An admin command that completes with an error status does not fail
+ * NVME_IPC_OP_ADMIN_CMD; the status is in cpl.
+ */
+struct nvme_ipc_admin_cmd {
+	/** The header */
+	struct nvme_ipc_hdr hdr;
+	/** Command: what to submit */
+	struct nvme_command cmd;
+	/** Reply: what came back */
+	struct nvme_completion cpl;
+};
+
+UPCIE_STATIC_ASSERT(sizeof(struct nvme_ipc_admin_cmd) == 120, "nvme_ipc_admin_cmd")
+UPCIE_STATIC_ASSERT(offsetof(struct nvme_ipc_admin_cmd, cmd) == 40, "nvme_ipc_admin_cmd.cmd")
+UPCIE_STATIC_ASSERT(offsetof(struct nvme_ipc_admin_cmd, cpl) == 104, "nvme_ipc_admin_cmd.cpl")
+
+/**
+ * NVME_IPC_OP_QPAIR_ALLOC: an I/O queue pair in the heap
+ */
+struct nvme_ipc_qpair_alloc {
+	/** The header */
+	struct nvme_ipc_hdr hdr;
+	/** Reply: the queue pair, its queues and PRP scratch as heap offsets */
+	struct nvme_ioqpair qpair;
+	/** Command: entries wanted */
+	uint16_t depth;
+	/** Reserved, zero */
+	uint16_t _rsvd[3];
+};
+
+UPCIE_STATIC_ASSERT(sizeof(struct nvme_ipc_qpair_alloc) == 80, "nvme_ipc_qpair_alloc")
+UPCIE_STATIC_ASSERT(offsetof(struct nvme_ipc_qpair_alloc, qpair) == 40, "nvme_ipc_qpair_alloc.qpair")
+UPCIE_STATIC_ASSERT(offsetof(struct nvme_ipc_qpair_alloc, depth) == 72, "nvme_ipc_qpair_alloc.depth")
+
+/** In sq_offset or cq_offset: the queue goes in the heap */
+#define NVME_IPC_QUEUE_IN_HEAP 0xFFFFFFFFFFFFFFFFULL
+
+/**
+ * NVME_IPC_OP_QPAIR_ALLOC_AT: an I/O queue pair placed in memory the client
+ * mapped
+ *
+ * The memory is named by its region handle, as the reply to
+ * UPCIE_IPC_OP_DMA_MAP or UPCIE_IPC_OP_HEAP_ALLOC gave it, and the queues by
+ * their offsets in it. The server holds the region until the queues are
+ * deleted. A mapping the client reported has no handle, so a client maps
+ * memory for its queues with UPCIE_IPC_OP_DMA_MAP. The CQ goes there, and the SQ
+ * there or in the heap: a GPU issuing I/O needs both where it reads and
+ * writes the entries, and a host doing P2P into device memory wants only the
+ * CQ there, beside the data. The reply names the queues as
+ * NVME_IPC_OP_QPAIR_ALLOC does; a heap queue standing in for a placed one is
+ * never used by the controller.
+ */
+struct nvme_ipc_qpair_alloc_at {
+	/** The header */
+	struct nvme_ipc_hdr hdr;
+	/** Reply: the queue pair, as for NVME_IPC_OP_QPAIR_ALLOC */
+	struct nvme_ioqpair qpair;
+	/** Command: the region the queues are placed in */
+	uint64_t region;
+	/** Command: the SQ in the mapping, or NVME_IPC_QUEUE_IN_HEAP */
+	uint64_t sq_offset;
+	/** Command: the CQ in the mapping */
+	uint64_t cq_offset;
+	/** Command: entries wanted */
+	uint16_t depth;
+	/** Reserved, zero */
+	uint16_t _rsvd[3];
+};
+
+UPCIE_STATIC_ASSERT(sizeof(struct nvme_ipc_qpair_alloc_at) == 104, "nvme_ipc_qpair_alloc_at")
+UPCIE_STATIC_ASSERT(offsetof(struct nvme_ipc_qpair_alloc_at, qpair) == 40, "nvme_ipc_qpair_alloc_at.qpair")
+UPCIE_STATIC_ASSERT(offsetof(struct nvme_ipc_qpair_alloc_at, region) == 72, "nvme_ipc_qpair_alloc_at.region")
+UPCIE_STATIC_ASSERT(offsetof(struct nvme_ipc_qpair_alloc_at, sq_offset) == 80, "nvme_ipc_qpair_alloc_at.sq_offset")
+UPCIE_STATIC_ASSERT(offsetof(struct nvme_ipc_qpair_alloc_at, cq_offset) == 88, "nvme_ipc_qpair_alloc_at.cq_offset")
+UPCIE_STATIC_ASSERT(offsetof(struct nvme_ipc_qpair_alloc_at, depth) == 96, "nvme_ipc_qpair_alloc_at.depth")
+
+/**
+ * NVME_IPC_OP_QPAIR_FREE: an I/O queue pair handed back
+ *
+ * Also for a queue pair lost to a reset of the controller, which the server
+ * then deletes nothing for; its qid is free again only after this, or after
+ * the client goes, since the client may still ring the qid's doorbells.
+ */
+struct nvme_ipc_qpair_free {
+	/** The header */
+	struct nvme_ipc_hdr hdr;
+	/** Command: the queue pair's identifier */
+	uint32_t qid;
+	/** Reserved, zero */
+	uint32_t _rsvd;
+};
+
+UPCIE_STATIC_ASSERT(sizeof(struct nvme_ipc_qpair_free) == 48, "nvme_ipc_qpair_free")
+UPCIE_STATIC_ASSERT(offsetof(struct nvme_ipc_qpair_free, qid) == 40, "nvme_ipc_qpair_free.qid")
+
+/**
+ * NVME_IPC_OP_CTRLR_RESET: a notice that the controller dev_index names was
+ * reset, and every I/O queue pair the client held on it is gone
+ *
+ * The server sends it, with UPCIE_IPC_HDR_FLAG_NO_REPLY, to each client
+ * attached to the controller when a reset succeeds, and never drops it. The
+ * client stops submitting on those queue pairs, hands each back with
+ * NVME_IPC_OP_QPAIR_FREE, and may allocate new ones. NVME_IPC_OP_CTRLR
+ * answers with the controller as it was set up again.
+ */
+struct nvme_ipc_ctrlr_reset {
+	/** The header */
+	struct nvme_ipc_hdr hdr;
+	/** The resets of the controller since the server opened it, this one included */
+	uint32_t generation;
+	/** Reserved, zero */
+	uint32_t _rsvd;
+};
+
+UPCIE_STATIC_ASSERT(sizeof(struct nvme_ipc_ctrlr_reset) == 48, "nvme_ipc_ctrlr_reset")
+UPCIE_STATIC_ASSERT(offsetof(struct nvme_ipc_ctrlr_reset, generation) == 40, "nvme_ipc_ctrlr_reset.generation")
+
+/**
+ * A controller in the domain's blob of the status
+ */
+struct nvme_ipc_status_ctrlr {
+	/** I/O Submission Queues allocated, by Number of Queues */
+	uint16_t nsqa;
+	/** I/O Completion Queues allocated, by Number of Queues */
+	uint16_t ncqa;
+	/** I/O queue pairs the clients hold */
+	uint32_t nqpairs;
+};
+
+UPCIE_STATIC_ASSERT(sizeof(struct nvme_ipc_status_ctrlr) == 8, "nvme_ipc_status_ctrlr")
+UPCIE_STATIC_ASSERT(offsetof(struct nvme_ipc_status_ctrlr, nqpairs) == 4, "nvme_ipc_status_ctrlr.nqpairs")
+
+/**
+ * The domain's blob of the status: an entry per controller, in the order of
+ * the status's devices, each ctrlr_nbytes long
+ */
+struct nvme_ipc_status {
+	/** Entries that follow */
+	uint32_t nctrlrs;
+	/** Each struct nvme_ipc_status_ctrlr */
+	uint32_t ctrlr_nbytes;
+};
+
+UPCIE_STATIC_ASSERT(sizeof(struct nvme_ipc_status) == 8, "nvme_ipc_status")
+
+// clang-format on
+
+#endif /* __UPCIE_NVME_IPC_MSG_H */
