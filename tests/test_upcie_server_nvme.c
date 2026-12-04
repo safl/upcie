@@ -187,7 +187,6 @@ runtime_init(struct runtime *rt, const char *bdf, int vfio)
 			return err;
 		}
 		rt->dmem_alive = 1;
-		rt->dmem.fd = rt->hp.fd;
 		err = dmamem_heap_init(&rt->heap, &rt->dmem, 4096);
 		if (err) {
 			printf("# FAILED: dmamem_heap_init(); err(%d)\n", err);
