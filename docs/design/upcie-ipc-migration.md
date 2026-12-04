@@ -27,7 +27,7 @@ maintainer.
 | 9 | The teardown order: `upcie_server_term()` closes a client's socket after the domain's release, while HOMI's clients fail their in-flight commands only when the socket goes | HOMI | `upcie_server_term()` shuts every client's socket down first |
 | 10 | 1024 regions per client, counting mappings, heap allocations and domain memory together | HOMI (not measured whether any workload exceeds it) | A server field for the limit |
 | 11 | The heap's descriptor is -1 for a heap without an IOMMU | HOMI | The hostmem heap keeps its memfd, so that ATTACH can pass it |
-| 12 | The name of the NVMe domain, "nvme" or "xnvme-homi", which decides whether its header lives in uPCIe or in xNVMe | HOMI | A **decision**. Under "nvme" the header stays in uPCIe beside the NVMe driver it embeds |
+| 12 | The name of the NVMe domain, and where its header lives | HOMI | Decided: "nvme", with `include/upcie/nvme/nvme_ipc_msg.h` in uPCIe beside the NVMe structures it embeds. It moves with the NVMe driver, under the same name, if the driver moves to xNVMe |
 
 Items 5 to 8 concern channels only, which HOMI does not use, since its
 clients drive their NVMe queues themselves. If they are not settled before
@@ -114,7 +114,7 @@ step switches all of them at once. The order:
 
 ## 4. Decisions for the maintainer
 
-The name and home of the NVMe domain (item 12). Whether the mediated
+Whether the mediated
 arrangement may run without an IOMMU (item 4), which oXIO's emulated card
 needs for steps 4 and 5. Whether items 5 to 8 go into 1.0, or channels ship
 as provisional.
