@@ -173,7 +173,7 @@ upcie_server_notify(int sock, struct upcie_ipc_hdr *msg)
 #define UPCIE_SERVER_MAPS_MAX 1024 ///< Mappings and heap allocations of one client
 #define UPCIE_SERVER_OUTBOX_NBYTES (64ULL << 20) ///< Default outbox_max_nbytes
 #define UPCIE_SERVER_OUTBOX_READ_MAX 64          ///< Default outbox_read_max
-#define UPCIE_SERVER_CHANNELS_MAX 8      ///< Channels of one client
+#define UPCIE_SERVER_CHANNELS_MAX 32     ///< Channels of one client
 #define UPCIE_SERVER_RING_NENTRIES 256   ///< A ring's entries when the client leaves it to the server
 #define UPCIE_SERVER_RING_NENTRIES_MAX 4096 ///< A ring's entries at most
 
@@ -381,6 +381,16 @@ struct upcie_server_domain {
 	int (*release)(void *arg, struct upcie_server_conn *conn);
 
 	/**
+	 * Called for each UPCIE_IPC_OP_ATTACH the base would answer with
+	 * success, before it changes anything of the client's; arrangement is
+	 * the one the client would have. Return 0, or a negative errno, as
+	 * -EBUSY or -EDQUOT, with which the base answers. NULL accepts every
+	 * attachment
+	 */
+	int (*attach)(void *arg, struct upcie_server_conn *conn, uint32_t dev_index,
+		      uint8_t arrangement);
+
+	/**
 	 * A channel's request, a power of two of at least
 	 * UPCIE_IPC_RING_ENTRY_NBYTES_MIN; 0 when the domain takes none
 	 */
@@ -467,7 +477,8 @@ struct upcie_server {
 	 * connection's socket releases the descriptors of messages not yet
 	 * received. A server that waits on the thread that steps serves no client
 	 * meanwhile, and one closer that waits holds back every later close, so
-	 * the server bounds what waits. The base starts no thread, so the server
+	 * the server bounds what waits, and at the bound waits in fd_close until
+	 * a descriptor has been closed. The base starts no thread, so the server
 	 * brings its own, and sets this after upcie_server_init().
 	 */
 	void (*fd_close)(void *arg, int fd);
@@ -1629,6 +1640,12 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 			return -EPERM;
 		}
 	}
+	// The arrangement, and with it what the client may do, comes with ATTACH
+	if (!conn->arranged &&
+	    ((cmd.op == UPCIE_IPC_OP_DMA_MAP) || (cmd.op == UPCIE_IPC_OP_HEAP_ALLOC) ||
+	     (cmd.op == UPCIE_IPC_OP_MAP_REPORT))) {
+		return -EPERM;
+	}
 
 	switch (cmd.op) {
 	case UPCIE_IPC_OP_DEVICE_GET_INFO:
@@ -1681,6 +1698,7 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 	case UPCIE_IPC_OP_ATTACH: {
 		struct upcie_ipc_attach *attach = (void *)msg;
 		uint8_t want = attach->arrangement;
+		int mediated;
 
 		if (want > UPCIE_IPC_ARRANGEMENT_MEDIATED) {
 			return -EINVAL;
@@ -1693,13 +1711,25 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 		if (conn->mediated && (want == UPCIE_IPC_ARRANGEMENT_DIRECT)) {
 			return -EPERM;
 		}
-		if (!conn->mediated && (want == UPCIE_IPC_ARRANGEMENT_MEDIATED)) {
-			// As upcie_server_adopt() refuses to admit one
-			if ((srv->aspace.kind == UPCIE_IPC_ASPACE_KIND_NONE) || !srv->pin_max_nbytes) {
-				return -EOPNOTSUPP;
-			}
-			conn->mediated = 1;
+		// As upcie_server_adopt() refuses to admit one
+		if (!conn->mediated && (want == UPCIE_IPC_ARRANGEMENT_MEDIATED) &&
+		    ((srv->aspace.kind == UPCIE_IPC_ASPACE_KIND_NONE) || !srv->pin_max_nbytes)) {
+			return -EOPNOTSUPP;
 		}
+		mediated = conn->mediated || (want == UPCIE_IPC_ARRANGEMENT_MEDIATED);
+		if (!mediated && ((uint32_t)((srv->heap != NULL) + (srv->aspace_fd >= 0)) > conn->fds_max)) {
+			return -EMSGSIZE;
+		}
+		if (srv->domain.attach) {
+			int err = srv->domain.attach(srv->domain.arg, conn, cmd.dev_index,
+						     mediated ? UPCIE_IPC_ARRANGEMENT_MEDIATED
+							      : UPCIE_IPC_ARRANGEMENT_DIRECT);
+
+			if (err) {
+				return err;
+			}
+		}
+		conn->mediated = mediated;
 		conn->arranged = 1;
 
 		memset((uint8_t *)attach + sizeof(*msg), 0, sizeof(*attach) - sizeof(*msg));
@@ -1724,11 +1754,6 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 		if (srv->aspace_fd >= 0) {
 			attach->aspace_fd = 1;
 			reply_fds[(*reply_nfds)++] = srv->aspace_fd;
-		}
-		if (*reply_nfds > conn->fds_max) {
-			*reply_nfds = 0;
-			conn->devs &= ~(1ULL << cmd.dev_index);
-			return -EMSGSIZE;
 		}
 		return sizeof(*attach);
 	}

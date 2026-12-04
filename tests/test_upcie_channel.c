@@ -956,6 +956,48 @@ out:
 	return ret;
 }
 
+/**
+ * A client has as many channels as a GPU device server has queues per client, 32, and the next
+ * one is refused
+ */
+static int
+test_a_client_has_32_channels(void)
+{
+	static struct upcie_ipc_chan chans[UPCIE_SERVER_CHANNELS_MAX + 1];
+	struct client c;
+	int err, n = 0, ret = -1;
+
+	if (UPCIE_SERVER_CHANNELS_MAX < 32) {
+		printf("# FAILED: UPCIE_SERVER_CHANNELS_MAX(%d)\n", UPCIE_SERVER_CHANNELS_MAX);
+		return -1;
+	}
+	if (client_open(&c, 0)) {
+		return -1;
+	}
+	for (; n < UPCIE_SERVER_CHANNELS_MAX; ++n) {
+		err = upcie_ipc_conn_channel_create(&c.conn, 0, 0, 0, &chans[n]);
+		if (err) {
+			printf("# FAILED: channel %d; err(%d)\n", n, err);
+			goto out;
+		}
+	}
+	err = upcie_ipc_conn_channel_create(&c.conn, 0, 0, 0, &chans[n]);
+	if (err != -ENOSPC) {
+		printf("# FAILED: one channel too many; err(%d)\n", err);
+		n += !err;
+		goto out;
+	}
+	ret = 0;
+out:
+	while (n-- > 0) {
+		if (upcie_ipc_conn_channel_destroy(&c.conn, &chans[n])) {
+			ret = -1;
+		}
+	}
+	upcie_ipc_conn_close(&c.conn);
+	return ret;
+}
+
 static int
 test_channel_memory_is_sealed(void)
 {
@@ -1745,6 +1787,7 @@ test_the_domain_holds_and_enters_regions(void)
 		return -1;
 	}
 	srv.ndevs = 1;
+	srv.conns[0].arranged = 1;
 	srv.heap = &heap;
 	srv.aspace.kind = UPCIE_IPC_ASPACE_KIND_NONE;
 	srv.aspace.iova_policy = UPCIE_IPC_IOVA_POLICY_PHYS;
@@ -1891,8 +1934,11 @@ test_the_domain_holds_and_enters_regions(void)
 	upcie_server_release(&srv, conn);
 	alloc.nbytes = SERVER_HEAP_NBYTES;
 	if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv2) || upcie_server_adopt(&srv, sv2[0]) ||
-	    (srv.conns[0].sock != sv2[0]) ||
-	    (upcie_server_dispatch(&srv, conn, &alloc.hdr, NULL, 0, reply_fds, &reply_nfds) < 0)) {
+	    (srv.conns[0].sock != sv2[0])) {
+		goto out;
+	}
+	srv.conns[0].arranged = 1;
+	if (upcie_server_dispatch(&srv, conn, &alloc.hdr, NULL, 0, reply_fds, &reply_nfds) < 0) {
 		printf("# FAILED: the heap after the release\n");
 		close(sv2[1]);
 		goto out;
@@ -2502,6 +2548,7 @@ main(void)
 		{"mediated_attach_gives_nothing_of_the_device",
 		 test_mediated_attach_gives_nothing_of_the_device},
 		{"a_direct_client_is_told_so", test_a_direct_client_is_told_so},
+		{"a_client_has_32_channels", test_a_client_has_32_channels},
 		{"channels_need_attach_and_powers_of_two",
 		 test_channels_need_attach_and_powers_of_two},
 		{"channel_memory_is_sealed", test_channel_memory_is_sealed},
