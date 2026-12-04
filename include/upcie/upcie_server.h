@@ -111,7 +111,9 @@ upcie_server_version_refuse(const struct upcie_ipc_version *cmd, uint32_t msg_nb
 	upcie_server_reply_init(&reply->hdr, &cmd->hdr, sizeof(*reply));
 	memset((uint8_t *)reply + sizeof(reply->hdr), 0, sizeof(*reply) - sizeof(reply->hdr));
 	reply->major = UPCIE_IPC_VERSION_MAJOR;
-	reply->minor = (minor > UPCIE_IPC_VERSION_MINOR) ? UPCIE_IPC_VERSION_MINOR : minor;
+	reply->minor = ((minor > UPCIE_IPC_VERSION_MINOR) || !UPCIE_IPC_VERSION_MAJOR)
+			       ? UPCIE_IPC_VERSION_MINOR
+			       : minor;
 	reply->msg_nbytes_max = msg_nbytes_max;
 	reply->fds_max = fds_max;
 	reply->hdr.flags |= UPCIE_IPC_HDR_FLAG_ERROR;
@@ -442,8 +444,9 @@ struct upcie_server_aspace_ops {
  * The server's domain, which the base hands what is not the protocol's
  *
  * The callbacks run on the thread that calls upcie_server_step(), with the
- * base's lock held. handle, region_info, reset and release may return
- * -EINPROGRESS to answer later from another thread, with upcie_server_send()
+ * base's lock held; stop also on a thread that calls upcie_server_done().
+ * handle, region_info, reset and release may return -EINPROGRESS to answer
+ * later from another thread, with upcie_server_send()
  * or upcie_server_done(); until then the base reads nothing more from that
  * connection and frees nothing of it. A callback must not call those two
  * itself, nor wait for a thread that does.
@@ -512,7 +515,11 @@ struct upcie_server_domain {
 	 * as by a function reset, or a negative errno. The base then frees the
 	 * client's memory. NULL, or an errno, has the base clear Bus Master
 	 * Enable in the device's configuration space; after that, or after
-	 * UPCIE_SERVER_STOPPED, the device is failed until a reset
+	 * UPCIE_SERVER_STOPPED, the device is failed until a reset. It runs on
+	 * the thread that ends the release, which after release returned
+	 * -EINPROGRESS is the caller of upcie_server_done(), and after release
+	 * for the same conn, so what it needs of the connection must outlive
+	 * release
 	 */
 	int (*stop)(void *arg, struct upcie_server_conn *conn, uint32_t dev_index);
 
@@ -1422,7 +1429,9 @@ upcie_server_release_finish(struct upcie_server *srv, struct upcie_server_conn *
 		keep_memory = err != 0;
 		UPCIE_DEBUG("FAILED: client(%u) released with regions held; stop(%d)", conn->id,
 			    err);
-		conn->kept = 1;
+		// The domain's stop may have put the last hold already
+		held = keep_memory || upcie_server_regions_held(conn);
+		conn->kept = held;
 	}
 	for (int i = 0; !held && (i < UPCIE_SERVER_CHANNELS_MAX); ++i) {
 		if (conn->channels[i]) {
@@ -1483,16 +1492,20 @@ upcie_server_release_finish(struct upcie_server *srv, struct upcie_server_conn *
  * Their mappings, channels and slots were kept. The domain calls this after it
  * puts the last hold on such a client's memory and no longer uses its
  * channels, as after deleting a queue that held the memory. Takes the base's
- * lock.
+ * lock, or runs under it when called from a callback, as from stop or reset.
  *
- * @return The number of clients whose release was finished
+ * @return The number of clients whose release was finished, or a negative
+ *         errno of pthread_mutex_lock()
  */
 static inline int
 upcie_server_reclaim(struct upcie_server *srv)
 {
-	int n = 0;
+	int n = 0, locked;
 
-	pthread_mutex_lock(&srv->lock);
+	locked = pthread_mutex_lock(&srv->lock);
+	if (locked && (locked != EDEADLK)) {
+		return -locked;
+	}
 	for (int i = 0; i < UPCIE_SERVER_CONNS_MAX; ++i) {
 		struct upcie_server_conn *conn = &srv->conns[i];
 
@@ -1502,7 +1515,9 @@ upcie_server_reclaim(struct upcie_server *srv)
 			n += 1;
 		}
 	}
-	pthread_mutex_unlock(&srv->lock);
+	if (!locked) {
+		pthread_mutex_unlock(&srv->lock);
+	}
 
 	return n;
 }

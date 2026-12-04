@@ -1992,6 +1992,45 @@ out:
 }
 
 /**
+ * A refusal at VERSION carries the server's own minor version, and the
+ * server's reclaim may run from a callback, under the base's lock
+ */
+static int
+test_refusal_and_reclaim_under_the_lock(void)
+{
+	static struct upcie_server srv;
+	struct upcie_ipc_version cmd = {
+		.hdr = {.op = UPCIE_IPC_OP_VERSION, .nbytes = sizeof(cmd)},
+		.major = UPCIE_IPC_VERSION_MAJOR,
+		.minor = 0,
+	};
+	uint8_t buf[sizeof(struct upcie_ipc_version) + UPCIE_IPC_ERROR_TEXT_NBYTES];
+	struct upcie_ipc_version *reply = (void *)buf;
+	int n;
+
+	upcie_server_version_refuse(&cmd, UPCIE_IPC_MSG_NBYTES_MAX, UPCIE_IPC_FDS_MAX, -EACCES,
+				    "no", reply);
+	if (!UPCIE_IPC_VERSION_MAJOR && (reply->minor != UPCIE_IPC_VERSION_MINOR)) {
+		printf("# FAILED: a refusal of minor 0 answers minor %u\n", reply->minor);
+		return -1;
+	}
+
+	if (upcie_server_init(&srv)) {
+		return -1;
+	}
+	pthread_mutex_lock(&srv.lock);
+	n = upcie_server_reclaim(&srv);
+	if ((n != 0) || (pthread_mutex_unlock(&srv.lock) != 0)) {
+		printf("# FAILED: reclaim under the lock; n(%d), or it released the lock\n", n);
+		upcie_server_term(&srv);
+		return -1;
+	}
+	upcie_server_term(&srv);
+
+	return 0;
+}
+
+/**
  * A domain checks the device its command names as the base checks its own
  */
 static int
@@ -3000,6 +3039,7 @@ main(void)
 		{"send_refuses_an_oversized_reply", test_send_refuses_an_oversized_reply},
 		{"failed_version_closes", test_failed_version_closes},
 		{"the_server_sets_the_region_limit", test_the_server_sets_the_region_limit},
+		{"refusal_and_reclaim_under_the_lock", test_refusal_and_reclaim_under_the_lock},
 		{"the_domain_allocates_the_heap", test_the_domain_allocates_the_heap},
 		{"a_domain_checks_the_device_as_the_base_does",
 		 test_a_domain_checks_the_device_as_the_base_does},

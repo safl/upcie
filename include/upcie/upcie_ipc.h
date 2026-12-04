@@ -819,7 +819,7 @@ upcie_ipc_server_trusted(uid_t uid)
  *
  * @return 0 on success, -EACCES when the server runs as neither root nor this
  *         process's user, -EPROTONOSUPPORT when the server speaks another
- *         major version, with conn->major set to it, -EPROTO when the reply
+ *         version, with conn->major and conn->minor set to it, -EPROTO when the reply
  *         breaks the rules of UPCIE_IPC_OP_VERSION, negative errno on error
  */
 static inline int
@@ -855,6 +855,7 @@ upcie_ipc_conn_open_sock_as(struct upcie_ipc_conn *conn, int sock, uint32_t flag
 
 	err = upcie_ipc_conn_request(conn, &version.hdr, sizeof(version), NULL, 0, NULL, NULL);
 	conn->major = version.major;
+	conn->minor = version.minor;
 	if (err) {
 		return err;
 	}
