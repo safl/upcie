@@ -162,7 +162,7 @@ test_attach(void *UPCIE_UNUSED(arg), struct upcie_server_conn *UPCIE_UNUSED(conn
 
 static int
 test_dma_map(void *UPCIE_UNUSED(arg), int UPCIE_UNUSED(fd),
-	     const struct upcie_ipc_dma_map *UPCIE_UNUSED(cmd),
+	     const struct upcie_ipc_dma_map *UPCIE_UNUSED(cmd), uint8_t UPCIE_UNUSED(aspace),
 	     enum upcie_ipc_iova_policy UPCIE_UNUSED(policy), uint64_t *UPCIE_UNUSED(iova),
 	     uint64_t *desc_offset, uint64_t *cookie)
 {
@@ -992,6 +992,13 @@ test_reported_mappings_are_removed_by_report(void)
 		printf("# FAILED: dma map and unmap; err(%d)\n", err);
 		return -1;
 	}
+	rep.hdr.dev_index = 1;
+	err = upcie_ipc_conn_map_report(&conn, &rep);
+	if (err != -ENODEV) {
+		printf("# FAILED: map report for no device; err(%d)\n", err);
+		return -1;
+	}
+	rep.hdr.dev_index = 0;
 	err = upcie_ipc_conn_map_report(&conn, &rep);
 	if (err) {
 		printf("# FAILED: map report; err(%d)\n", err);

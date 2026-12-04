@@ -71,8 +71,8 @@ dmabuf_phys(uint64_t npages, uint64_t offset)
  */
 static int
 test_dma_map(void *UPCIE_UNUSED(arg), int UPCIE_UNUSED(fd), const struct upcie_ipc_dma_map *cmd,
-	     enum upcie_ipc_iova_policy UPCIE_UNUSED(policy), uint64_t *iova, uint64_t *desc_offset,
-	     uint64_t *UPCIE_UNUSED(cookie))
+	     uint8_t UPCIE_UNUSED(aspace), enum upcie_ipc_iova_policy UPCIE_UNUSED(policy),
+	     uint64_t *iova, uint64_t *desc_offset, uint64_t *UPCIE_UNUSED(cookie))
 {
 	const uint64_t npages = cmd->size / PAGE_NBYTES;
 	struct hostmem_shared_desc *desc;
