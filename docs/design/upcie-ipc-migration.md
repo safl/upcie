@@ -66,10 +66,16 @@ order of xNVMe pull requests:
 4. The NVMe domain in the server: the controller's base, admin commands,
    queue pairs in the heap and in client memory, release with the stop
    callback, the status blob, and dma-bufs through `iommu_map_pa`. The
-   domain answers its admin and queue commands in `handle`, on the thread
-   that steps: it submits the admin command and polls its completion there.
-   Served HOMI may run controller threads where it needs them, but no answer
-   depends on one, and the library starts none. HOMI's
+   domain has one message path and two ways to complete it. Without
+   controller threads, as in the process that serves itself in step 5, it
+   submits the admin command in `handle` and polls its completion there.
+   Served HOMI returns `-EINPROGRESS` from `handle` and answers with
+   `upcie_server_send()` from the controller's thread, as today, since
+   `handle` runs under the base's lock and a Format NVM or Sanitize polled
+   there would hold every client of every controller for its duration. The
+   library starts no thread either way. A test runs a long admin command on
+   one controller while a client of a second does `HEAP_ALLOC` and
+   `DMA_MAP`. HOMI's
    stop returns 0 only when both deletes of the client's queues succeeded or
    an abort was confirmed, and `UPCIE_SERVER_STOPPED` or an errno when a
    delete timed out, which fails the controller for every client. A reset of
@@ -151,7 +157,8 @@ step switches all of them at once. The order:
 
 The protocol is named the uPCIe device server protocol; its C definitions
 keep the prefix `upcie_ipc`. The library starts no thread; a domain answers
-on the thread that steps, and a server starts threads where it needs them. No message is longer than the agreed length, at
+on the thread that steps, or later from a thread its server starts where it
+needs one. No message is longer than the agreed length, at
 most 64 KiB (item 1). The NVMe domain is "nvme", with its header in
 uPCIe (item 12). The mediated
 arrangement may run without an IOMMU (item 4). The channel items 5 to 8 go
