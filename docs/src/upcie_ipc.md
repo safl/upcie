@@ -265,6 +265,7 @@ operation says so.
 | `EPROTO` | yes | the message is not a command, the command comes before `VERSION`, or a `VERSION` comes after it |
 | `EINVAL` | no | the command is shorter than its operation's structure |
 | `ENODEV` | no | an operation about a device names no device with `dev_index` |
+| `EIO` | no | `DEVICE_GET_REGION_INFO`, `ATTACH`, `DMA_MAP` or `CHANNEL_CREATE` names a device marked `UPCIE_IPC_DEV_FLAG_FAILED`, as section 10 says |
 | `EPERM` | no | an observer sends an operation it may not send, or a client sends an operation that needs it attached, as section 5 says, and is not |
 | `ENOSYS` | no | the server does not know the operation |
 | `EMSGSIZE` | no | the reply would be longer, or carry more descriptors, than agreed |
@@ -399,11 +400,13 @@ Its own statuses:
 
 The command and the reply are the header alone. The client MUST be attached
 to the device that `dev_index` names. A server MUST NOT reset a device that
-another client is attached to.
+another client is attached to, unless the device is marked
+`UPCIE_IPC_DEV_FLAG_FAILED` and so serves no client. A reset that succeeds
+clears the flag.
 
 Its own statuses:
 
-* `EBUSY`: another client is attached to the device.
+* `EBUSY`: another client is attached to the device, and it is not failed.
 * `ENOSYS`: the server cannot reset the device.
 
 ### UPCIE_IPC_OP_DMA_MAP
@@ -900,11 +903,26 @@ that holds one of the client's regions, and the domain lets go of the regions
 it holds and of the memory it entered; then the server unmaps the client's
 `UPCIE_IPC_OP_DMA_MAP` mappings and the mappings it reported, frees its heap
 allocations, and frees its channels. The order holds because a queue has to be
-deleted, and a request completed, before the memory under it is unmapped. A
-domain that cannot delete a queue, or cannot tell that the device has stopped
-using a region, MUST keep holding the region. A server that finds a region
-still held when it would unmap it MUST leave the client's mappings and heap
-allocations in place rather than let another client be given their IOVAs.
+deleted, and a request completed, before the memory under it is unmapped.
+
+A server cleans up the memory of a client that went, always. A domain that
+cannot delete a queue, or cannot tell that the device has stopped using a
+region, keeps holding the region, and the server then MUST make the device
+reach none of the client's memory before it unmaps anything. The domain first
+tries what spares the other clients, as aborting only that client's queues.
+Failing that, the server stops all of the device's DMA, as by clearing Bus
+Master Enable in the command register or by a function reset, marks the
+device with `UPCIE_IPC_DEV_FLAG_FAILED` in the status, and answers
+`UPCIE_IPC_OP_DEVICE_GET_REGION_INFO`, `UPCIE_IPC_OP_ATTACH`,
+`UPCIE_IPC_OP_DMA_MAP` and `UPCIE_IPC_OP_CHANNEL_CREATE` for the device with
+`EIO` until a reset succeeds. A domain answers its own commands for a failed
+device as it defines. Either way the server then unmaps and frees the
+client's memory as for any release. No device reaches the old IOVAs, so a
+later mapping MAY be given them. Memory the domain entered stays the
+domain's. A server that cannot stop the device MUST leave the client's
+mappings and heap allocations in place rather than let another client be
+given their IOVAs while the device reaches them. Stopping the device takes it
+from its other clients too, which is the price of the cleanup.
 
 ## 11. Channels
 
