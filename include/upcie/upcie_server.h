@@ -606,7 +606,7 @@ struct upcie_server_domain {
 	 * call; the base does not check the order
 	 */
 	int (*channel_open)(void *arg, struct upcie_server_channel *ch,
-			    struct upcie_ipc_channel *msg, size_t room);
+			    struct upcie_ipc_channel_info *msg, size_t room);
 
 	/**
 	 * The client destroys a channel: stop taking from it and finish what
@@ -2257,7 +2257,7 @@ upcie_server_ring_nslots(uint32_t proposed, uint32_t max, uint32_t *nslots)
  */
 static inline int
 upcie_server_channel_create(struct upcie_server *srv, struct upcie_server_conn *conn,
-			    struct upcie_ipc_channel *cmd, size_t buf_nbytes, int *reply_fds,
+			    struct upcie_ipc_channel_info *cmd, size_t buf_nbytes, int *reply_fds,
 			    uint32_t *reply_nfds)
 {
 	const size_t nbytes_max =
@@ -2888,7 +2888,7 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 						   reply_nfds);
 
 	case UPCIE_IPC_OP_CHANNEL_DESTROY: {
-		struct upcie_ipc_channel *chan = (void *)msg;
+		struct upcie_ipc_channel_info *chan = (void *)msg;
 		struct upcie_server_channel *ch = upcie_server_channel_find(conn, chan->channel_id);
 		int err;
 
@@ -3076,8 +3076,8 @@ send:
 	err = upcie_server_out_send(srv, conn, msg, reply_fds, 0);
 	// The reply passed the channel's memory, or a duplicate waits in the outbox
 	if ((cmd.op == UPCIE_IPC_OP_CHANNEL_CREATE) && reply_nfds) {
-		struct upcie_server_channel *ch =
-			upcie_server_channel_find(conn, ((struct upcie_ipc_channel *)msg)->channel_id);
+		struct upcie_server_channel *ch = upcie_server_channel_find(
+			conn, ((struct upcie_ipc_channel_info *)msg)->channel_id);
 
 		if (ch && (ch->memfd >= 0)) {
 			close(ch->memfd);
