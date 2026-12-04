@@ -125,10 +125,12 @@ the server while its client waits for a reply.
 
 A receiver MUST receive with `MSG_CMSG_CLOEXEC`, so that no descriptor
 reaches a child process before the receiver has taken it. A receiver MUST
-treat a message whose data or descriptors were cut (`MSG_TRUNC`,
-`MSG_CTRUNC`), or which carries other than `nfds` descriptors, as malformed:
-it closes every descriptor that arrived with the message, and ends the
-connection.
+treat as malformed a message whose data or descriptors were cut (`MSG_TRUNC`,
+`MSG_CTRUNC`), which is shorter than the header, whose length differs from
+`nbytes`, which carries other than `nfds` descriptors, or which is longer or
+carries more descriptors than the limits in force, as below. It closes every
+descriptor that arrived with the message, and ends the connection. A receive
+of zero bytes means that the peer closed the connection.
 
 A server MUST decide whether to admit a connection, by the peer's
 credentials (`SO_PEERCRED`), before it reads from it. A server SHOULD admit,

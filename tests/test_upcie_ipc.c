@@ -29,6 +29,8 @@
 #define DOMAIN_NOTICE_FIRST 'N'
 #define NOTICE_NBYTES 96
 #define DOMAIN_WRONG_MSG_ID 'W'
+/** A DOMAIN command whose first byte is this gets a reply with two descriptors */
+#define DOMAIN_TWO_FDS 'F'
 #define REFUSED_TEXT "admits only the users of group nvme"
 
 enum serve_mode {
@@ -396,6 +398,12 @@ serve(int sock, enum serve_mode mode)
 				upcie_server_reply_init(msg, &req, req.nbytes);
 				if (first == DOMAIN_WRONG_MSG_ID) {
 					msg->msg_id += 1;
+				}
+				if (first == DOMAIN_TWO_FDS) {
+					upcie_ipc_fds_close(fds, &nfds);
+					fds[0] = open("/dev/null", O_RDONLY);
+					fds[1] = open("/dev/null", O_RDONLY);
+					nfds = 2;
 				}
 				reply_nfds = nfds;
 				break;
@@ -790,6 +798,53 @@ test_reply_to_another_command_is_refused(void)
 	err = upcie_ipc_conn_request(&conn, msg, sizeof(buf), NULL, 0, NULL, NULL);
 	if (err != -EPROTO) {
 		printf("# FAILED: a reply with another msg_id; err(%d)\n", err);
+		return -1;
+	}
+
+	return session_end(&s);
+}
+
+/**
+ * A reply with more descriptors than agreed is refused, and none of them
+ * stays open
+ */
+static int
+test_more_descriptors_than_agreed_are_refused(void)
+{
+	uint8_t buf[sizeof(struct upcie_ipc_hdr) + 8] = {0};
+	struct upcie_ipc_hdr *msg = (void *)buf;
+	int fds[UPCIE_IPC_FDS_MAX];
+	struct upcie_ipc_conn conn;
+	uint32_t nfds = 0;
+	struct session s;
+	int err, before;
+
+	if (session_open(&s, &conn, SERVE_CURRENT)) {
+		return -1;
+	}
+	msg->op = UPCIE_IPC_OP_DOMAIN;
+	msg->nbytes = sizeof(buf);
+	buf[sizeof(*msg)] = DOMAIN_TWO_FDS;
+	err = upcie_ipc_conn_request(&conn, msg, sizeof(buf), NULL, 0, fds, &nfds);
+	if (err || (nfds != 2)) {
+		printf("# FAILED: two descriptors where eight are agreed; err(%d) nfds(%u)\n", err,
+		       nfds);
+		return -1;
+	}
+	upcie_ipc_fds_close(fds, &nfds);
+
+	before = nfds_open();
+	conn.fds_max = 1;
+	memset(buf, 0, sizeof(buf));
+	msg->op = UPCIE_IPC_OP_DOMAIN;
+	msg->nbytes = sizeof(buf);
+	buf[sizeof(*msg)] = DOMAIN_TWO_FDS;
+	err = upcie_ipc_conn_request(&conn, msg, sizeof(buf), NULL, 0, fds, &nfds);
+	if ((err != -EPROTO) || nfds || (nfds_open() != before)) {
+		printf("# FAILED: two descriptors where one is agreed; err(%d) nfds(%u) open(%d "
+		       "of "
+		       "%d)\n",
+		       err, nfds, nfds_open(), before);
 		return -1;
 	}
 
@@ -1383,6 +1438,8 @@ main(void)
 		{"command_before_version_is_refused", test_command_before_version_is_refused},
 		{"status_lists_reported_mappings", test_status_lists_reported_mappings},
 		{"domain_echoes_long_messages_and_fds", test_domain_echoes_long_messages_and_fds},
+		{"more_descriptors_than_agreed_are_refused",
+		 test_more_descriptors_than_agreed_are_refused},
 		{"reply_to_another_command_is_refused", test_reply_to_another_command_is_refused},
 		{"notice_arrives_before_the_reply", test_notice_arrives_before_the_reply},
 		{"observer_reads_and_changes_nothing", test_observer_reads_and_changes_nothing},

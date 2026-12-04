@@ -3821,6 +3821,58 @@ send_with_fds(int sock, uint32_t type, const int *fds, uint32_t nfds)
 	return (sendmsg(sock, &hdr, 0) == (ssize_t)sizeof(msg)) ? 0 : -errno;
 }
 
+/**
+ * A message with more descriptors than agreed ends the connection unanswered,
+ * as one with more than the protocol allows does
+ */
+static int
+test_more_descriptors_than_agreed_end_the_connection(void)
+{
+	static struct upcie_server srv;
+	uint8_t reply[UPCIE_IPC_MSG_NBYTES_BASE];
+	struct upcie_server_conn *conn;
+	int fds[2] = {-1, -1}, sv[2] = {-1, -1};
+	int ret = -1;
+
+	fds[0] = open("/dev/null", O_RDONLY);
+	fds[1] = open("/dev/null", O_RDONLY);
+	if ((fds[0] < 0) || (fds[1] < 0) || upcie_server_init(&srv) ||
+	    socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) || upcie_server_adopt(&srv, sv[0])) {
+		goto out;
+	}
+	conn = &srv.conns[0];
+	conn->version_done = 1;
+	conn->fds_max = 1;
+	if (send_with_fds(sv[1], UPCIE_IPC_HDR_TYPE_COMMAND, fds, 1)) {
+		goto out;
+	}
+	upcie_server_step(&srv, sv[0], POLLIN);
+	if ((conn->sock < 0) || (recv(sv[1], reply, sizeof(reply), MSG_DONTWAIT) <= 0)) {
+		printf("# FAILED: a message with the agreed descriptors\n");
+		goto out;
+	}
+	if (send_with_fds(sv[1], UPCIE_IPC_HDR_TYPE_COMMAND, fds, 2)) {
+		goto out;
+	}
+	upcie_server_step(&srv, sv[0], POLLIN);
+	if ((conn->sock >= 0) || (recv(sv[1], reply, sizeof(reply), MSG_DONTWAIT) > 0)) {
+		printf("# FAILED: a message with more descriptors than agreed\n");
+		goto out;
+	}
+	ret = 0;
+out:
+	for (int i = 0; i < 2; ++i) {
+		if (fds[i] >= 0) {
+			close(fds[i]);
+		}
+	}
+	if (sv[1] >= 0) {
+		close(sv[1]);
+	}
+	upcie_server_term(&srv);
+	return ret;
+}
+
 static enum upcie_server_admit
 refuse_all(void *UPCIE_UNUSED(arg), const struct ucred *UPCIE_UNUSED(cred))
 {
@@ -4203,6 +4255,8 @@ main(void)
 		 test_a_delegated_client_lets_the_server_choose},
 		{"a_late_put_outlives_the_client", test_a_late_put_outlives_the_client},
 		{"a_peers_descriptors_go_to_fd_close", test_a_peers_descriptors_go_to_fd_close},
+		{"more_descriptors_than_agreed_end_the_connection",
+		 test_more_descriptors_than_agreed_end_the_connection},
 		{"an_answer_given_later_acts_as_one_given_at_once",
 		 test_an_answer_given_later_acts_as_one_given_at_once},
 		{"a_channel_the_domain_did_not_close_stays",
