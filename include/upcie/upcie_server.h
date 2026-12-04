@@ -2418,7 +2418,8 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 
 	if ((cmd.op == UPCIE_IPC_OP_DEVICE_GET_INFO) || (cmd.op == UPCIE_IPC_OP_DEVICE_RESET) ||
 	    (cmd.op == UPCIE_IPC_OP_DEVICE_GET_REGION_INFO) || (cmd.op == UPCIE_IPC_OP_ATTACH) ||
-	    (cmd.op == UPCIE_IPC_OP_CHANNEL_CREATE) || (cmd.op == UPCIE_IPC_OP_DMA_MAP)) {
+	    (cmd.op == UPCIE_IPC_OP_CHANNEL_CREATE) || (cmd.op == UPCIE_IPC_OP_DMA_MAP) ||
+	    (cmd.op == UPCIE_IPC_OP_MAP_REPORT)) {
 		if (cmd.dev_index >= srv->ndevs) {
 			return -ENODEV;
 		}
@@ -2429,8 +2430,10 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 		      (srv->devs[cmd.dev_index].status.flags & UPCIE_IPC_DEV_FLAG_FAILED))) {
 			return -EPERM;
 		}
+		// A client reports its own mappings whatever became of the device
 		if ((srv->devs[cmd.dev_index].status.flags & UPCIE_IPC_DEV_FLAG_FAILED) &&
-		    (cmd.op != UPCIE_IPC_OP_DEVICE_GET_INFO) && (cmd.op != UPCIE_IPC_OP_DEVICE_RESET)) {
+		    (cmd.op != UPCIE_IPC_OP_DEVICE_GET_INFO) &&
+		    (cmd.op != UPCIE_IPC_OP_DEVICE_RESET) && (cmd.op != UPCIE_IPC_OP_MAP_REPORT)) {
 			return -EIO;
 		}
 		// A mediated client reaches the device only through the server
@@ -2764,11 +2767,7 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 
 		// The client maps through the descriptor of aspaces[0], which only
 		// clients of its devices get
-		if ((srv->aspace_fd < 0) || conn->mediated ||
-		    ((rep->hdr.dev_index < srv->ndevs) &&
-		     ((conn->devs & (1ULL << rep->hdr.dev_index))
-			      ? conn->aspaces[rep->hdr.dev_index]
-			      : srv->devs[rep->hdr.dev_index].status.aspace))) {
+		if ((srv->aspace_fd < 0) || conn->mediated || conn->aspaces[rep->hdr.dev_index]) {
 			return -EOPNOTSUPP;
 		}
 		if (!rep->nbytes || (rep->nbytes > UINT64_MAX - rep->iova) ||

@@ -2998,8 +2998,11 @@ test_address_spaces_of_attachments_and_devices(void)
 		       n, attach.aspace_kind, attach.aspace_fd, attach.heap_nbytes);
 		goto out;
 	}
-	if (conn_report(&srv, a, 1) != -EOPNOTSUPP) {
-		printf("# FAILED: a report in a device's own addresses\n");
+	srv.devs[1].status.flags |= UPCIE_IPC_DEV_FLAG_FAILED;
+	n = conn_report(&srv, a, 1);
+	srv.devs[1].status.flags &= ~UPCIE_IPC_DEV_FLAG_FAILED;
+	if (n != -EOPNOTSUPP) {
+		printf("# FAILED: a report in a device's own addresses; n(%d)\n", n);
 		goto out;
 	}
 
@@ -3011,6 +3014,10 @@ test_address_spaces_of_attachments_and_devices(void)
 	    (upcie_server_aspace_remove(&srv, 4) != -EBUSY)) {
 		printf("# FAILED: an address space per attachment; a(%u) b(%u)\n", a->aspaces[0],
 		       b->aspaces[0]);
+		goto out;
+	}
+	if (conn_report(&srv, b, 1) != -EPERM) {
+		printf("# FAILED: a report for a device the client is not attached to\n");
 		goto out;
 	}
 	if ((conn_map(&srv, a, 0, fd, 0x40000000, NULL) < 0) || (g_va_aspace != 3) ||
