@@ -1166,7 +1166,13 @@ section 3, is the protocol's only means to decide it.
 
 Without an IOMMU, a device reaches all of physical memory, and the heap's
 description holds physical addresses. A server under `uio_pci_generic` gives
-its clients, and its devices, no isolation.
+its clients, and its devices, no isolation. A client in
+`UPCIE_IPC_ARRANGEMENT_DIRECT` of such a device drives the device itself and
+so reaches all of physical memory, as root does, and a server MUST give that
+arrangement only to clients it trusts with that. A client in
+`UPCIE_IPC_ARRANGEMENT_MEDIATED` reaches only what the server's checks let
+the device reach, so the mediated arrangement is the one for clients the
+server does not trust that far.
 
 Under `UPCIE_IPC_ARRANGEMENT_MEDIATED` the clients of a device share one
 address space, since the IOMMU tells requests apart by the function that
