@@ -457,8 +457,10 @@ struct upcie_server_aspace_ops {
  * The server's domain, which the base hands what is not the protocol's
  *
  * The callbacks run on the thread that calls upcie_server_step(), with the
- * base's lock held; stop also on a thread that calls upcie_server_done().
- * handle, region_info, reset and release may return -EINPROGRESS to answer
+ * base's lock held. What finishes a release, stop, heap_free, released and the
+ * mapper's dma_unmap, also runs on a thread that calls upcie_server_done() or
+ * upcie_server_reclaim(), with the lock held. handle, region_info, reset,
+ * channel_close and release may return -EINPROGRESS to answer
  * later from another thread, with upcie_server_send()
  * or upcie_server_done(); until then the base reads nothing more from that
  * connection and frees nothing of it. A callback must not call those two
@@ -2384,19 +2386,27 @@ upcie_server_dev_check(const struct upcie_server *srv, const struct upcie_server
 
 /**
  * Clear UPCIE_IPC_DEV_FLAG_FAILED of a device the domain set up again itself,
- * as after a reset of its own; call it from a callback, under the base's lock
+ * as after a reset of its own; from a callback, or from any other thread
  *
- * @return 0, or -ENODEV for a device the server does not have
+ * @return 0, -ENODEV for a device the server does not have, or a negative
+ *         errno when taking the base's lock failed
  */
 static inline int
 upcie_server_dev_recovered(struct upcie_server *srv, uint32_t dev_index)
 {
-	if (dev_index >= srv->ndevs) {
-		return -ENODEV;
-	}
-	srv->devs[dev_index].status.flags &= ~UPCIE_IPC_DEV_FLAG_FAILED;
+	int locked = pthread_mutex_lock(&srv->lock);
 
-	return 0;
+	if (locked && (locked != EDEADLK)) {
+		return -locked;
+	}
+	if (dev_index < srv->ndevs) {
+		srv->devs[dev_index].status.flags &= ~UPCIE_IPC_DEV_FLAG_FAILED;
+	}
+	if (!locked) {
+		pthread_mutex_unlock(&srv->lock);
+	}
+
+	return (dev_index < srv->ndevs) ? 0 : -ENODEV;
 }
 
 static inline struct upcie_server_channel *
