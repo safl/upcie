@@ -799,17 +799,31 @@ upcie_ipc_conn_request(struct upcie_ipc_conn *conn, struct upcie_ipc_hdr *msg, s
 }
 
 /**
+ * Whether a client trusts a server running as uid: root or its own user
+ *
+ * The server's socket may sit in a directory anyone can write, and the client
+ * maps memory the server passes it.
+ */
+static inline int
+upcie_ipc_server_trusted(uid_t uid)
+{
+	return !uid || (uid == geteuid());
+}
+
+/**
  * Settle the version and the limits on a connected socket
  *
  * @param conn The connection to set up; on success it owns sock
  * @param sock A connected SOCK_SEQPACKET unix socket
+ * @param flags UPCIE_IPC_VERSION_FLAG_OBSERVER to be an observer only, or 0
  *
- * @return 0 on success, -EPROTONOSUPPORT when the server speaks another major
- *         version, with conn->major set to it, -EPROTO when the reply breaks
- *         the rules of UPCIE_IPC_OP_VERSION, negative errno on error
+ * @return 0 on success, -EACCES when the server runs as neither root nor this
+ *         process's user, -EPROTONOSUPPORT when the server speaks another
+ *         major version, with conn->major set to it, -EPROTO when the reply
+ *         breaks the rules of UPCIE_IPC_OP_VERSION, negative errno on error
  */
 static inline int
-upcie_ipc_conn_open_sock(struct upcie_ipc_conn *conn, int sock)
+upcie_ipc_conn_open_sock_as(struct upcie_ipc_conn *conn, int sock, uint32_t flags)
 {
 	struct upcie_ipc_version version = {
 		.hdr = {.op = UPCIE_IPC_OP_VERSION, .nbytes = sizeof(version)},
@@ -817,11 +831,21 @@ upcie_ipc_conn_open_sock(struct upcie_ipc_conn *conn, int sock)
 		.minor = UPCIE_IPC_VERSION_MINOR,
 		.msg_nbytes_max = UPCIE_IPC_MSG_NBYTES_MAX,
 		.fds_max = UPCIE_IPC_FDS_MAX,
+		.flags = flags & UPCIE_IPC_VERSION_FLAG_OBSERVER,
 	};
+	struct ucred cred;
+	socklen_t len = sizeof(cred);
 	int err;
 
 	if (!conn || (sock < 0)) {
 		return -EINVAL;
+	}
+	if (getsockopt(sock, SOL_SOCKET, SO_PEERCRED, &cred, &len)) {
+		return -errno;
+	}
+	if (!upcie_ipc_server_trusted(cred.uid)) {
+		UPCIE_DEBUG("FAILED: the server runs as uid(%u)", (unsigned)cred.uid);
+		return -EACCES;
 	}
 
 	memset(conn, 0, sizeof(*conn));
@@ -836,6 +860,8 @@ upcie_ipc_conn_open_sock(struct upcie_ipc_conn *conn, int sock)
 	}
 	if ((version.major != UPCIE_IPC_VERSION_MAJOR) ||
 	    (version.minor > UPCIE_IPC_VERSION_MINOR) ||
+	    ((flags & UPCIE_IPC_VERSION_FLAG_OBSERVER) &&
+	     !(version.flags & UPCIE_IPC_VERSION_FLAG_OBSERVER)) ||
 	    (version.msg_nbytes_max < UPCIE_IPC_MSG_NBYTES_BASE) ||
 	    (version.fds_max < UPCIE_IPC_FDS_BASE) ||
 	    upcie_ipc_str_check(version.domain_name, sizeof(version.domain_name))) {
@@ -856,15 +882,28 @@ upcie_ipc_conn_open_sock(struct upcie_ipc_conn *conn, int sock)
 }
 
 /**
+ * Settle the version and the limits on a connected socket, as a client
+ *
+ * @return As upcie_ipc_conn_open_sock_as()
+ */
+static inline int
+upcie_ipc_conn_open_sock(struct upcie_ipc_conn *conn, int sock)
+{
+	return upcie_ipc_conn_open_sock_as(conn, sock, 0);
+}
+
+/**
  * Connect to a server at a path in the filesystem, and settle the version
  *
  * @param conn The connection to set up
  * @param path The server's socket
+ * @param flags UPCIE_IPC_VERSION_FLAG_OBSERVER to be an observer only, as for
+ *              a status query that must not become a client, or 0
  *
- * @return As upcie_ipc_conn_open_sock(); on error nothing is left open
+ * @return As upcie_ipc_conn_open_sock_as(); on error nothing is left open
  */
 static inline int
-upcie_ipc_conn_open(struct upcie_ipc_conn *conn, const char *path)
+upcie_ipc_conn_open_as(struct upcie_ipc_conn *conn, const char *path, uint32_t flags)
 {
 	struct sockaddr_un addr = {.sun_family = AF_UNIX};
 	int sock, err;
@@ -885,13 +924,61 @@ upcie_ipc_conn_open(struct upcie_ipc_conn *conn, const char *path)
 		return err;
 	}
 
-	err = upcie_ipc_conn_open_sock(conn, sock);
+	err = upcie_ipc_conn_open_sock_as(conn, sock, flags);
 	if (err) {
 		close(sock);
 		conn->sock = -1;
 	}
 
 	return err;
+}
+
+/**
+ * Connect to a server at a path in the filesystem as a client
+ *
+ * @return As upcie_ipc_conn_open_as()
+ */
+static inline int
+upcie_ipc_conn_open(struct upcie_ipc_conn *conn, const char *path)
+{
+	return upcie_ipc_conn_open_as(conn, path, 0);
+}
+
+/**
+ * Tell whether the server is still there, between commands
+ *
+ * Notices that wait on the socket go to conn->notice first, since the end of
+ * the connection arrives after them.
+ *
+ * @return 0 when the connection is open, -ENOTCONN when the server ended it,
+ *         -EPROTO when a message other than a notice waits, negative errno
+ *         on error
+ */
+static inline int
+upcie_ipc_conn_alive(struct upcie_ipc_conn *conn)
+{
+	for (;;) {
+		struct upcie_ipc_hdr peek;
+		ssize_t npeek;
+		int err;
+
+		do {
+			npeek = recv(conn->sock, &peek, sizeof(peek), MSG_PEEK | MSG_DONTWAIT);
+		} while ((npeek < 0) && (errno == EINTR));
+		if ((npeek < 0) && ((errno == EAGAIN) || (errno == EWOULDBLOCK))) {
+			return 0;
+		}
+		if (npeek < 0) {
+			return (errno == ECONNRESET) ? -ENOTCONN : -errno;
+		}
+		if (!npeek) {
+			return -ENOTCONN;
+		}
+		err = upcie_ipc_conn_notice_take(conn);
+		if (err) {
+			return err;
+		}
+	}
 }
 
 /**

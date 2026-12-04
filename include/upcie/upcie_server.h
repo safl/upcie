@@ -84,6 +84,48 @@ upcie_server_reply_error(struct upcie_ipc_hdr *reply, const struct upcie_ipc_hdr
 }
 
 /**
+ * Refuse a peer at its UPCIE_IPC_OP_VERSION, with a reason text
+ *
+ * The reply carries the server's version and limits, zeros elsewhere, and the
+ * text after them. Close the connection after sending it.
+ *
+ * @param cmd The command
+ * @param msg_nbytes_max The longest message the server accepts
+ * @param fds_max The most descriptors the server accepts in a message
+ * @param err The refusal, as -EACCES
+ * @param text The reason, or NULL; a longer one is cut
+ * @param reply The reply, with room for UPCIE_IPC_ERROR_TEXT_NBYTES after the
+ *              structure; it may be cmd
+ *
+ * @return The reply's nbytes
+ */
+static inline uint32_t
+upcie_server_version_refuse(const struct upcie_ipc_version *cmd, uint32_t msg_nbytes_max,
+			    uint32_t fds_max, int err, const char *text,
+			    struct upcie_ipc_version *reply)
+{
+	uint16_t minor = cmd->minor;
+	size_t n = text ? strnlen(text, UPCIE_IPC_ERROR_TEXT_NBYTES - 1) : 0;
+	uint8_t *after = (uint8_t *)reply + sizeof(*reply);
+
+	upcie_server_reply_init(&reply->hdr, &cmd->hdr, sizeof(*reply));
+	memset((uint8_t *)reply + sizeof(reply->hdr), 0, sizeof(*reply) - sizeof(reply->hdr));
+	reply->major = UPCIE_IPC_VERSION_MAJOR;
+	reply->minor = (minor > UPCIE_IPC_VERSION_MINOR) ? UPCIE_IPC_VERSION_MINOR : minor;
+	reply->msg_nbytes_max = msg_nbytes_max;
+	reply->fds_max = fds_max;
+	reply->hdr.flags |= UPCIE_IPC_HDR_FLAG_ERROR;
+	reply->hdr.error = (err < 0) ? (uint32_t)-err : (uint32_t)err;
+	if (n) {
+		memcpy(after, text, n);
+		after[n] = '\0';
+		reply->hdr.nbytes += (uint32_t)(n + 1);
+	}
+
+	return reply->hdr.nbytes;
+}
+
+/**
  * Fill the reply to UPCIE_IPC_OP_VERSION
  *
  * The reply carries the server's own version and limits. On success both ends
@@ -221,7 +263,8 @@ struct upcie_server_conn {
 	uint64_t devs;           ///< The devices it attached to, a bit per device index
 	uint32_t msg_nbytes_max; ///< Agreed in UPCIE_IPC_OP_VERSION
 	uint32_t fds_max;        ///< Agreed in UPCIE_IPC_OP_VERSION
-	int observer;            ///< Admitted as an observer
+	int observer;            ///< An observer, as admitted or as it asked
+	int sees_all;            ///< Admitted as an observer: the status hides nothing from it
 	int mediated;            ///< In UPCIE_IPC_ARRANGEMENT_MEDIATED
 	int arranged;            ///< Its first UPCIE_IPC_OP_ATTACH fixed the arrangement
 	int version_done;        ///< UPCIE_IPC_OP_VERSION succeeded
@@ -261,6 +304,8 @@ upcie_server_error_text(struct upcie_server_conn *conn, const char *text)
 /**
  * Append the connection's reason text, if any, to a failed reply, and forget it
  *
+ * @param conn The connection whose command failed
+ * @param reply The failed reply
  * @param room The bytes reply may hold, its header included
  */
 static inline void
@@ -379,6 +424,14 @@ struct upcie_server_aspace_ops {
 struct upcie_server_domain {
 	const char *name; ///< As in "xnvme-homi 1", sent in reply to UPCIE_IPC_OP_VERSION
 	void *arg;        ///< Passed to every callback
+
+	/**
+	 * 1 when an observer's UPCIE_IPC_OP_DOMAIN goes to handle, which then
+	 * answers what an observer may not send, by conn->observer, with
+	 * -EPERM; release is then called for observers too, as for one that
+	 * subscribed to the domain's notices
+	 */
+	int observable;
 
 	/**
 	 * Answer UPCIE_IPC_OP_DOMAIN: msg holds the command, buf_nbytes long;
@@ -1148,7 +1201,7 @@ upcie_server_release(struct upcie_server *srv, struct upcie_server_conn *conn)
 	if ((conn->sock < 0) || conn->closing) {
 		return;
 	}
-	if (srv->domain.release && !conn->observer &&
+	if (srv->domain.release && (!conn->observer || srv->domain.observable) &&
 	    (srv->domain.release(srv->domain.arg, conn) == -EINPROGRESS)) {
 		conn->owed = 1;
 		conn->closing = 1;
@@ -1221,6 +1274,7 @@ upcie_server_adopt(struct upcie_server *srv, int sock)
 	conn->cred = cred;
 	conn->connected_s = (uint64_t)time(NULL);
 	conn->observer = (admit == UPCIE_SERVER_ADMIT_OBSERVER);
+	conn->sees_all = conn->observer;
 	conn->mediated = (admit == UPCIE_SERVER_ADMIT_MEDIATED);
 	conn->msg_nbytes_max = UPCIE_IPC_MSG_NBYTES_BASE;
 	conn->fds_max = UPCIE_IPC_FDS_BASE;
@@ -1362,8 +1416,21 @@ upcie_server_pollfds(struct upcie_server *srv, struct pollfd *fds, int max)
 	return n;
 }
 
+/**
+ * Whether the status withholds a client's identity and addresses from the asker:
+ * from one of another user, unless the asker is root or was admitted as an
+ * observer
+ */
 static inline int
-upcie_server_status_fill(struct upcie_server *srv, struct upcie_ipc_hdr *msg, size_t buf_nbytes)
+upcie_server_status_hides(const struct upcie_server_conn *asker,
+			  const struct upcie_server_conn *conn)
+{
+	return !asker->sees_all && asker->cred.uid && (conn->cred.uid != asker->cred.uid);
+}
+
+static inline int
+upcie_server_status_fill(struct upcie_server *srv, const struct upcie_server_conn *asker,
+			 struct upcie_ipc_hdr *msg, size_t buf_nbytes)
 {
 	struct upcie_ipc_status *status = (void *)((uint8_t *)msg + sizeof(*msg));
 	size_t avail = buf_nbytes - sizeof(*msg);
@@ -1425,9 +1492,17 @@ upcie_server_status_fill(struct upcie_server *srv, struct upcie_ipc_hdr *msg, si
 		const struct upcie_server_map *maps = srv->conns[c].maps;
 
 		for (int i = 0; maps && (i < UPCIE_SERVER_MAPS_MAX) && (n < nmaps_fit); ++i) {
-			if (maps[i].used) {
-				*(struct upcie_ipc_status_map *)upcie_ipc_status_entry(
-					status, UPCIE_IPC_STATUS_PART_MAP, n++) = maps[i].status;
+			struct upcie_ipc_status_map *entry;
+
+			if (!maps[i].used) {
+				continue;
+			}
+			entry = upcie_ipc_status_entry(status, UPCIE_IPC_STATUS_PART_MAP, n++);
+			*entry = maps[i].status;
+			if (upcie_server_status_hides(asker, &srv->conns[c])) {
+				entry->iova = 0;
+				entry->st_dev = 0;
+				entry->st_ino = 0;
 			}
 		}
 	}
@@ -1448,6 +1523,12 @@ upcie_server_status_fill(struct upcie_server *srv, struct upcie_ipc_hdr *msg, si
 		memcpy(client->comm, conn->comm, sizeof(client->comm));
 		client->connected_s = conn->connected_s;
 		client->devs = conn->devs;
+		if (upcie_server_status_hides(asker, conn)) {
+			client->pid = 0;
+			client->uid = UPCIE_IPC_STATUS_UID_REDACTED;
+			client->flags |= UPCIE_IPC_CLIENT_FLAG_REDACTED;
+			memset(client->comm, 0, sizeof(client->comm));
+		}
 		for (int m = 0; conn->maps && (m < UPCIE_SERVER_MAPS_MAX); ++m) {
 			const struct upcie_server_map *map = &conn->maps[m];
 
@@ -2034,7 +2115,7 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 		if (conn->mediated) {
 			return -EPERM;
 		}
-		return upcie_server_status_fill(srv, msg, buf_nbytes);
+		return upcie_server_status_fill(srv, conn, msg, buf_nbytes);
 
 	case UPCIE_IPC_OP_DOMAIN:
 		if (!srv->domain.handle) {
@@ -2219,6 +2300,9 @@ upcie_server_step_locked(struct upcie_server *srv, int fd, short revents)
 			uint32_t fds_max = (srv->fds_max < UPCIE_IPC_FDS_MAX) ? srv->fds_max
 									      : UPCIE_IPC_FDS_MAX;
 
+			if (version->flags & UPCIE_IPC_VERSION_FLAG_OBSERVER) {
+				conn->observer = 1;
+			}
 			err = upcie_server_version_reply(
 				version, nbytes_max, fds_max, srv->pgsizes,
 				srv->domain.name ? srv->domain.name : "",
@@ -2233,7 +2317,8 @@ upcie_server_step_locked(struct upcie_server *srv, int fd, short revents)
 	} else if (!conn->version_done) {
 		n = -EPROTO;
 		close_after = 1;
-	} else if (conn->observer && !upcie_ipc_op_observable(cmd.op)) {
+	} else if (conn->observer && !upcie_ipc_op_observable(cmd.op) &&
+		   !((cmd.op == UPCIE_IPC_OP_DOMAIN) && srv->domain.observable)) {
 		n = -EPERM;
 	} else if (cmd.nbytes < upcie_ipc_op_cmd_nbytes(cmd.op)) {
 		n = -EINVAL;

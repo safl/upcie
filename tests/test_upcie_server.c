@@ -42,6 +42,7 @@
 #define DOMAIN_FAIL_TEXT 'T'
 #define DOMAIN_DEFER_FAIL 'f'
 #define DOMAIN_TEXT_OK 't'
+#define DOMAIN_SUBSCRIBE 's'
 #define DOMAIN_TEXT_LATER "refused later"
 #define POSTS_MAX 1024
 #define SERVER_OUTBOX_MSGS 128
@@ -186,6 +187,10 @@ test_handle(void *UPCIE_UNUSED(arg), struct upcie_server_conn *conn, struct upci
 
 	upcie_ipc_fds_close(g_held, &g_nheld);
 
+	// An observer may only subscribe
+	if (conn->observer && (first != DOMAIN_SUBSCRIBE)) {
+		return -EPERM;
+	}
 	if (first == DOMAIN_ADMIT_OBSERVER) {
 		g_admit_observer = 1;
 	} else if (first == DOMAIN_QUIT) {
@@ -475,6 +480,7 @@ serve(void)
 						    .dma_unmap = test_dma_unmap};
 	srv->domain = (struct upcie_server_domain){
 		.name = SERVER_DOMAIN,
+		.observable = 1,
 		.handle = test_handle,
 		.region_info = test_region_info,
 		.reset = test_reset,
@@ -2501,6 +2507,97 @@ notices_tally(void *arg, const struct upcie_ipc_hdr *msg)
  * with posts; the client goes on only by reading notices while it waits to
  * send
  */
+/**
+ * A connection that asks to be an observer is one, as a status query that must
+ * not become a client, and sends only what an observer may, the domain's
+ * subscription included
+ */
+static int
+test_an_observer_by_its_own_asking(void)
+{
+	static uint8_t buf[SERVER_MSG_NBYTES_MAX];
+	struct upcie_ipc_attach attach;
+	struct upcie_ipc_status *status;
+	struct upcie_ipc_conn obs;
+	int err, heap_fd, aspace_fd, found = 0;
+
+	err = upcie_ipc_conn_open_as(&obs, g_path, UPCIE_IPC_VERSION_FLAG_OBSERVER);
+	if (err || !(obs.flags & UPCIE_IPC_VERSION_FLAG_OBSERVER)) {
+		printf("# FAILED: open as an observer; err(%d) flags(0x%x)\n", err, obs.flags);
+		return -1;
+	}
+	err = upcie_ipc_conn_attach(&obs, 0, &attach, &heap_fd, &aspace_fd);
+	if (err != -EPERM) {
+		printf("# FAILED: the observer attached; err(%d)\n", err);
+		return -1;
+	}
+	if ((domain_send(&obs, DOMAIN_FAIL) != -EPERM) || domain_send(&obs, DOMAIN_SUBSCRIBE)) {
+		printf("# FAILED: the domain's commands of an observer\n");
+		return -1;
+	}
+	status = conn_status(&obs, buf, sizeof(buf));
+	for (uint16_t i = 0; status && (i < status->nclients); ++i) {
+		struct upcie_ipc_status_client *c =
+			upcie_ipc_status_entry(status, UPCIE_IPC_STATUS_PART_CLIENT, i);
+
+		found += (c->flags & UPCIE_IPC_CLIENT_FLAG_OBSERVER) ? 1 : 0;
+	}
+	if (found != 1) {
+		printf("# FAILED: the status lists %d observers\n", found);
+		return -1;
+	}
+	upcie_ipc_conn_close(&obs);
+
+	return 0;
+}
+
+/**
+ * Notices that wait on the socket come before the end of the connection, so
+ * the client takes them before it learns that the server ended it
+ */
+static int
+test_the_end_waits_behind_notices(void)
+{
+	static uint64_t buf[4096 / 8];
+	struct notices_cmd *cmd = (void *)buf;
+	struct upcie_ipc_conn conn;
+	uint32_t seen = 0;
+	int err;
+
+	if (conn_open(&conn)) {
+		return -1;
+	}
+	conn.notice = notices_tally;
+	conn.notice_arg = &seen;
+	err = upcie_ipc_conn_alive(&conn);
+	if (err) {
+		printf("# FAILED: alive while open; err(%d)\n", err);
+		return -1;
+	}
+	memset(buf, 0, sizeof(buf));
+	cmd->hdr.op = UPCIE_IPC_OP_DOMAIN;
+	cmd->hdr.nbytes = sizeof(*cmd);
+	cmd->what = DOMAIN_NOTICES;
+	cmd->count = 3;
+	if (upcie_ipc_conn_post(&conn, &cmd->hdr, NULL, 0) || post_what(&conn, DOMAIN_FAIL)) {
+		printf("# FAILED: post\n");
+		return -1;
+	}
+	for (int i = 0; (i < 1000) && !err; ++i) {
+		err = upcie_ipc_conn_alive(&conn);
+		if (!err) {
+			usleep(1000);
+		}
+	}
+	if ((err != -ENOTCONN) || (seen != 3)) {
+		printf("# FAILED: the end of the connection; err(%d) seen(%u)\n", err, seen);
+		return -1;
+	}
+	upcie_ipc_conn_close(&conn);
+
+	return 0;
+}
+
 static int
 test_posting_reads_notices_meanwhile(void)
 {
@@ -2561,6 +2658,8 @@ main(void)
 		{"a_failed_post_ends_the_connection", test_a_failed_post_ends_the_connection},
 		{"a_deferred_post_sends_nothing", test_a_deferred_post_sends_nothing},
 		{"posting_reads_notices_meanwhile", test_posting_reads_notices_meanwhile},
+		{"an_observer_by_its_own_asking", test_an_observer_by_its_own_asking},
+		{"the_end_waits_behind_notices", test_the_end_waits_behind_notices},
 		{"reset_waits_for_the_only_user", test_reset_waits_for_the_only_user},
 		{"dma_maps_go_with_their_client", test_dma_maps_go_with_their_client},
 		{"reported_mappings_are_removed_by_report", test_reported_mappings_are_removed_by_report},
