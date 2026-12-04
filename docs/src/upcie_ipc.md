@@ -819,7 +819,7 @@ memfd with `F_SEAL_SHRINK` before it maps it, and SHOULD also seal it with
 
 ```{literalinclude} ../../include/upcie/upcie_ipc_msg.h
 :language: c
-:start-at: "struct upcie_ipc_channel {"
+:start-at: "struct upcie_ipc_channel_info {"
 :end-at: "};"
 ```
 
@@ -847,7 +847,7 @@ one user's channels cannot keep the server from serving the others.
 
 ### UPCIE_IPC_OP_CHANNEL_DESTROY
 
-The command has the layout of `struct upcie_ipc_channel` and names the
+The command has the layout of `struct upcie_ipc_channel_info` and names the
 channel by `channel_id`; the server ignores `dev_index`. The server stops
 taking requests from the channel. For each request it took from the channel
 and has not completed, the server either waits until the device has completed
@@ -1128,7 +1128,7 @@ after the submission ring's slots:
 
 ```{literalinclude} ../../include/upcie/upcie_ipc_msg.h
 :language: c
-:start-at: "upcie_ipc_channel_cq_offset(const struct upcie_ipc_channel *info)"
+:start-at: "upcie_ipc_channel_cq_offset(const struct upcie_ipc_channel_info *info)"
 :end-at: "}"
 ```
 

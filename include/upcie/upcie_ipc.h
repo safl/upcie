@@ -1440,8 +1440,8 @@ upcie_ipc_conn_map_report(struct upcie_ipc_conn *conn, struct upcie_ipc_map_repo
  * It does not use the connection after its creation, so one thread may use
  * the channel while another sends commands on the connection.
  */
-struct upcie_ipc_chan {
-	struct upcie_ipc_channel info; ///< The reply to UPCIE_IPC_OP_CHANNEL_CREATE
+struct upcie_ipc_channel {
+	struct upcie_ipc_channel_info info; ///< The reply to UPCIE_IPC_OP_CHANNEL_CREATE
 	int fd;                        ///< The channel's memfd, -1 when closed
 	int wake_fd;                   ///< The client's end of the wake socket, -1 when closed
 	void *mem;                     ///< The channel's memory, mem_nbytes of it mapped
@@ -1455,7 +1455,7 @@ struct upcie_ipc_chan {
 };
 
 static inline int
-upcie_ipc_chan_geometry_ok(const struct upcie_ipc_channel *info, uint64_t fd_nbytes)
+upcie_ipc_channel_geometry_ok(const struct upcie_ipc_channel_info *info, uint64_t fd_nbytes)
 {
 	uint32_t vals[] = {info->sq_nslots, info->cq_nslots, info->sq_slot_nbytes,
 			   info->cq_slot_nbytes};
@@ -1481,14 +1481,14 @@ upcie_ipc_chan_geometry_ok(const struct upcie_ipc_channel *info, uint64_t fd_nby
  *
  * When the server answers, the completion ring holds the completion of every
  * request the server took, with error ECANCELED for a request the server
- * aborted. upcie_ipc_chan_reap() takes them, until upcie_ipc_chan_unmap().
+ * aborted. upcie_ipc_channel_reap() takes them, until upcie_ipc_channel_unmap().
  *
  * @return 0 on success, negative errno as upcie_ipc_conn_request()
  */
 static inline int
-upcie_ipc_conn_channel_destroy_mapped(struct upcie_ipc_conn *conn, struct upcie_ipc_chan *chan)
+upcie_ipc_conn_channel_destroy_mapped(struct upcie_ipc_conn *conn, struct upcie_ipc_channel *chan)
 {
-	struct upcie_ipc_channel cmd = {
+	struct upcie_ipc_channel_info cmd = {
 		.hdr = {.op = UPCIE_IPC_OP_CHANNEL_DESTROY,
 			.nbytes = sizeof(cmd),
 			.dev_index = chan->info.hdr.dev_index},
@@ -1522,10 +1522,10 @@ static inline int
 upcie_ipc_conn_channel_create_with(struct upcie_ipc_conn *conn, uint32_t dev_index,
 				   uint32_t sq_nslots, uint32_t cq_nslots, const void *payload,
 				   uint32_t payload_nbytes, void *reply, uint32_t *reply_nbytes,
-				   struct upcie_ipc_chan *chan)
+				   struct upcie_ipc_channel *chan)
 {
-	struct upcie_ipc_channel *info = &chan->info;
-	struct upcie_ipc_channel *msg;
+	struct upcie_ipc_channel_info *info = &chan->info;
+	struct upcie_ipc_channel_info *msg;
 	int fds[UPCIE_IPC_FDS_MAX];
 	uint32_t nfds = 0, got;
 	socklen_t type_nbytes = sizeof(int);
@@ -1567,7 +1567,7 @@ upcie_ipc_conn_channel_create_with(struct upcie_ipc_conn *conn, uint32_t dev_ind
 	}
 	free(msg);
 	if (err || (info->hdr.nbytes < sizeof(*info)) || (nfds != 2) || fstat(fds[0], &st) ||
-	    !upcie_ipc_chan_geometry_ok(info, (uint64_t)st.st_size) ||
+	    !upcie_ipc_channel_geometry_ok(info, (uint64_t)st.st_size) ||
 	    getsockopt(fds[1], SOL_SOCKET, SO_TYPE, &type, &type_nbytes) ||
 	    (type != SOCK_SEQPACKET)) {
 		// Destroyed before the wake socket closes, which would end the connection
@@ -1600,8 +1600,8 @@ upcie_ipc_conn_channel_create_with(struct upcie_ipc_conn *conn, uint32_t dev_ind
  * @return As upcie_ipc_conn_channel_create_with(), without payloads
  */
 static inline int
-upcie_ipc_conn_channel_create(struct upcie_ipc_conn *conn, uint32_t dev_index,
-			      uint32_t sq_nslots, uint32_t cq_nslots, struct upcie_ipc_chan *chan)
+upcie_ipc_conn_channel_create(struct upcie_ipc_conn *conn, uint32_t dev_index, uint32_t sq_nslots,
+			      uint32_t cq_nslots, struct upcie_ipc_channel *chan)
 {
 	return upcie_ipc_conn_channel_create_with(conn, dev_index, sq_nslots, cq_nslots, NULL,
 						  0, NULL, NULL, chan);
@@ -1611,7 +1611,7 @@ upcie_ipc_conn_channel_create(struct upcie_ipc_conn *conn, uint32_t dev_index,
  * Unmap a channel's rings, and close its memfd and its wake socket
  */
 static inline void
-upcie_ipc_chan_unmap(struct upcie_ipc_chan *chan)
+upcie_ipc_channel_unmap(struct upcie_ipc_channel *chan)
 {
 	if (chan->mem) {
 		munmap(chan->mem, chan->mem_nbytes);
@@ -1635,11 +1635,11 @@ upcie_ipc_chan_unmap(struct upcie_ipc_chan *chan)
  *         are unmapped either way
  */
 static inline int
-upcie_ipc_conn_channel_destroy(struct upcie_ipc_conn *conn, struct upcie_ipc_chan *chan)
+upcie_ipc_conn_channel_destroy(struct upcie_ipc_conn *conn, struct upcie_ipc_channel *chan)
 {
 	int err = upcie_ipc_conn_channel_destroy_mapped(conn, chan);
 
-	upcie_ipc_chan_unmap(chan);
+	upcie_ipc_channel_unmap(chan);
 
 	return err;
 }
@@ -1652,7 +1652,7 @@ upcie_ipc_conn_channel_destroy(struct upcie_ipc_conn *conn, struct upcie_ipc_cha
  *         errno of send()
  */
 static inline int
-upcie_ipc_chan_wake_server(struct upcie_ipc_chan *chan, uint32_t flag)
+upcie_ipc_channel_wake_server(struct upcie_ipc_channel *chan, uint32_t flag)
 {
 	if (!(__atomic_load_n(&chan->sq->flags, __ATOMIC_SEQ_CST) & flag)) {
 		return 0;
@@ -1680,7 +1680,7 @@ upcie_ipc_chan_wake_server(struct upcie_ipc_chan *chan, uint32_t flag)
  *         connection shows
  */
 static inline int
-upcie_ipc_chan_place(struct upcie_ipc_chan *chan, const void *reqs, uint32_t n)
+upcie_ipc_channel_place(struct upcie_ipc_channel *chan, const void *reqs, uint32_t n)
 {
 	const uint32_t nslots = chan->info.sq_nslots, ssz = chan->info.sq_slot_nbytes;
 	uint32_t head = __atomic_load_n(&chan->sq->head, __ATOMIC_ACQUIRE);
@@ -1713,7 +1713,7 @@ upcie_ipc_chan_place(struct upcie_ipc_chan *chan, const void *reqs, uint32_t n)
 	}
 	chan->sq_tail += used;
 	__atomic_store_n(&chan->sq->tail, chan->sq_tail, __ATOMIC_SEQ_CST);
-	upcie_ipc_chan_wake_server(chan, UPCIE_IPC_RING_FLAG_NEED_WAKEUP);
+	upcie_ipc_channel_wake_server(chan, UPCIE_IPC_RING_FLAG_NEED_WAKEUP);
 
 	return (int)placed;
 }
@@ -1731,7 +1731,7 @@ upcie_ipc_chan_place(struct upcie_ipc_chan *chan, const void *reqs, uint32_t n)
  * @return The completions taken
  */
 static inline int
-upcie_ipc_chan_reap(struct upcie_ipc_chan *chan, void *cpls, uint32_t max)
+upcie_ipc_channel_reap(struct upcie_ipc_channel *chan, void *cpls, uint32_t max)
 {
 	const uint32_t nslots = chan->info.cq_nslots, esz = chan->info.cq_slot_nbytes;
 	uint32_t tail = __atomic_load_n(&chan->cq->tail, __ATOMIC_ACQUIRE);
@@ -1749,7 +1749,7 @@ upcie_ipc_chan_reap(struct upcie_ipc_chan *chan, void *cpls, uint32_t max)
 	}
 	chan->cq_head += n;
 	__atomic_store_n(&chan->cq->head, chan->cq_head, __ATOMIC_SEQ_CST);
-	upcie_ipc_chan_wake_server(chan, UPCIE_IPC_RING_FLAG_NEED_CREDIT);
+	upcie_ipc_channel_wake_server(chan, UPCIE_IPC_RING_FLAG_NEED_CREDIT);
 
 	return (int)n;
 }
@@ -1769,7 +1769,7 @@ upcie_ipc_chan_reap(struct upcie_ipc_chan *chan, void *cpls, uint32_t max)
  *         of poll()
  */
 static inline int
-upcie_ipc_chan_wait_for(struct upcie_ipc_chan *chan, uint32_t count, int timeout_ms)
+upcie_ipc_channel_wait_for(struct upcie_ipc_channel *chan, uint32_t count, int timeout_ms)
 {
 	const uint32_t want = UPCIE_IPC_RING_FLAG_NEED_WAKEUP | UPCIE_IPC_RING_FLAG_WAKE_AT;
 	int err = 0;
@@ -1817,12 +1817,12 @@ upcie_ipc_chan_wait_for(struct upcie_ipc_chan *chan, uint32_t count, int timeout
 /**
  * Wait until a channel's completion ring holds a completion
  *
- * @return As upcie_ipc_chan_wait_for()
+ * @return As upcie_ipc_channel_wait_for()
  */
 static inline int
-upcie_ipc_chan_wait(struct upcie_ipc_chan *chan, int timeout_ms)
+upcie_ipc_channel_wait(struct upcie_ipc_channel *chan, int timeout_ms)
 {
-	return upcie_ipc_chan_wait_for(chan, chan->cq_head + 1, timeout_ms);
+	return upcie_ipc_channel_wait_for(chan, chan->cq_head + 1, timeout_ms);
 }
 
 #endif /* __UPCIE_IPC_H */

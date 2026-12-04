@@ -786,7 +786,7 @@ UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_status_client, map_nbytes) == 80, 
 /**
  * UPCIE_IPC_OP_CHANNEL_CREATE and UPCIE_IPC_OP_CHANNEL_DESTROY: a channel's rings
  */
-struct upcie_ipc_channel {
+struct upcie_ipc_channel_info {
 	/** The header */
 	struct upcie_ipc_hdr hdr;
 	/** Command: slots wanted in the submission ring, 0 for the server's choice; reply: slots it has */
@@ -807,16 +807,16 @@ struct upcie_ipc_channel {
 	uint32_t _rsvd;
 };
 
-UPCIE_STATIC_ASSERT(sizeof(struct upcie_ipc_channel) == 64, "upcie_ipc_channel")
-UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_channel, hdr) == 0, "upcie_ipc_channel.hdr")
-UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_channel, sq_nslots) == 32, "upcie_ipc_channel.sq_nslots")
-UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_channel, cq_nslots) == 36, "upcie_ipc_channel.cq_nslots")
-UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_channel, sq_slot_nbytes) == 40, "upcie_ipc_channel.sq_slot_nbytes")
-UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_channel, cq_slot_nbytes) == 44, "upcie_ipc_channel.cq_slot_nbytes")
-UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_channel, channel_id) == 48, "upcie_ipc_channel.channel_id")
-UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_channel, flags) == 52, "upcie_ipc_channel.flags")
-UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_channel, sq_entry_slots_max) == 56, "upcie_ipc_channel.sq_entry_slots_max")
-UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_channel, _rsvd) == 60, "upcie_ipc_channel._rsvd")
+UPCIE_STATIC_ASSERT(sizeof(struct upcie_ipc_channel_info) == 64, "upcie_ipc_channel_info")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_channel_info, hdr) == 0, "upcie_ipc_channel_info.hdr")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_channel_info, sq_nslots) == 32, "upcie_ipc_channel_info.sq_nslots")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_channel_info, cq_nslots) == 36, "upcie_ipc_channel_info.cq_nslots")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_channel_info, sq_slot_nbytes) == 40, "upcie_ipc_channel_info.sq_slot_nbytes")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_channel_info, cq_slot_nbytes) == 44, "upcie_ipc_channel_info.cq_slot_nbytes")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_channel_info, channel_id) == 48, "upcie_ipc_channel_info.channel_id")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_channel_info, flags) == 52, "upcie_ipc_channel_info.flags")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_channel_info, sq_entry_slots_max) == 56, "upcie_ipc_channel_info.sq_entry_slots_max")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_channel_info, _rsvd) == 60, "upcie_ipc_channel_info._rsvd")
 
 /** In the reply's flags: the server places the channel's completions in the order of their requests */
 #define UPCIE_IPC_CHANNEL_FLAG_IN_ORDER 0x1U
@@ -917,7 +917,7 @@ struct upcie_ipc_ring_buf {
  * ring at the next multiple of 64 bytes after them, its entries after it.
  */
 static inline uint64_t
-upcie_ipc_channel_cq_offset(const struct upcie_ipc_channel *info)
+upcie_ipc_channel_cq_offset(const struct upcie_ipc_channel_info *info)
 {
 	return (sizeof(struct upcie_ipc_ring) +
 		(uint64_t)info->sq_nslots * info->sq_slot_nbytes + 63) & ~63ULL;
@@ -927,7 +927,7 @@ upcie_ipc_channel_cq_offset(const struct upcie_ipc_channel *info)
  * The bytes of a channel's memory that its rings take
  */
 static inline uint64_t
-upcie_ipc_channel_nbytes(const struct upcie_ipc_channel *info)
+upcie_ipc_channel_nbytes(const struct upcie_ipc_channel_info *info)
 {
 	return upcie_ipc_channel_cq_offset(info) + sizeof(struct upcie_ipc_ring) +
 	       (uint64_t)info->cq_nslots * info->cq_slot_nbytes;
@@ -1028,7 +1028,7 @@ upcie_ipc_op_cmd_nbytes(uint32_t op)
 		return sizeof(struct upcie_ipc_hdr);
 	case UPCIE_IPC_OP_CHANNEL_CREATE:
 	case UPCIE_IPC_OP_CHANNEL_DESTROY:
-		return sizeof(struct upcie_ipc_channel);
+		return sizeof(struct upcie_ipc_channel_info);
 	}
 	return 0;
 }
@@ -1058,7 +1058,7 @@ upcie_ipc_op_reply_nbytes(uint32_t op)
 	case UPCIE_IPC_OP_HEAP_ALLOC:
 		return sizeof(struct upcie_ipc_heap_alloc);
 	case UPCIE_IPC_OP_CHANNEL_CREATE:
-		return sizeof(struct upcie_ipc_channel);
+		return sizeof(struct upcie_ipc_channel_info);
 	case UPCIE_IPC_OP_DEVICE_RESET:
 	case UPCIE_IPC_OP_DMA_UNMAP:
 	case UPCIE_IPC_OP_HEAP_FREE:
