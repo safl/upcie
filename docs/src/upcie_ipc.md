@@ -600,8 +600,10 @@ the address space.
 ### UPCIE_IPC_OP_HEAP_ALLOC
 
 An allocation belongs to the client that made it. The reply gives its offset
-in the heap and its region handle, as section 11 describes. `dev_index` is not
-read, since every device shares the heap. Neither the command nor the reply
+in the heap and its region handle, as section 11 describes. The server MAY
+allocate more than `nbytes`, in a granule or alignment of its own, and the
+status gives the length it allocated. `dev_index` is not read, since every
+device shares the heap. Neither the command nor the reply
 carries a descriptor.
 
 ```{literalinclude} ../../include/upcie/upcie_ipc_msg.h
