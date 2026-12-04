@@ -817,7 +817,7 @@ received.
 ## 8. Domains
 
 The reply to `UPCIE_IPC_OP_VERSION` names the server's domain and its
-version, as in `xnvme-homi 1`. uPCIe assigns no domain names. What two
+version, as in `nvme 1`. uPCIe assigns no domain names. What two
 domains both need moves into the protocol in a minor version.
 
 ## 9. Status

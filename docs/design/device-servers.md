@@ -408,7 +408,7 @@ every operation through it, batches of work included. NVMe sends admin
 commands and queue allocation, and keeps I/O in the client.
 
 The reply to `UPCIE_IPC_OP_VERSION` names the server's domain and its
-version, for example `xnvme-homi 1`. The client checks the string, and
+version, for example `nvme 1`. The client checks the string, and
 uPCIe passes it along without interpreting it. uPCIe assigns no domain ids.
 What two domains both need moves into the protocol in a minor version. A
 sub-range grant of a BAR is the first candidate.
