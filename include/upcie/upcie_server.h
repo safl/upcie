@@ -1571,12 +1571,21 @@ upcie_server_listen(struct upcie_server *srv, const char *path)
  * Release every client, and stop listening
  *
  * Waits for answers owed by the domain, so the thread that answers has to
- * run until this returns.
+ * run until this returns. Every connection is shut down first, so no client
+ * receives an answer owed to it; it sees its connection end instead, and
+ * upcie_server_done() returns -EPIPE.
  */
 static inline void
 upcie_server_term(struct upcie_server *srv)
 {
 	pthread_mutex_lock(&srv->lock);
+	// Every client learns that the server is going before the domain's
+	// release deletes its queues, so that it fails what it has in flight
+	for (int i = 0; i < UPCIE_SERVER_CONNS_MAX; ++i) {
+		if (srv->conns[i].sock >= 0) {
+			shutdown(srv->conns[i].sock, SHUT_RDWR);
+		}
+	}
 	for (;;) {
 		struct pollfd pfd = {.fd = srv->wake[0], .events = POLLIN};
 		char drain[64];
