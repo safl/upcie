@@ -159,7 +159,6 @@ main(int argc, char *argv[])
 	struct dmamem admin_dmem = {0};
 	struct dmamem_heap admin_heap = {0};
 	struct nvme_controller ctrlr = {0};
-	struct nvme_dmamem_vfio_ctx nvme_ctx = {0};
 	struct nvme_command cmd = {0};
 	struct nvme_completion cpl = {0};
 	void *gpu_bar_va = NULL;
@@ -212,10 +211,15 @@ main(int argc, char *argv[])
 		goto out_admin_dmem;
 	}
 
-	err = nvme_controller_open_dmamem_vfio(&ctrlr, &nvme_ctx, &iommufd, &admin_heap, argv[1]);
+	err = upcie_device_open_vfio_cdev(&ctrlr.dev, argv[1], &iommufd);
 	if (err) {
-		fprintf(stderr, "FAIL: nvme_controller_open_dmamem_vfio err(%d)\n", err);
+		fprintf(stderr, "FAIL: upcie_device_open_vfio_cdev err(%d)\n", err);
 		goto out_admin_heap;
+	}
+	err = nvme_controller_open_dmamem(&ctrlr, &admin_heap);
+	if (err) {
+		fprintf(stderr, "FAIL: nvme_controller_open_dmamem err(%d)\n", err);
+		goto out_dev;
 	}
 
 	/* Prime the GPU-side target region so we can distinguish DMA'd bytes from
@@ -375,7 +379,9 @@ io_done:
 	}
 
 out_ctrlr:
-	nvme_controller_close_dmamem_vfio(&ctrlr, &nvme_ctx, &admin_heap);
+	nvme_controller_close_dmamem(&ctrlr, &admin_heap);
+out_dev:
+	upcie_device_close(&ctrlr.dev);
 out_admin_heap:
 	dmamem_heap_term(&admin_heap);
 out_admin_dmem:

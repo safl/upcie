@@ -135,11 +135,6 @@ struct runtime {
 	struct dmamem dmem;
 	struct dmamem_heap heap;
 	struct nvme_controller ctrlr;
-	union {
-		struct nvme_dmamem_uio_ctx uio;
-		struct nvme_dmamem_vfio_ctx vfio;
-		struct nvme_dmamem_type1_ctx type1;
-	} attach;
 	size_t desc_off;
 	int heap_fd;
 	int hp_alive, iommufd_alive, ioas_alive, dmem_alive, heap_alive, ctrlr_alive;
@@ -154,19 +149,9 @@ runtime_term(struct runtime *rt)
 		dmamem_heap_free(&rt->heap, rt->desc_off);
 	}
 	if (rt->ctrlr_alive) {
-		switch (rt->mode) {
-		case RUNTIME_VFIO:
-			nvme_controller_close_dmamem_vfio(&rt->ctrlr, &rt->attach.vfio, &rt->heap);
-			break;
-		case RUNTIME_TYPE1:
-			nvme_controller_close_dmamem_type1(&rt->ctrlr, &rt->attach.type1,
-							   &rt->heap);
-			break;
-		case RUNTIME_UIO:
-			nvme_controller_close_dmamem_uio(&rt->ctrlr, &rt->attach.uio, &rt->heap);
-			break;
-		}
+		nvme_controller_close_dmamem(&rt->ctrlr, &rt->heap);
 	}
+	upcie_device_close(&rt->ctrlr.dev);
 	if (rt->heap_alive) {
 		dmamem_heap_term(&rt->heap);
 	}
@@ -193,10 +178,8 @@ runtime_term(struct runtime *rt)
 /**
  * Open the controller and leave a description of the heap in the heap
  *
- * Under vfio the controller is opened by its device file and never learns its
- * bdf, so it is written in by hand for the init reply to carry. Behind an
- * IOMMU the heap sits at an IOVA equal to its address, so a client can map
- * memory of its own beside it by the same rule.
+ * Behind an IOMMU the heap sits at an IOVA equal to its address, so a client
+ * can map memory of its own beside it by the same rule.
  */
 static int
 runtime_init(struct runtime *rt, const char *bdf, enum runtime_mode mode)
@@ -254,17 +237,18 @@ runtime_init(struct runtime *rt, const char *bdf, enum runtime_mode mode)
 		}
 		rt->heap_alive = 1;
 
-		nvme_dmamem_type1_ctx_init(&rt->attach.type1);
-		err = nvme_controller_open_dmamem_type1(&rt->ctrlr, &rt->attach.type1,
-							&rt->container, &rt->group, &rt->heap, bdf);
+		err = upcie_device_open_vfio_type1(&rt->ctrlr.dev, bdf, &rt->group);
 		if (err) {
-			printf("# FAILED: nvme_controller_open_dmamem_type1(%s); err(%d)\n", bdf,
-			       err);
+			printf("# FAILED: upcie_device_open_vfio_type1(%s); err(%d)\n", bdf, err);
+			return err;
+		}
+		err = nvme_controller_open_dmamem(&rt->ctrlr, &rt->heap);
+		if (err) {
+			printf("# FAILED: nvme_controller_open_dmamem(%s); err(%d)\n", bdf, err);
 			return err;
 		}
 		rt->ctrlr_alive = 1;
 		rt->heap_fd = rt->hp.fd;
-		snprintf(rt->ctrlr.func.bdf, sizeof(rt->ctrlr.func.bdf), "%.12s", bdf);
 	} else if (mode == RUNTIME_VFIO) {
 		char cdev[PATH_MAX] = {0};
 
@@ -298,17 +282,18 @@ runtime_init(struct runtime *rt, const char *bdf, enum runtime_mode mode)
 		}
 		rt->heap_alive = 1;
 
-		nvme_dmamem_vfio_ctx_init(&rt->attach.vfio);
-		err = nvme_controller_open_dmamem_vfio(&rt->ctrlr, &rt->attach.vfio, &rt->iommufd,
-						       &rt->heap, cdev);
+		err = upcie_device_open_vfio_cdev(&rt->ctrlr.dev, cdev, &rt->iommufd);
 		if (err) {
-			printf("# FAILED: nvme_controller_open_dmamem_vfio(%s); err(%d)\n", cdev,
-			       err);
+			printf("# FAILED: upcie_device_open_vfio_cdev(%s); err(%d)\n", cdev, err);
+			return err;
+		}
+		err = nvme_controller_open_dmamem(&rt->ctrlr, &rt->heap);
+		if (err) {
+			printf("# FAILED: nvme_controller_open_dmamem(%s); err(%d)\n", cdev, err);
 			return err;
 		}
 		rt->ctrlr_alive = 1;
 		rt->heap_fd = rt->dmem.fd;
-		snprintf(rt->ctrlr.func.bdf, sizeof(rt->ctrlr.func.bdf), "%.12s", bdf);
 	} else {
 		if (hostmem_config_init(&rt->config) ||
 		    hostmem_hugepage_alloc(HEAP_NBYTES, &rt->hp, &rt->config)) {
@@ -331,11 +316,14 @@ runtime_init(struct runtime *rt, const char *bdf, enum runtime_mode mode)
 		}
 		rt->heap_alive = 1;
 
-		nvme_dmamem_uio_ctx_init(&rt->attach.uio);
-		err = nvme_controller_open_dmamem_uio(&rt->ctrlr, &rt->attach.uio, &rt->heap, bdf);
+		err = upcie_device_open_uio(&rt->ctrlr.dev, bdf);
 		if (err) {
-			printf("# FAILED: nvme_controller_open_dmamem_uio(%s); err(%d)\n", bdf,
-			       err);
+			printf("# FAILED: upcie_device_open_uio(%s); err(%d)\n", bdf, err);
+			return err;
+		}
+		err = nvme_controller_open_dmamem(&rt->ctrlr, &rt->heap);
+		if (err) {
+			printf("# FAILED: nvme_controller_open_dmamem(%s); err(%d)\n", bdf, err);
 			return err;
 		}
 		rt->ctrlr_alive = 1;
@@ -537,11 +525,12 @@ server(const char *bdf, const char *path, enum runtime_mode mode)
 			reply.u.init_connection.ctrlr = rt.ctrlr.base;
 			reply.u.init_connection.heap_nbytes = rt.dmem.size;
 			reply.u.init_connection.desc_offset = rt.desc_off;
-			reply.u.init_connection.bar0_nbytes = rt.ctrlr.func.bars[0].size;
+			reply.u.init_connection.bar0_nbytes = rt.ctrlr.dev.func.bars[0].size;
 			snprintf(reply.u.init_connection.bdf, sizeof(reply.u.init_connection.bdf),
-				 "%s", rt.ctrlr.func.bdf);
+				 "%s", rt.ctrlr.dev.func.bdf);
 			fds[nfds++] = rt.heap_fd;
-			fds[nfds++] = rt.ctrlr.func.bars[0].fd;
+			fds[nfds++] = (rt.mode == RUNTIME_UIO) ? rt.ctrlr.dev.func.bars[0].fd
+							       : rt.ctrlr.dev.device_fd;
 			if (rt.mode == RUNTIME_VFIO) {
 				reply.u.init_connection.iommu = NVME_CPLANE_IOMMU_IOMMUFD;
 				reply.u.init_connection.ioas_id = rt.iommufd.ioas_id;
@@ -560,7 +549,7 @@ server(const char *bdf, const char *path, enum runtime_mode mode)
 			reply.u.status.nclients_ctrlr = 1;
 			reply.u.status.nqueues = granted_live ? 1 : 0;
 			snprintf(reply.u.status.bdf, sizeof(reply.u.status.bdf), "%s",
-				 rt.ctrlr.func.bdf);
+				 rt.ctrlr.dev.func.bdf);
 			break;
 
 		case NVME_CPLANE_OP_ALLOC_IOQPAIR:
@@ -788,10 +777,10 @@ view_init(struct view *v, int heap_fd, int bar0_fd, const struct nvme_cplane_ini
 
 	memset(&v->ctrlr, 0, sizeof(v->ctrlr));
 	v->ctrlr.base = init->ctrlr;
-	v->ctrlr.func.bars[0].region = v->bar0;
-	v->ctrlr.func.bars[0].size = bar0_nbytes;
-	v->ctrlr.func.bars[0].fd = -1;
-	snprintf(v->ctrlr.func.bdf, sizeof(v->ctrlr.func.bdf), "%.12s", init->bdf);
+	v->ctrlr.dev.func.bars[0].region = v->bar0;
+	v->ctrlr.dev.func.bars[0].size = bar0_nbytes;
+	v->ctrlr.dev.func.bars[0].fd = -1;
+	snprintf(v->ctrlr.dev.func.bdf, sizeof(v->ctrlr.dev.func.bdf), "%.12s", init->bdf);
 
 	return 0;
 }
@@ -883,7 +872,7 @@ client_attach(int sock, struct view *view, struct nvme_cplane_iommu_handle *iomm
 	if (err) {
 		return err;
 	}
-	printf("client: attached to %s\n", view->ctrlr.func.bdf);
+	printf("client: attached to %s\n", view->ctrlr.dev.func.bdf);
 
 	return 0;
 }

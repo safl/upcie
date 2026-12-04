@@ -114,7 +114,6 @@ main(int argc, char *argv[])
 	struct dmamem dmem = {0};
 	struct dmamem_heap heap = {0};
 	struct nvme_controller ctrlr = {0};
-	struct nvme_dmamem_vfio_ctx ctx = {0};
 	size_t hugepgsz = 2ULL * 1024 * 1024;
 	// A qpair takes 4 MiB of PRP scratch for its request pool, and the admin qpair one more
 	size_t nhugepages = (NQPAIRS_MAX + 2) * 2 + 8;
@@ -154,16 +153,25 @@ main(int argc, char *argv[])
 		goto out_dmamem;
 	}
 
-	err = nvme_controller_open_dmamem_vfio(&ctrlr, &ctx, &iommufd, &heap, cdev_path);
+	err = upcie_device_open_vfio_cdev(&ctrlr.dev, cdev_path, &iommufd);
 	if (err) {
-		fprintf(stderr, "FAIL: nvme_controller_open_dmamem_vfio() err(%d): %s\n", err,
+		fprintf(stderr, "FAIL: upcie_device_open_vfio_cdev() err(%d): %s\n", err,
 			strerror(-err));
 		goto out_heap;
 	}
 
+	err = nvme_controller_open_dmamem(&ctrlr, &heap);
+	if (err) {
+		fprintf(stderr, "FAIL: nvme_controller_open_dmamem() err(%d): %s\n", err,
+			strerror(-err));
+		goto out_dev;
+	}
+
 	err = run(&ctrlr, &heap);
 
-	nvme_controller_close_dmamem_vfio(&ctrlr, &ctx, &heap);
+	nvme_controller_close_dmamem(&ctrlr, &heap);
+out_dev:
+	upcie_device_close(&ctrlr.dev);
 out_heap:
 	dmamem_heap_term(&heap);
 out_dmamem:

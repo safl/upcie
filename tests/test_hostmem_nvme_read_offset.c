@@ -27,7 +27,6 @@ struct rte {
 	struct dmamem dmem;
 	struct dmamem_heap heap;
 	struct nvme_controller ctrlr;
-	struct nvme_dmamem_uio_ctx ctx;
 	struct nvme_qpair ioq;
 	size_t ioq_sq, ioq_cq, ioq_prp;
 	int hp_alive, dmem_alive, heap_alive, ctrlr_alive, ioq_alive;
@@ -54,8 +53,9 @@ rte_term(struct rte *rte)
 						       rte->ioq_sq, rte->ioq_cq, rte->ioq_prp);
 	}
 	if (rte->ctrlr_alive) {
-		nvme_controller_close_dmamem_uio(&rte->ctrlr, &rte->ctx, &rte->heap);
+		nvme_controller_close_dmamem(&rte->ctrlr, &rte->heap);
 	}
+	upcie_device_close(&rte->ctrlr.dev);
 	if (rte->heap_alive) {
 		dmamem_heap_term(&rte->heap);
 	}
@@ -94,10 +94,15 @@ rte_init(struct rte *rte, const char *bdf)
 	}
 	rte->heap_alive = 1;
 
-	nvme_dmamem_uio_ctx_init(&rte->ctx);
-	err = nvme_controller_open_dmamem_uio(&rte->ctrlr, &rte->ctx, &rte->heap, bdf);
+	err = upcie_device_open_uio(&rte->ctrlr.dev, bdf);
 	if (err) {
-		printf("FAILED: nvme_controller_open_dmamem_uio(%s); err(%d)\n", bdf, err);
+		printf("FAILED: upcie_device_open_uio(%s); err(%d)\n", bdf, err);
+		return err;
+	}
+
+	err = nvme_controller_open_dmamem(&rte->ctrlr, &rte->heap);
+	if (err) {
+		printf("FAILED: nvme_controller_open_dmamem(%s); err(%d)\n", bdf, err);
 		return err;
 	}
 	rte->ctrlr_alive = 1;
