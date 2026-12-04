@@ -893,7 +893,43 @@ test_more_descriptors_than_agreed_are_refused(void)
 		return -1;
 	}
 
-	return session_end(&s);
+	if (session_end(&s)) {
+		return -1;
+	}
+
+	// A notice taken by itself is held to the same agreement
+	{
+		struct upcie_ipc_hdr notice = {.op = UPCIE_IPC_OP_DOMAIN,
+					       .flags = UPCIE_IPC_HDR_FLAG_NO_REPLY,
+					       .nbytes = sizeof(notice),
+					       .nfds = 2};
+		struct upcie_ipc_conn nc = {.fds_max = 1,
+					    .msg_nbytes_max = UPCIE_IPC_MSG_NBYTES_MAX};
+		int sv[2], two[2];
+
+		if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) || pipe(two)) {
+			return -1;
+		}
+		before = nfds_open();
+		err = upcie_ipc_send(sv[0], &notice, two, 0);
+		nc.sock = sv[1];
+		if (!err) {
+			err = upcie_ipc_conn_notice_take(&nc);
+		}
+		close(two[0]);
+		close(two[1]);
+		if ((err != -EPROTO) || (nfds_open() != before - 2)) {
+			printf("# FAILED: a notice with two descriptors where one is agreed; "
+			       "err(%d) "
+			       "open(%d of %d)\n",
+			       err, nfds_open(), before - 2);
+			return -1;
+		}
+		close(sv[0]);
+		close(sv[1]);
+	}
+
+	return 0;
 }
 
 struct notices {
