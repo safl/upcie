@@ -38,6 +38,7 @@ enum serve_mode {
 	SERVE_LONG_DOMAIN = 3,
 	SERVE_REFUSED = 4,
 	SERVE_OTHER_MINOR = 5,
+	SERVE_REFUSE_MINOR = 6,
 };
 
 static int
@@ -263,6 +264,9 @@ serve(int sock, enum serve_mode mode)
 			if (mode == SERVE_OTHER_VERSION) {
 				version->major = UPCIE_IPC_VERSION_MAJOR + 1;
 			}
+			if (mode == SERVE_REFUSE_MINOR) {
+				version->minor = UPCIE_IPC_VERSION_MINOR + 1;
+			}
 			err = upcie_server_version_reply(
 				version, SERVER_MSG_NBYTES_MAX, SERVER_FDS_MAX, SERVER_PGSIZES,
 				SERVER_DOMAIN,
@@ -273,6 +277,10 @@ serve(int sock, enum serve_mode mode)
 			}
 			if (mode == SERVE_OTHER_MINOR) {
 				version->minor = UPCIE_IPC_VERSION_MINOR - 1;
+			}
+			if (mode == SERVE_REFUSE_MINOR) {
+				// As a server of the next minor version answers
+				version->minor = UPCIE_IPC_VERSION_MINOR + 1;
 			}
 			if (mode == SERVE_LONG_DOMAIN) {
 				memset(version->domain_name, 'd', sizeof(version->domain_name));
@@ -505,6 +513,32 @@ test_another_minor_of_major_0_is_refused(void)
 	err = upcie_ipc_conn_open_sock(&conn, s.sock);
 	if (err != -EPROTO) {
 		printf("# FAILED: a server of another minor was accepted; err(%d)\n", err);
+		return -1;
+	}
+
+	return session_end(&s);
+}
+
+/**
+ * A refused client learns the minor version the server speaks
+ */
+static int
+test_a_refused_client_learns_the_minor(void)
+{
+	struct upcie_ipc_conn conn;
+	struct session s;
+	int err;
+
+	if (UPCIE_IPC_VERSION_MAJOR) {
+		return 0;
+	}
+	session_start(&s, SERVE_REFUSE_MINOR);
+
+	err = upcie_ipc_conn_open_sock(&conn, s.sock);
+	if ((err != -EPROTONOSUPPORT) || (conn.major != UPCIE_IPC_VERSION_MAJOR) ||
+	    (conn.minor != UPCIE_IPC_VERSION_MINOR + 1)) {
+		printf("# FAILED: refused by minor; err(%d) version(%u.%u)\n", err, conn.major,
+		       conn.minor);
 		return -1;
 	}
 
@@ -1337,6 +1371,7 @@ main(void)
 		 test_version_agrees_on_the_smaller_limits},
 		{"another_major_version_is_refused", test_another_major_version_is_refused},
 		{"another_minor_of_major_0_is_refused", test_another_minor_of_major_0_is_refused},
+		{"a_refused_client_learns_the_minor", test_a_refused_client_learns_the_minor},
 		{"a_refused_peer_learns_why", test_a_refused_peer_learns_why},
 		{"an_observer_must_be_made_one", test_an_observer_must_be_made_one},
 		{"unterminated_domain_name_is_refused", test_unterminated_domain_name_is_refused},
