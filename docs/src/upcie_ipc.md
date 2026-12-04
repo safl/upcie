@@ -929,7 +929,8 @@ shorter than its structure MUST take the fields the entry does not give as
 zero, and a version that appends a field MUST give zero the meaning "not
 given". The domain's blob follows the entries, at
 `nbytes`. When the mappings do not fit in one message, the server lists part
-of them and sets `UPCIE_IPC_STATUS_FLAG_MAPS_CUT`.
+of them and sets `UPCIE_IPC_STATUS_FLAG_MAPS_CUT`. The server SHOULD cut the
+mappings rather than the domain's blob, which a reader may need whole.
 
 The mappings include the regions of memory of the server's own that its domain
 gave a client, as `UPCIE_IPC_MAP_KIND_DOMAIN`.
