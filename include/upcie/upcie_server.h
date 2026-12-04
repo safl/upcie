@@ -227,7 +227,11 @@ upcie_server_notify(int sock, struct upcie_ipc_hdr *msg)
 #define UPCIE_SERVER_FDS_RESERVE (UPCIE_SERVER_CONNS_MAX + UPCIE_IPC_RECV_FDS_MAX + 16)
 #define UPCIE_SERVER_RING_NSLOTS 256   ///< A ring's entries when the client leaves it to the server
 #define UPCIE_SERVER_RING_NSLOTS_MAX 4096 ///< A ring's slots at most, unless the domain says
-#define UPCIE_SERVER_ASPACES_MAX 16       ///< Address spaces of a server, the base's at index 0
+#define UPCIE_SERVER_ASPACES_MAX (UPCIE_SERVER_CONNS_MAX + 1) ///< One per client and the base's
+#define UPCIE_SERVER_ASPACE_HEAP \
+	0x1U ///< The address space holds the heap where its description says
+/** The device's addresses in it reach the bus untranslated by an IOMMU, as a GPU's without one */
+#define UPCIE_SERVER_ASPACE_UNTRANSLATED 0x2U
 
 /**
  * A message the client's socket could not take yet, in a connection's outbox
@@ -272,6 +276,7 @@ struct upcie_server_conn {
 	char comm[16];           ///< The peer's command name at connect
 	uint64_t connected_s;    ///< When it connected, in seconds since the epoch
 	uint64_t devs;           ///< The devices it attached to, a bit per device index
+	uint8_t aspaces[UPCIE_SERVER_DEVS_MAX]; ///< Each attachment's address space
 	uint32_t msg_nbytes_max; ///< Agreed in UPCIE_IPC_OP_VERSION
 	uint32_t fds_max;        ///< Agreed in UPCIE_IPC_OP_VERSION
 	int observer;            ///< An observer, as admitted or as it asked
@@ -279,7 +284,7 @@ struct upcie_server_conn {
 	int mediated;            ///< In UPCIE_IPC_ARRANGEMENT_MEDIATED
 	int arranged;            ///< Its first UPCIE_IPC_OP_ATTACH fixed the arrangement
 	int version_done;        ///< UPCIE_IPC_OP_VERSION succeeded
-	void *domain; ///< The domain's state for the connection; the base does not touch it
+	void *domain; ///< The domain's state for the connection; the base clears it after released
 	int owed;     ///< A callback returned -EINPROGRESS, and the domain owes the answer
 	int closing;  ///< The owed answer is the end of a release
 	struct upcie_ipc_hdr owed_cmd;     ///< The header of the command owed an answer
@@ -413,7 +418,8 @@ struct upcie_server_dev {
  */
 struct upcie_server_aspace_ops {
 	/**
-	 * Map fd as cmd says, for the device cmd->hdr.dev_index names,
+	 * Map fd as cmd says, for the device cmd->hdr.dev_index names, into
+	 * aspace, the index in srv->aspaces of the client's attachment,
 	 * choosing the IOVA by policy, which is the address space's, or
 	 * UPCIE_IPC_IOVA_POLICY_ALLOC for a mediated client and with
 	 * UPCIE_IPC_DMA_MAP_FLAG_ANY_IOVA; set *iova unless policy is
@@ -422,7 +428,7 @@ struct upcie_server_aspace_ops {
 	 * as for one dma-buf mapped for two devices; return 0 or a negative
 	 * errno, -ERANGE for an IOVA the address space does not allow
 	 */
-	int (*dma_map)(void *arg, int fd, const struct upcie_ipc_dma_map *cmd,
+	int (*dma_map)(void *arg, int fd, const struct upcie_ipc_dma_map *cmd, uint8_t aspace,
 		       enum upcie_ipc_iova_policy policy, uint64_t *iova, uint64_t *desc_offset,
 		       uint64_t *cookie);
 	/**
@@ -438,10 +444,11 @@ struct upcie_server_aspace_ops {
 	 * dma_unmap: dma_map holds a long-term pin on every page it gives the
 	 * device, as pin_user_pages() with FOLL_LONGTERM, or the device reaches
 	 * the memory only through the server's own mapping, as a device emulated
-	 * in software does. Without an IOMMU the base maps a mediated client's
-	 * memfd only then, since the client can free an unpinned page by
-	 * punching a hole in the memfd, and the kernel can move one, while the
-	 * device keeps its physical address
+	 * in software does. In an address space of UPCIE_IPC_ASPACE_KIND_NONE,
+	 * or one with UPCIE_SERVER_ASPACE_UNTRANSLATED, the base maps a
+	 * mediated client's memfd only then, since the client can free an
+	 * unpinned page by punching a hole in the memfd, and the kernel can move
+	 * one, while the device keeps its physical address
 	 */
 	int holds_pages;
 };
@@ -535,12 +542,27 @@ struct upcie_server_domain {
 	 * the device using them, put the regions it holds, free the memory it
 	 * entered and stop using the channels. A region the domain still holds,
 	 * as under a queue whose deletion failed, keeps every mapping of the
-	 * client in place. Return 0, or
+	 * client in place. A domain without released frees what conn->domain
+	 * points to here. Return 0, or
 	 * -EINPROGRESS and finish with upcie_server_done(). A domain that waits
 	 * for a thread that takes the base's lock, as upcie_server_done() does,
 	 * returns -EINPROGRESS
 	 */
 	int (*release)(void *arg, struct upcie_server_conn *conn);
+
+	/**
+	 * Called once the base has removed a gone client's mappings, freed its
+	 * heap memory and forgotten its regions, after release, or after
+	 * upcie_server_reclaim() for a client whose regions were held. The
+	 * domain removes here the address spaces it gave the client with
+	 * upcie_server_conn_aspace(), which it keeps valid, with the device's
+	 * translation behind them, until then, since the base's dma_unmap still
+	 * names them, and frees what conn->domain points to, which the base
+	 * clears after. Runs with the base's lock held, on the thread that steps
+	 * or that calls upcie_server_done() or upcie_server_reclaim(). NULL for
+	 * none
+	 */
+	void (*released)(void *arg, struct upcie_server_conn *conn);
 
 	/**
 	 * Called for the first UPCIE_IPC_OP_ATTACH of a device by a client that
@@ -696,14 +718,15 @@ struct upcie_server {
 	uint32_t ndevs;
 
 	/**
-	 * kind, iova_policy, ioas_id; the base counts the rest. Devices are in
-	 * aspaces[0] unless upcie_server_dev_aspace() says otherwise; the heap,
-	 * aspace_fd and the iommufd are those of aspaces[0]
+	 * kind, iova_policy, ioas_id; the base counts the rest; kind 0 for an
+	 * index not in use. Devices are in aspaces[0] unless
+	 * upcie_server_dev_aspace() says otherwise, and an attachment is in its
+	 * device's unless the domain says otherwise; aspace_fd and the iommufd
+	 * are those of aspaces[0]
 	 */
 	struct upcie_ipc_status_aspace aspaces[UPCIE_SERVER_ASPACES_MAX];
-	uint32_t naspaces;
-	uint32_t aspaces_heap;     ///< A bit per address space that holds the heap where its
-				   ///< description says
+	uint8_t aspace_flags[UPCIE_SERVER_ASPACES_MAX]; ///< UPCIE_SERVER_ASPACE_*
+	uint32_t naspaces;                              ///< One past the highest index in use
 	int aspace_fd;             ///< Passed in ATTACH to clients of aspaces[0] when >= 0
 	struct iommufd *iommufd;   ///< Set by upcie_server_use_iommufd()
 	struct dmamem_heap *heap;  ///< Shared with clients, NULL for none
@@ -783,7 +806,7 @@ upcie_server_init(struct upcie_server *srv)
 	srv->aspaces[0].kind = UPCIE_IPC_ASPACE_KIND_NONE;
 	srv->aspaces[0].iova_policy = UPCIE_IPC_IOVA_POLICY_PHYS;
 	srv->naspaces = 1;
-	srv->aspaces_heap = 0x1;
+	srv->aspace_flags[0] = UPCIE_SERVER_ASPACE_HEAP;
 	for (int i = 0; i < UPCIE_SERVER_CONNS_MAX; ++i) {
 		srv->conns[i].sock = -1;
 	}
@@ -1093,8 +1116,8 @@ static inline int
 upcie_server_map_overlaps(const struct upcie_server *srv, uint8_t aspace, uint64_t iova,
 			  uint64_t nbytes)
 {
-	if (((srv->aspaces_heap >> aspace) & 1) && srv->heap && (srv->aspace_fd >= 0) &&
-	    (srv->heap->dmem->translator == DMAMEM_XLATE_ARITHMETIC) &&
+	if ((srv->aspace_flags[aspace] & UPCIE_SERVER_ASPACE_HEAP) && srv->heap &&
+	    (srv->aspace_fd >= 0) && (srv->heap->dmem->translator == DMAMEM_XLATE_ARITHMETIC) &&
 	    (iova < srv->heap->dmem->base_iova + srv->heap->dmem->size) &&
 	    (srv->heap->dmem->base_iova < iova + nbytes)) {
 		return 1;
@@ -1300,7 +1323,8 @@ upcie_server_region_enter(const struct upcie_server *srv, struct upcie_server_co
 {
 	struct upcie_server_map *map;
 
-	if (!nbytes || (nbytes > UINT64_MAX - iova) || (aspace >= srv->naspaces)) {
+	if (!nbytes || (nbytes > UINT64_MAX - iova) || (aspace >= srv->naspaces) ||
+	    !srv->aspaces[aspace].kind) {
 		return -EINVAL;
 	}
 	map = conn->maps ? upcie_server_map_add(conn, UPCIE_IPC_MAP_KIND_DOMAIN, iova, nbytes)
@@ -1344,44 +1368,92 @@ upcie_server_region_remove(struct upcie_server_conn *conn, uint64_t handle)
  * virtual addresses of a context or an IOMMU domain of one device
  *
  * The base maps nothing into it; the domain enters memory with
- * upcie_server_region_enter(), and ops.dma_map maps for its devices, by
- * cmd->hdr.dev_index. Clients of its devices get the heap only when the
- * server maps the heap into it at the addresses the heap's description gives.
- * Called before the first step, or with the base's lock held.
+ * upcie_server_region_enter(), and ops.dma_map maps into it for the
+ * attachments in it. Called before the first step, or with the base's lock
+ * held, as from the domain's attach.
  *
  * @param srv The server
  * @param kind An enum upcie_ipc_aspace_kind
  * @param iova_policy An enum upcie_ipc_iova_policy, for UPCIE_IPC_OP_DMA_MAP
  * @param ioas_id The IOAS, with UPCIE_IPC_ASPACE_KIND_IOMMUFD
- * @param holds_heap 1 when the server has mapped the heap into it so
+ * @param flags UPCIE_SERVER_ASPACE_HEAP when the server mapped the heap into
+ *              it at the addresses the heap's description gives, so that
+ *              clients of it get the heap, and UPCIE_SERVER_ASPACE_UNTRANSLATED
  * @param aspace Set to its index
  *
- * @return 0 on success, -EINVAL for an unknown kind or policy, -ENOSPC when
- *         the server has UPCIE_SERVER_ASPACES_MAX
+ * @return 0 on success, -EINVAL for an unknown kind, policy or flag, -ENOSPC
+ *         when the server has UPCIE_SERVER_ASPACES_MAX
  */
 static inline int
 upcie_server_aspace_add(struct upcie_server *srv, uint8_t kind, uint8_t iova_policy,
-			uint32_t ioas_id, int holds_heap, uint8_t *aspace)
+			uint32_t ioas_id, uint32_t flags, uint8_t *aspace)
 {
-	struct upcie_ipc_status_aspace *as;
+	uint32_t a = 1;
 
 	if ((kind < UPCIE_IPC_ASPACE_KIND_NONE) || (kind > UPCIE_IPC_ASPACE_KIND_DEVICE) ||
 	    (iova_policy < UPCIE_IPC_IOVA_POLICY_PHYS) ||
-	    (iova_policy > UPCIE_IPC_IOVA_POLICY_ALLOC)) {
+	    (iova_policy > UPCIE_IPC_IOVA_POLICY_ALLOC) ||
+	    (flags & ~(UPCIE_SERVER_ASPACE_HEAP | UPCIE_SERVER_ASPACE_UNTRANSLATED))) {
 		return -EINVAL;
 	}
-	if (srv->naspaces >= UPCIE_SERVER_ASPACES_MAX) {
+	while ((a < UPCIE_SERVER_ASPACES_MAX) && srv->aspaces[a].kind) {
+		a += 1;
+	}
+	if (a == UPCIE_SERVER_ASPACES_MAX) {
 		return -ENOSPC;
 	}
-	as = &srv->aspaces[srv->naspaces];
-	memset(as, 0, sizeof(*as));
-	as->kind = kind;
-	as->iova_policy = iova_policy;
-	as->ioas_id = ioas_id;
-	if (holds_heap) {
-		srv->aspaces_heap |= 1U << srv->naspaces;
+	memset(&srv->aspaces[a], 0, sizeof(srv->aspaces[a]));
+	srv->aspaces[a].kind = kind;
+	srv->aspaces[a].iova_policy = iova_policy;
+	srv->aspaces[a].ioas_id = ioas_id;
+	srv->aspace_flags[a] = (uint8_t)flags;
+	if (a >= srv->naspaces) {
+		srv->naspaces = a + 1;
 	}
-	*aspace = (uint8_t)srv->naspaces++;
+	*aspace = (uint8_t)a;
+
+	return 0;
+}
+
+/**
+ * Remove an address space that upcie_server_aspace_add() added, once no
+ * device, attachment or mapping is in it, as after the release of its last
+ * client; with the base's lock held
+ *
+ * @return 0 on success, -EINVAL for aspaces[0] or an index not in use, -EBUSY
+ *         while something is in it
+ */
+static inline int
+upcie_server_aspace_remove(struct upcie_server *srv, uint8_t aspace)
+{
+	if (!aspace || (aspace >= srv->naspaces) || !srv->aspaces[aspace].kind) {
+		return -EINVAL;
+	}
+	for (uint32_t d = 0; d < srv->ndevs; ++d) {
+		if (srv->devs[d].status.aspace == aspace) {
+			return -EBUSY;
+		}
+	}
+	for (int c = 0; c < UPCIE_SERVER_CONNS_MAX; ++c) {
+		const struct upcie_server_conn *conn = &srv->conns[c];
+
+		// A released client keeps its devs until the slot is taken again
+		for (uint32_t d = 0; ((conn->sock >= 0) || conn->maps) && (d < srv->ndevs); ++d) {
+			if ((conn->devs & (1ULL << d)) && (conn->aspaces[d] == aspace)) {
+				return -EBUSY;
+			}
+		}
+		for (uint32_t i = 0; conn->maps && (i < conn->nmaps); ++i) {
+			if (conn->maps[i].used && (conn->maps[i].status.aspace == aspace)) {
+				return -EBUSY;
+			}
+		}
+	}
+	memset(&srv->aspaces[aspace], 0, sizeof(srv->aspaces[aspace]));
+	srv->aspace_flags[aspace] = 0;
+	while ((srv->naspaces > 1) && !srv->aspaces[srv->naspaces - 1].kind) {
+		srv->naspaces -= 1;
+	}
 
 	return 0;
 }
@@ -1390,9 +1462,8 @@ upcie_server_aspace_add(struct upcie_server *srv, uint8_t kind, uint8_t iova_pol
  * Put a device in an address space, as the IOMMU or the device itself puts
  * it; before the first step
  *
- * A client of the device learns the address space in UPCIE_IPC_OP_ATTACH, and
- * its mappings land there. Only clients of devices in srv->aspaces[0] get
- * srv->aspace_fd and report mappings of their own.
+ * Its clients' attachments are in it, unless the domain puts one in another
+ * with upcie_server_conn_aspace().
  *
  * @return 0 on success, -ENODEV for a device the server does not have,
  *         -EINVAL for an address space it does not have
@@ -1403,10 +1474,41 @@ upcie_server_dev_aspace(struct upcie_server *srv, uint32_t dev_index, uint8_t as
 	if (dev_index >= srv->ndevs) {
 		return -ENODEV;
 	}
-	if (aspace >= srv->naspaces) {
+	if ((aspace >= srv->naspaces) || !srv->aspaces[aspace].kind) {
 		return -EINVAL;
 	}
 	srv->devs[dev_index].status.aspace = aspace;
+
+	return 0;
+}
+
+/**
+ * Put a client's attachment to a device in another address space than the
+ * device's, as a GPU context per client; from the domain's attach, before the
+ * attachment exists
+ *
+ * The client learns the address space in the reply to UPCIE_IPC_OP_ATTACH,
+ * and its mappings for the device land there. Only attachments in
+ * srv->aspaces[0] get srv->aspace_fd and report mappings of their own.
+ *
+ * @return 0 on success, -ENODEV for a device the server does not have,
+ *         -EINVAL for an address space it does not have, -EBUSY when the
+ *         client is attached to the device already
+ */
+static inline int
+upcie_server_conn_aspace(struct upcie_server *srv, struct upcie_server_conn *conn,
+			 uint32_t dev_index, uint8_t aspace)
+{
+	if (dev_index >= srv->ndevs) {
+		return -ENODEV;
+	}
+	if ((aspace >= srv->naspaces) || !srv->aspaces[aspace].kind) {
+		return -EINVAL;
+	}
+	if (conn->devs & (1ULL << dev_index)) {
+		return -EBUSY;
+	}
+	conn->aspaces[dev_index] = aspace;
 
 	return 0;
 }
@@ -1586,9 +1688,14 @@ upcie_server_release_finish(struct upcie_server *srv, struct upcie_server_conn *
 		upcie_server_fd_close(srv, conn->sock, conn->cred.uid);
 	}
 	conn->sock = -1;
-	conn->domain = NULL;
 	conn->owed = 0;
 	conn->closing = 0;
+	if (!held) {
+		if (srv->domain.released) {
+			srv->domain.released(srv->domain.arg, conn);
+		}
+		conn->domain = NULL;
+	}
 }
 
 /**
@@ -1934,7 +2041,7 @@ upcie_server_status_fill(struct upcie_server *srv, const struct upcie_server_con
 		for (uint32_t d = 0; d < srv->ndevs; ++d) {
 			aspace->ndevs += (srv->devs[d].status.aspace == a) ? 1 : 0;
 		}
-		if (((srv->aspaces_heap >> a) & 1) && srv->heap) {
+		if ((srv->aspace_flags[a] & UPCIE_SERVER_ASPACE_HEAP) && srv->heap) {
 			aspace->heap_nbytes = srv->heap->dmem->size;
 			aspace->heap_used = heap_used;
 		}
@@ -2396,8 +2503,8 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 
 	case UPCIE_IPC_OP_ATTACH: {
 		struct upcie_ipc_attach *attach = (void *)msg;
-		const uint8_t aspace = srv->devs[cmd.dev_index].status.aspace;
-		uint8_t want = attach->arrangement;
+		const int first = !(conn->devs & (1ULL << cmd.dev_index));
+		uint8_t want = attach->arrangement, aspace;
 		int mediated;
 
 		if (want > UPCIE_IPC_ARRANGEMENT_MEDIATED) {
@@ -2417,21 +2524,26 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 			return -EOPNOTSUPP;
 		}
 		mediated = conn->mediated || (want == UPCIE_IPC_ARRANGEMENT_MEDIATED);
+		// The most the reply can pass, before the domain chooses the address space
 		if (!mediated &&
-		    ((uint32_t)((srv->heap && ((srv->aspaces_heap >> aspace) & 1)) +
-				(!aspace && (srv->aspace_fd >= 0))) > conn->fds_max)) {
+		    ((uint32_t)((srv->heap != NULL) + (srv->aspace_fd >= 0)) > conn->fds_max)) {
 			return -EMSGSIZE;
 		}
+		if (first) {
+			conn->aspaces[cmd.dev_index] = srv->devs[cmd.dev_index].status.aspace;
+		}
 		// The domain counts each device a client attaches to once
-		if (srv->domain.attach && !(conn->devs & (1ULL << cmd.dev_index))) {
+		if (srv->domain.attach && first) {
 			int err = srv->domain.attach(srv->domain.arg, conn, cmd.dev_index,
 						     mediated ? UPCIE_IPC_ARRANGEMENT_MEDIATED
 							      : UPCIE_IPC_ARRANGEMENT_DELEGATED);
 
 			if (err) {
+				conn->aspaces[cmd.dev_index] = 0;
 				return err;
 			}
 		}
+		aspace = conn->aspaces[cmd.dev_index];
 		conn->mediated = mediated;
 		conn->arranged = 1;
 
@@ -2449,7 +2561,7 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 			attach->arrangement = UPCIE_IPC_ARRANGEMENT_MEDIATED;
 			return sizeof(*attach);
 		}
-		if (srv->heap && ((srv->aspaces_heap >> aspace) & 1)) {
+		if (srv->heap && (srv->aspace_flags[aspace] & UPCIE_SERVER_ASPACE_HEAP)) {
 			attach->heap_nbytes = srv->heap->dmem->size;
 			attach->heap_desc_offset = srv->heap_desc_offset;
 			reply_fds[(*reply_nfds)++] = srv->heap->dmem->fd;
@@ -2515,7 +2627,7 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 
 	case UPCIE_IPC_OP_DMA_MAP: {
 		struct upcie_ipc_dma_map *dma = (void *)msg;
-		const uint8_t aspace = srv->devs[cmd.dev_index].status.aspace;
+		const uint8_t aspace = conn->aspaces[cmd.dev_index];
 		const struct upcie_ipc_status_aspace *as = &srv->aspaces[aspace];
 		enum upcie_ipc_iova_policy policy =
 			(conn->mediated || ((as->iova_policy == UPCIE_IPC_IOVA_POLICY_VA) &&
@@ -2555,7 +2667,8 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 			// Where no IOMMU translates, a mediated client's memory needs a pin,
 			// told by F_GET_SEALS and not by the client's flag
 			if (conn->mediated && (seals >= 0) && !srv->ops.holds_pages &&
-			    (as->kind == UPCIE_IPC_ASPACE_KIND_NONE)) {
+			    ((as->kind == UPCIE_IPC_ASPACE_KIND_NONE) ||
+			     (srv->aspace_flags[aspace] & UPCIE_SERVER_ASPACE_UNTRANSLATED))) {
 				return -EOPNOTSUPP;
 			}
 		}
@@ -2589,8 +2702,8 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 		}
 		map->dev_index = dma->hdr.dev_index;
 		map->status.aspace = aspace;
-		err = srv->ops.dma_map(srv->ops.arg, fds[0], dma, policy, &iova, &desc_offset,
-				       &map->cookie);
+		err = srv->ops.dma_map(srv->ops.arg, fds[0], dma, aspace, policy, &iova,
+				       &desc_offset, &map->cookie);
 		if (err) {
 			map->used = 0;
 			return err;
@@ -2611,8 +2724,10 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 		map->desc_offset = desc_offset;
 		dma->region = upcie_server_region_set(conn, map, dma->flags);
 		// A mediated client names memory by region; without an IOMMU the
-		// address and the description are physical addresses
-		dma->address = conn->mediated ? 0 : iova;
+		// address and the description are physical addresses. In a device's
+		// own addresses, its translation confines the client
+		dma->address =
+			(conn->mediated && (as->kind != UPCIE_IPC_ASPACE_KIND_DEVICE)) ? 0 : iova;
 		dma->desc_offset = conn->mediated ? UPCIE_IPC_DMA_MAP_NO_DESC : desc_offset;
 		return sizeof(*dma);
 	}
@@ -2651,7 +2766,9 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 		// clients of its devices get
 		if ((srv->aspace_fd < 0) || conn->mediated ||
 		    ((rep->hdr.dev_index < srv->ndevs) &&
-		     srv->devs[rep->hdr.dev_index].status.aspace)) {
+		     ((conn->devs & (1ULL << rep->hdr.dev_index))
+			      ? conn->aspaces[rep->hdr.dev_index]
+			      : srv->devs[rep->hdr.dev_index].status.aspace))) {
 			return -EOPNOTSUPP;
 		}
 		if (!rep->nbytes || (rep->nbytes > UINT64_MAX - rep->iova) ||
@@ -3401,8 +3518,8 @@ upcie_server_channel_broken(struct upcie_server_channel *ch)
  */
 static inline int
 upcie_server_iommufd_dma_map(void *arg, int fd, const struct upcie_ipc_dma_map *cmd,
-			     enum upcie_ipc_iova_policy policy, uint64_t *iova, uint64_t *desc_offset,
-			     uint64_t *UPCIE_UNUSED(cookie))
+			     uint8_t UPCIE_UNUSED(aspace), enum upcie_ipc_iova_policy policy,
+			     uint64_t *iova, uint64_t *desc_offset, uint64_t *UPCIE_UNUSED(cookie))
 {
 #ifdef UPCIE_HAVE_IOMMUFD
 	struct upcie_server *srv = arg;
