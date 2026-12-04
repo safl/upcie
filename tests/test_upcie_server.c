@@ -38,6 +38,7 @@
 #define DOMAIN_POST_LOG 'p'
 #define DOMAIN_POST_READ 'l'
 #define DOMAIN_FAIL 'F'
+#define DOMAIN_REFUSE_ATTACH 'A'
 #define POSTS_MAX 1024
 #define SERVER_OUTBOX_MSGS 128
 #define SERVER_OUTBOX_NBYTES (SERVER_OUTBOX_MSGS * NOTICE_NBYTES)
@@ -114,6 +115,9 @@ static struct owed g_owed = {
 static struct upcie_server g_srv;
 static struct counts g_counts;
 static int g_admit_observer;
+static int g_refuse_attach;
+
+static int domain_send(struct upcie_ipc_conn *conn, char what);
 static struct upcie_server_conn *g_hold_conn;
 static uint32_t g_posts[POSTS_MAX];
 static uint32_t g_nposts;
@@ -132,6 +136,18 @@ test_admit(void *UPCIE_UNUSED(arg), const struct ucred *UPCIE_UNUSED(cred))
 	}
 
 	return UPCIE_SERVER_ADMIT_FULL;
+}
+
+static int
+test_attach(void *UPCIE_UNUSED(arg), struct upcie_server_conn *UPCIE_UNUSED(conn),
+	    uint32_t UPCIE_UNUSED(dev_index), uint8_t UPCIE_UNUSED(arrangement))
+{
+	if (g_refuse_attach) {
+		g_refuse_attach = 0;
+		return -EDQUOT;
+	}
+
+	return 0;
 }
 
 static int
@@ -177,6 +193,8 @@ test_handle(void *UPCIE_UNUSED(arg), struct upcie_server_conn *conn, struct upci
 		return -EINPROGRESS;
 	} else if (first == DOMAIN_DEFER_RELEASE) {
 		conn->domain = &g_owed;
+	} else if (first == DOMAIN_REFUSE_ATTACH) {
+		g_refuse_attach = 1;
 	} else if (first == DOMAIN_DONE_INLINE) {
 		int err = upcie_server_done(&g_srv, conn, 0);
 
@@ -424,6 +442,7 @@ serve(void)
 		.region_info = test_region_info,
 		.reset = test_reset,
 		.release = test_release,
+		.attach = test_attach,
 		.status = test_status,
 		.device_info = test_device_info,
 		.readable = test_readable,
@@ -468,6 +487,29 @@ conn_open(struct upcie_ipc_conn *conn)
 	}
 
 	return err;
+}
+
+/**
+ * Open a connection attached to device 0, which mapping memory needs
+ */
+static int
+conn_open_attached(struct upcie_ipc_conn *conn)
+{
+	struct upcie_ipc_attach attach;
+	int err, heap_fd, aspace_fd;
+
+	if (conn_open(conn)) {
+		return -1;
+	}
+	err = upcie_ipc_conn_attach(conn, 0, &attach, &heap_fd, &aspace_fd);
+	if (err) {
+		printf("# FAILED: upcie_ipc_conn_attach(); err(%d)\n", err);
+		return err;
+	}
+	close(heap_fd);
+	close(aspace_fd);
+
+	return 0;
 }
 
 /**
@@ -589,7 +631,7 @@ test_heap_memory_belongs_to_its_client(void)
 	uint64_t offset = 0, other = 0;
 	int err;
 
-	if (conn_open(&a) || conn_open(&b)) {
+	if (conn_open_attached(&a) || conn_open_attached(&b)) {
 		return -1;
 	}
 
@@ -628,7 +670,20 @@ test_heap_memory_belongs_to_its_client(void)
 static int
 test_region_needs_attach(void)
 {
+	struct upcie_ipc_dma_map map = {
+		.flags = UPCIE_IPC_DMA_MAP_FLAG_READ,
+		.address = 0xa0000000,
+		.size = 0x1000,
+		.page_size = 4096,
+	};
+	struct upcie_ipc_map_report rep = {
+		.kind = UPCIE_IPC_MAP_KIND_HOST,
+		.iova = 0xb0000000,
+		.nbytes = 0x1000,
+	};
 	uint64_t dbuf[DEV_INFO_NBYTES / 8] = {0};
+	uint64_t offset;
+	int memfd;
 	struct vfio_device_info *dinfo = (void *)dbuf;
 	struct vfio_region_info info = {0};
 	struct upcie_ipc_attach attach;
@@ -649,6 +704,28 @@ test_region_needs_attach(void)
 					 &fd);
 	if (err != -EPERM) {
 		printf("# FAILED: region info before attach; err(%d)\n", err);
+		return -1;
+	}
+	memfd = memfd_create("upcie-test-dma", MFD_CLOEXEC);
+	assert((memfd >= 0) && !ftruncate(memfd, 0x1000));
+	err = upcie_ipc_conn_dma_map(&conn, &map, memfd);
+	close(memfd);
+	if ((err != -EPERM) || (upcie_ipc_conn_map_report(&conn, &rep) != -EPERM) ||
+	    (upcie_ipc_conn_heap_alloc(&conn, 4096, 0, &offset, NULL) != -EPERM)) {
+		printf("# FAILED: memory before attach; err(%d)\n", err);
+		return -1;
+	}
+
+	// A domain's refusal leaves the client as unattached as it was
+	err = domain_send(&conn, DOMAIN_REFUSE_ATTACH);
+	if (!err) {
+		err = upcie_ipc_conn_attach(&conn, 0, &attach, &heap_fd, &aspace_fd);
+	}
+	if ((err != -EDQUOT) ||
+	    (upcie_ipc_conn_heap_alloc(&conn, 4096, 0, &offset, NULL) != -EPERM) ||
+	    (upcie_ipc_conn_region_info(&conn, 0, VFIO_PCI_BAR0_REGION_INDEX, &info,
+					sizeof(info), &fd) != -EPERM)) {
+		printf("# FAILED: an attachment the domain refused; err(%d)\n", err);
 		return -1;
 	}
 
@@ -736,7 +813,7 @@ test_dma_maps_go_with_their_client(void)
 	uint64_t region;
 	int err, memfd;
 
-	if (conn_open(&a) || conn_open(&b)) {
+	if (conn_open_attached(&a) || conn_open_attached(&b)) {
 		return -1;
 	}
 	memfd = memfd_create("upcie-test-dma", MFD_CLOEXEC);
@@ -837,7 +914,7 @@ test_reported_mappings_are_removed_by_report(void)
 	struct counts before;
 	int err, memfd;
 
-	if (conn_open(&conn)) {
+	if (conn_open_attached(&conn)) {
 		return -1;
 	}
 	// The report then takes the slot of a mapping, whose handle names the
@@ -1120,7 +1197,7 @@ test_deferred_release_holds_the_client(void)
 	struct counts before;
 	int err, memfd;
 
-	if (conn_open(&a) || conn_open(&b)) {
+	if (conn_open_attached(&a) || conn_open(&b)) {
 		return -1;
 	}
 	status = conn_status_clients(&b, buf, sizeof(buf), 2);
@@ -1176,7 +1253,7 @@ test_status_says_when_maps_are_cut(void)
 	const int nreports = 500;
 	int err;
 
-	if (conn_open(&conn)) {
+	if (conn_open_attached(&conn)) {
 		return -1;
 	}
 	for (int i = 0; i < nreports; ++i) {
@@ -1207,7 +1284,7 @@ test_heap_alignment_must_be_a_power_of_two(void)
 	struct upcie_ipc_conn a;
 	int err;
 
-	if (conn_open(&a)) {
+	if (conn_open_attached(&a)) {
 		return -1;
 	}
 	err = upcie_ipc_conn_heap_alloc(&a, 8192, 3, &offset, NULL);
@@ -1251,7 +1328,7 @@ test_reported_mappings_go_with_their_client(void)
 	struct counts before;
 	int err, memfd;
 
-	if (conn_open(&a) || conn_open(&b)) {
+	if (conn_open_attached(&a) || conn_open_attached(&b)) {
 		return -1;
 	}
 	status = conn_status(&b, buf, sizeof(buf));
@@ -1328,7 +1405,7 @@ test_a_stale_report_unmaps_no_later_mapping(void)
 	struct counts before;
 	int err, memfd;
 
-	if (conn_open(&a) || conn_open(&b)) {
+	if (conn_open_attached(&a) || conn_open_attached(&b)) {
 		return -1;
 	}
 	err = upcie_ipc_conn_map_report(&a, &rep);
@@ -1382,7 +1459,7 @@ test_dma_map_reads_what_its_policy_needs(void)
 	struct upcie_ipc_conn conn;
 	int err, memfd;
 
-	if (conn_open(&conn)) {
+	if (conn_open_attached(&conn)) {
 		return -1;
 	}
 	memfd = memfd_create("upcie-test-dma", MFD_CLOEXEC);
@@ -1615,7 +1692,7 @@ test_device_info_carries_capabilities(void)
 	size_t cap_nbytes;
 	int err, fd = -1;
 
-	if (conn_open(&conn)) {
+	if (conn_open_attached(&conn)) {
 		return -1;
 	}
 

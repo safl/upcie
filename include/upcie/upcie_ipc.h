@@ -1054,7 +1054,8 @@ upcie_ipc_conn_dma_unmap(struct upcie_ipc_conn *conn, uint64_t region)
  * @return 0 on success, -ENODEV for a device the server does not hold,
  *         -EPERM when the arrangement asked for is refused, -EINVAL when it
  *         differs from that of an earlier attach, -EPROTO when the
- *         descriptors do not match the reply, negative errno as
+ *         descriptors do not match the reply, an errno of the server's
+ *         domain, as -EBUSY or -EDQUOT, or a negative errno as
  *         upcie_ipc_conn_request(); on error no descriptor is left open
  */
 static inline int
