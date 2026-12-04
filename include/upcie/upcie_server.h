@@ -2197,10 +2197,10 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 		}
 		if (conn->arranged && want &&
 		    (want != (conn->mediated ? UPCIE_IPC_ARRANGEMENT_MEDIATED
-					     : UPCIE_IPC_ARRANGEMENT_DIRECT))) {
+					     : UPCIE_IPC_ARRANGEMENT_DELEGATED))) {
 			return -EINVAL;
 		}
-		if (conn->mediated && (want == UPCIE_IPC_ARRANGEMENT_DIRECT)) {
+		if (conn->mediated && (want == UPCIE_IPC_ARRANGEMENT_DELEGATED)) {
 			return -EPERM;
 		}
 		// As upcie_server_adopt() refuses to admit one
@@ -2216,7 +2216,7 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 		if (srv->domain.attach && !(conn->devs & (1ULL << cmd.dev_index))) {
 			int err = srv->domain.attach(srv->domain.arg, conn, cmd.dev_index,
 						     mediated ? UPCIE_IPC_ARRANGEMENT_MEDIATED
-							      : UPCIE_IPC_ARRANGEMENT_DIRECT);
+							      : UPCIE_IPC_ARRANGEMENT_DELEGATED);
 
 			if (err) {
 				return err;
@@ -2230,7 +2230,7 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 		attach->ioas_id = srv->aspace.ioas_id;
 		attach->aspace_kind = srv->aspace.kind;
 		attach->iova_policy = srv->aspace.iova_policy;
-		attach->arrangement = UPCIE_IPC_ARRANGEMENT_DIRECT;
+		attach->arrangement = UPCIE_IPC_ARRANGEMENT_DELEGATED;
 		snprintf(attach->bdf, sizeof(attach->bdf), "%s",
 			 srv->devs[cmd.dev_index].status.bdf);
 		// Every client shares the heap, and the address space reaches it all
@@ -3230,7 +3230,7 @@ upcie_server_iommufd_dma_unmap(void *arg, const struct upcie_server_map *map)
  * The kernel chooses the IOVA of every mapping of a mediated client, and with
  * UPCIE_IPC_IOVA_POLICY_ALLOC of every client. With UPCIE_IPC_IOVA_POLICY_VA,
  * a window that no process address reaches keeps those mappings from taking
- * an address that a direct client maps at later.
+ * an address that a delegated client maps at later.
  *
  * @return 0 on success, negative errno on error, as iommufd_ioas_allow_iovas()
  */
