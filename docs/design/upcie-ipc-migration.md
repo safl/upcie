@@ -19,7 +19,7 @@ maintainer.
 | 1 | Payloads longer than 64 KiB: oXIO's status blob is 80672 bytes, its profile summary 64 KiB plus 296, its batches 128 KiB | oXIO | Keep `UPCIE_IPC_MSG_NBYTES_MAX` at 64 KiB. A domain passes a longer payload as a memfd, and the reply to `STATUS` may carry one memfd holding the domain's blob. Batches split, until channels carry them |
 | 2 | The domain decides how the heap is allocated, under one lock | HOMI (2 MiB granules, queue memory from the same heap) | `heap_alloc` and `heap_free` callbacks of the domain, called by the base under its lock; the base's allocator is the default |
 | 3 | A domain command names a device that need not exist | HOMI | A base helper the domain calls, which answers `ENODEV`, `EPERM` and `EIO` as the base does for its own operations. No wire change |
-| 4 | Address spaces other than the IOMMU's: a GPU VA per context, HOMI's IOMMU domain per controller, and no IOMMU at all (oXIO's emulated card) | oXIO, HOMI | `upcie_server_region_enter()` and each mapping take an address-space index, which the status already lists per mapping and per device, and a kind `UPCIE_IPC_ASPACE_KIND_DEVICE` for a device's own addresses. Whether the mediated arrangement may run without an IOMMU is a **decision** |
+| 4 | Address spaces other than the IOMMU's: a GPU VA per context, HOMI's IOMMU domain per controller, and no IOMMU at all (oXIO's emulated card) | oXIO, HOMI | `upcie_server_region_enter()` and each mapping take an address-space index, which the status already lists per mapping and per device, and a kind `UPCIE_IPC_ASPACE_KIND_DEVICE` for a device's own addresses. Decided: the mediated arrangement may run without an IOMMU, with a pin limit, when the server checks every address a request names |
 | 5 | Channel entries longer than one slot (oXIO's operations run to 5704 bytes) | oXIO | An entry spans consecutive slots, with its length in the entry's header |
 | 6 | Channels that complete in order (oXIO's queues run in order, and clients pipeline 128 operations) | oXIO | A `CHANNEL_CREATE` flag by which the domain promises completion in order |
 | 7 | A wake that does not wait behind a pending command | oXIO | A `SOCK_SEQPACKET` socketpair per channel, one end passed in the reply to `CHANNEL_CREATE`; the client sends a byte instead of posting `CHANNEL_WAKE`, and the server reads with `MSG_DONTWAIT`, which does not block whatever the client does to the shared file flags. Not an eventfd, for the reason section 11 of the specification gives: a client that reads it between the server's `poll()` and `read()` would block the server |
@@ -114,7 +114,4 @@ step switches all of them at once. The order:
 
 ## 4. Decisions for the maintainer
 
-Whether the mediated
-arrangement may run without an IOMMU (item 4), which oXIO's emulated card
-needs for steps 4 and 5. Whether items 5 to 8 go into 1.0, or channels ship
-as provisional.
+Whether items 5 to 8 go into 1.0, or channels ship as provisional.
