@@ -44,6 +44,8 @@
 #define DOMAIN_COUNTS 'C'
 #define DOMAIN_ADMIT_DIRECT 'D'
 #define DOMAIN_IN_ORDER 'O' ///< The next channel is created with UPCIE_IPC_CHANNEL_FLAG_IN_ORDER
+#define DOMAIN_ABORT 'A'    ///< A destroyed channel's requests are aborted, not carried out
+#define DOMAIN_NO_ABORT 'N'
 #define CHANNEL_REFUSE 0xee ///< A CHANNEL_CREATE payload the test domain refuses
 
 #define OP_FILL 1  ///< The device writes pattern into the range
@@ -115,6 +117,7 @@ static struct {
 	uint64_t events; ///< Changes the taker waits for, counted so that none is lost
 	int admit_direct;
 	int in_order;
+	int abort;
 	struct counts counts;
 	struct {
 		uint64_t iova;
@@ -259,6 +262,11 @@ test_handle(void *UPCIE_UNUSED(arg), struct upcie_server_conn *UPCIE_UNUSED(conn
 		break;
 	case DOMAIN_IN_ORDER:
 		g_dom.in_order = 1;
+		break;
+	case DOMAIN_ABORT:
+	case DOMAIN_NO_ABORT:
+		g_dom.abort = (dm->what == DOMAIN_ABORT);
+		signal_taker();
 		break;
 	default:
 		break;
@@ -441,6 +449,24 @@ device_run(struct tchan *t)
 }
 
 /**
+ * Take back what the device holds of a channel without carrying it out, and
+ * complete it as aborted
+ */
+static void
+device_abort(struct tchan *t)
+{
+	for (uint32_t i = 0; i < t->npending; ++i) {
+		struct pending *p = &t->pending[i];
+		struct cpl c = {.hdr = {.tag = p->tag, .error = ECANCELED}};
+
+		held_remove(p->iova, p->nbytes);
+		upcie_server_region_put(p->held);
+		upcie_server_channel_complete(t->ch, &c);
+	}
+	t->npending = 0;
+}
+
+/**
  * Remove a channel the device is done with, and tell the base; never with
  * g_dom.lock held, since the base's lock is taken
  */
@@ -477,7 +503,7 @@ device_main(void *UPCIE_UNUSED(arg))
 	for (;;) {
 		uint32_t nchans, work = 0;
 		uint64_t events;
-		int hold;
+		int hold, aborting;
 
 		pthread_mutex_lock(&g_dom.lock);
 		if (g_dom.stop) {
@@ -488,6 +514,7 @@ device_main(void *UPCIE_UNUSED(arg))
 		nchans = g_dom.nchans;
 		memcpy(chans, g_dom.chans, nchans * sizeof(*chans));
 		hold = g_dom.hold;
+		aborting = g_dom.abort;
 		pthread_mutex_unlock(&g_dom.lock);
 
 		for (uint32_t i = 0; i < nchans; ++i) {
@@ -509,6 +536,9 @@ device_main(void *UPCIE_UNUSED(arg))
 					device_take(t, &reqs[j]);
 				}
 				work += (n > 0) ? (uint32_t)n : 0;
+			}
+			if (closing && aborting) {
+				device_abort(t);
 			}
 			if (!hold) {
 				work += device_run(t);
@@ -1691,6 +1721,78 @@ test_destroy_waits_for_the_device(void)
 	ret = buf_unmap(&c, &b);
 out:
 	domain_say(DOMAIN_UNHOLD);
+	client_close(&c);
+	return ret;
+}
+
+/**
+ * A domain that aborts answers CHANNEL_DESTROY while the device holds the
+ * channel's requests: each request gets one completion, with ECANCELED, the
+ * device carried none of them out, and their region is no longer held
+ */
+static int
+test_destroy_aborts_what_the_device_holds(void)
+{
+	const struct timeval tv = {.tv_sec = 2};
+	struct counts before, after;
+	struct cpl cpls[4] = {0};
+	struct req reqs[3];
+	uint32_t seen = 0;
+	struct client c;
+	struct buf b;
+	int err, n, ret = -1;
+
+	if (client_open(&c, 1) || buf_map(&c, &b, BUF_NBYTES, UPCIE_IPC_DMA_MAP_FLAG_WRITE) ||
+	    counts_get(&before) || domain_say(DOMAIN_HOLD)) {
+		return -1;
+	}
+	for (uint32_t i = 0; i < 3; ++i) {
+		reqs[i] = req_make(i + 1, OP_FILL, 9, b.region, i * 4096, 4096);
+	}
+	if ((upcie_ipc_chan_place(&c.conn, &c.chan, reqs, 3) != 3) ||
+	    !WAIT_FOR(__atomic_load_n(&c.chan.sq->head, __ATOMIC_ACQUIRE) == 3)) {
+		printf("# FAILED: the server did not take the requests\n");
+		goto out;
+	}
+	err = upcie_ipc_conn_dma_unmap(&c.conn, b.region);
+	if (err != -EBUSY) {
+		printf("# FAILED: unmap of a held region; err(%d)\n", err);
+		goto out;
+	}
+	// A destroy that waits for the device fails here rather than hanging the test
+	if (setsockopt(c.conn.sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) ||
+	    domain_say(DOMAIN_ABORT)) {
+		goto out;
+	}
+	err = upcie_ipc_conn_channel_destroy_mapped(&c.conn, &c.chan);
+	if (err) {
+		printf("# FAILED: destroy while the device holds requests; err(%d)\n", err);
+		goto out;
+	}
+	n = upcie_ipc_chan_reap(&c.conn, &c.chan, cpls, 4);
+	for (int i = 0; i < n; ++i) {
+		if ((cpls[i].hdr.error != ECANCELED) || !cpls[i].hdr.tag || (cpls[i].hdr.tag > 3)) {
+			printf("# FAILED: tag(%" PRIu64 ") error(%u)\n", cpls[i].hdr.tag,
+			       cpls[i].hdr.error);
+			goto out;
+		}
+		seen |= 1U << cpls[i].hdr.tag;
+	}
+	if ((n != 3) || (seen != 0xe)) {
+		printf("# FAILED: %d completions of 3 requests, tags(0x%x)\n", n, seen);
+		goto out;
+	}
+	if (counts_get(&after) || (after.device_ops != before.device_ops) || b.va[0] ||
+	    b.va[4096] || b.va[8192]) {
+		printf("# FAILED: the device carried out an aborted request\n");
+		goto out;
+	}
+	// The device is still held, so only the abort let go of the region
+	ret = buf_unmap(&c, &b);
+out:
+	domain_say(DOMAIN_NO_ABORT);
+	domain_say(DOMAIN_UNHOLD);
+	upcie_ipc_chan_unmap(&c.chan);
 	client_close(&c);
 	return ret;
 }
@@ -3379,6 +3481,7 @@ main(void)
 		 test_a_client_that_does_not_reap_stalls_only_itself},
 		{"wakes_go_both_ways", test_wakes_go_both_ways},
 		{"destroy_waits_for_the_device", test_destroy_waits_for_the_device},
+		{"destroy_aborts_what_the_device_holds", test_destroy_aborts_what_the_device_holds},
 		{"a_departed_client_is_unmapped_after_the_device",
 		 test_a_departed_client_is_unmapped_after_the_device},
 		{"pinning_is_limited", test_pinning_is_limited},

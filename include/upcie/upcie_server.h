@@ -564,7 +564,11 @@ struct upcie_server_domain {
 	/**
 	 * The client destroys a channel: stop taking from it and finish what
 	 * the device holds of it; return 0 when done, or -EINPROGRESS and call
-	 * upcie_server_done() when done, after which the base frees it
+	 * upcie_server_done() when done, after which the base frees it. The
+	 * domain either waits for the device or aborts what the device holds.
+	 * It completes an aborted request with error ECANCELED, and only once
+	 * the device no longer reaches the request's regions and
+	 * upcie_server_region_put() has let go of them
 	 */
 	int (*channel_close)(void *arg, struct upcie_server_channel *ch);
 
