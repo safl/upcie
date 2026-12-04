@@ -449,9 +449,16 @@ client sent on a thread that serves no client, also those of a message it
 refuses. Closing a connection's socket releases the descriptors of messages
 the server has not received, so the same holds for the socket of every
 connection, also one the server refuses when it accepts it. A close of a
-FUSE file can wait without bound, so a server bounds the descriptors that
-wait to be closed, reads no client while they are at the bound, and SHOULD
-turn off `SO_LINGER` on a socket a client sent before closing it.
+FUSE file can wait without bound, and holds back every close queued behind
+it. A server therefore closes the descriptors of each user apart from other
+users', so that a close that waits holds back only closes of its own user,
+bounds the descriptors of each user that wait to be closed, reads no more
+from a connection of a user whose descriptors are at that bound, and SHOULD
+turn off `SO_LINGER` on a socket a client sent before closing it. A user at
+the bound can still open and drop connections, each a socket to close, so a
+server MUST NOT queue the close of a descriptor of a user at the bound. It
+keeps such descriptors open until the user is below the bound, and accepts
+no connection while those it keeps could exceed a limit of its own.
 
 `fcntl()` with `F_GETFL` or `F_GET_SEALS` reaches no file system, and
 `F_GET_SEALS` succeeds on shmem and hugetlbfs memory only. This version names

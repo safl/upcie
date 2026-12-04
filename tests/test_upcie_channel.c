@@ -2536,14 +2536,177 @@ lingering_socket(int *listener, int *accepted)
 	return sock;
 }
 
-static int g_closed[UPCIE_IPC_RECV_FDS_MAX];
+static int g_closed[UPCIE_SERVER_PARKED_MAX];
 static uint32_t g_nclosed;
+static uint32_t g_close_owners_wrong; ///< Closes whose owner was not the peer's uid
 
 /** The server's fd_close; the test closes them, once it no longer waits */
 static void
-record_close(void *UPCIE_UNUSED(arg), int fd)
+record_close(void *UPCIE_UNUSED(arg), int fd, uid_t owner)
 {
 	g_closed[g_nclosed++] = fd;
+	g_close_owners_wrong += (owner != getuid()) ? 1 : 0;
+}
+
+/** The uid whose closes are at the bound, for full_closes() */
+static uid_t g_full_owner = (uid_t)-1;
+
+static int
+full_closes(void *UPCIE_UNUSED(arg), uid_t owner)
+{
+	return owner == g_full_owner;
+}
+
+/**
+ * The base reads no connection whose owner's closes are at the bound, and
+ * reads the others; it reads none while what it keeps of owners at their
+ * bound could fill with one message
+ */
+static int
+test_an_owner_at_its_close_bound_is_not_read(void)
+{
+	static struct upcie_server srv;
+	struct pollfd pfds[UPCIE_SERVER_CONNS_MAX + 2];
+	struct upcie_ipc_hdr msg = {.op = UPCIE_IPC_OP_STATUS, .nbytes = sizeof(msg)};
+	struct pollfd left;
+	int sv[2] = {-1, -1}, sv2[2] = {-1, -1}, n, ret = -1;
+	short events[2] = {0, 0};
+
+	if (upcie_server_init(&srv) || socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) ||
+	    upcie_server_adopt(&srv, sv[0]) || socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv2) ||
+	    upcie_server_adopt(&srv, sv2[0])) {
+		return -1;
+	}
+	srv.fd_close_full = full_closes;
+	srv.conns[1].cred.uid = 4243;
+	g_full_owner = 4243;
+	n = upcie_server_pollfds(&srv, pfds, UPCIE_SERVER_CONNS_MAX + 2);
+	for (int i = 0; i < n; ++i) {
+		events[0] |= (pfds[i].fd == sv[0]) ? pfds[i].events : 0;
+		events[1] |= (pfds[i].fd == sv2[0]) ? pfds[i].events : 0;
+	}
+	if (!(events[0] & POLLIN) || (events[1] & POLLIN)) {
+		printf("# FAILED: polled for reading; 0x%x 0x%x\n", events[0], events[1]);
+		goto out;
+	}
+	if (upcie_ipc_send(sv2[1], &msg, NULL, 0) || upcie_server_step(&srv, sv2[0], POLLIN)) {
+		goto out;
+	}
+	left = (struct pollfd){.fd = sv2[0], .events = POLLIN};
+	if ((poll(&left, 1, 0) != 1) || !(left.revents & POLLIN)) {
+		printf("# FAILED: the server read an owner at its bound\n");
+		goto out;
+	}
+
+	g_full_owner = (uid_t)-1;
+	srv.nparked = UPCIE_SERVER_PARKED_MAX - UPCIE_SERVER_CONNS_MAX - UPCIE_IPC_RECV_FDS_MAX;
+	for (uint32_t i = 0; i < srv.nparked; ++i) {
+		srv.parked[i].fd = -1;
+	}
+	events[0] = 0;
+	n = upcie_server_pollfds(&srv, pfds, UPCIE_SERVER_CONNS_MAX + 2);
+	for (int i = 0; i < n; ++i) {
+		events[0] |= (pfds[i].fd == sv[0]) ? pfds[i].events : 0;
+	}
+	if ((events[0] & POLLIN) || upcie_ipc_send(sv[1], &msg, NULL, 0) ||
+	    upcie_server_step(&srv, sv[0], POLLIN)) {
+		printf("# FAILED: polled for reading with the parked nearly full; 0x%x\n",
+		       events[0]);
+		goto out;
+	}
+	left = (struct pollfd){.fd = sv[0], .events = POLLIN};
+	if ((poll(&left, 1, 0) != 1) || !(left.revents & POLLIN)) {
+		printf("# FAILED: the server read with the parked nearly full\n");
+		goto out;
+	}
+	srv.nparked -= 1;
+	if (upcie_server_step(&srv, sv[0], POLLIN) ||
+	    (recv(sv[1], &msg, sizeof(msg), MSG_DONTWAIT) <= 0)) {
+		printf("# FAILED: the server did not read with room in the parked\n");
+		goto out;
+	}
+	ret = 0;
+out:
+	srv.nparked = 0;
+	g_full_owner = (uid_t)-1;
+	close(sv[1]);
+	close(sv2[1]);
+	upcie_server_term(&srv);
+	return ret;
+}
+
+/**
+ * What an owner at its close bound closes stays with the base until the owner
+ * is below it, and the base accepts no connection while what it keeps could
+ * fill
+ */
+static int
+test_the_base_keeps_what_an_owner_at_its_bound_closes(void)
+{
+	static struct upcie_server srv;
+	char path[108];
+	struct pollfd pfds[UPCIE_SERVER_CONNS_MAX + 2];
+	uid_t owner = 4244;
+	int sv[2] = {-1, -1}, n, listening, ret = -1;
+
+	g_nclosed = 0;
+	g_close_owners_wrong = 0;
+	snprintf(path, sizeof(path), "/tmp/upcie-test-parked-%d.sock", (int)getpid());
+	if (upcie_server_init(&srv) || upcie_server_listen(&srv, path)) {
+		return -1;
+	}
+	srv.fd_close = record_close;
+	srv.fd_close_full = full_closes;
+	g_full_owner = owner;
+	if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv)) {
+		goto out;
+	}
+	upcie_server_fd_close(&srv, sv[0], owner);
+	sv[0] = -1;
+	if (g_nclosed || (srv.nparked != 1)) {
+		printf("# FAILED: a close past the bound; nclosed(%u) nparked(%u)\n", g_nclosed,
+		       srv.nparked);
+		goto out;
+	}
+	// Fill what the base keeps, up to where accepting would overflow it
+	while (upcie_server_parking_room(&srv)) {
+		int fd = open("/dev/null", O_RDONLY);
+
+		if (fd < 0) {
+			goto out;
+		}
+		upcie_server_fd_close(&srv, fd, owner);
+	}
+	n = upcie_server_pollfds(&srv, pfds, UPCIE_SERVER_CONNS_MAX + 2);
+	listening = 0;
+	for (int i = 0; i < n; ++i) {
+		listening |= (pfds[i].fd == srv.sock);
+	}
+	if (listening) {
+		printf("# FAILED: the base accepts with %u descriptors kept\n", srv.nparked);
+		goto out;
+	}
+	// The owner's closes are done: the base hands over what it kept
+	g_full_owner = (uid_t)-1;
+	upcie_server_wake(&srv);
+	if (upcie_server_step(&srv, srv.wake[0], POLLIN) || srv.nparked ||
+	    !upcie_server_parking_room(&srv)) {
+		printf("# FAILED: after the owner's closes; nparked(%u)\n", srv.nparked);
+		goto out;
+	}
+	ret = 0;
+out:
+	g_full_owner = (uid_t)-1;
+	upcie_server_term(&srv);
+	if (sv[1] >= 0) {
+		close(sv[1]);
+	}
+	for (uint32_t i = 0; i < g_nclosed; ++i) {
+		close(g_closed[i]);
+	}
+	g_nclosed = 0;
+	g_close_owners_wrong = 0;
+	return ret;
 }
 
 /**
@@ -2655,7 +2818,7 @@ test_a_peers_descriptors_go_to_fd_close(void)
 	}
 	timed_step(&srv, sv[0]);
 	// And the connection's socket
-	if (g_nclosed != UPCIE_IPC_FDS_MAX + 2) {
+	if ((g_nclosed != UPCIE_IPC_FDS_MAX + 2) || g_close_owners_wrong) {
 		printf("# FAILED: too many descriptors; nclosed(%u)\n", g_nclosed);
 		goto out;
 	}
@@ -2782,6 +2945,10 @@ main(void)
 		 test_mediated_attach_gives_nothing_of_the_device},
 		{"a_direct_client_is_told_so", test_a_direct_client_is_told_so},
 		{"a_client_has_32_channels", test_a_client_has_32_channels},
+		{"the_base_keeps_what_an_owner_at_its_bound_closes",
+		 test_the_base_keeps_what_an_owner_at_its_bound_closes},
+		{"an_owner_at_its_close_bound_is_not_read",
+		 test_an_owner_at_its_close_bound_is_not_read},
 		{"dma_map_needs_the_device_and_its_policy",
 		 test_dma_map_needs_the_device_and_its_policy},
 		{"the_status_hides_other_users", test_the_status_hides_other_users},
