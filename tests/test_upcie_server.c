@@ -1792,6 +1792,50 @@ closed_by_server(int sock)
 }
 
 /**
+ * The server's maps_max bounds a client's regions, from the next client on
+ */
+static int
+test_the_server_sets_the_region_limit(void)
+{
+	static struct upcie_server srv;
+	int sv[2][2], ret = -1;
+
+	if (upcie_server_init(&srv)) {
+		return -1;
+	}
+	srv.maps_max = 2;
+	if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv[0]) || upcie_server_adopt(&srv, sv[0][0])) {
+		upcie_server_term(&srv);
+		return -1;
+	}
+	srv.maps_max = 3;
+	if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv[1]) || upcie_server_adopt(&srv, sv[1][0])) {
+		goto out;
+	}
+	for (int c = 0; c < 2; ++c) {
+		uint32_t n = 0;
+
+		while (upcie_server_map_add(&srv.conns[c], UPCIE_IPC_MAP_KIND_HOST,
+					    0x1000000ULL * (uint64_t)(c + 1) + n * 4096ULL, 4096)) {
+			n += 1;
+			if (n > 3) {
+				break;
+			}
+		}
+		if (n != (uint32_t)(2 + c)) {
+			printf("# FAILED: client %d took %u regions; expected %d\n", c, n, 2 + c);
+			goto out;
+		}
+	}
+	ret = 0;
+out:
+	upcie_server_term(&srv);
+	close(sv[0][1]);
+	close(sv[1][1]);
+	return ret;
+}
+
+/**
  * A failed VERSION, and a VERSION after the version is settled, end the
  * connection
  */
@@ -2723,6 +2767,7 @@ main(void)
 		 test_reported_mappings_go_with_their_client},
 		{"send_refuses_an_oversized_reply", test_send_refuses_an_oversized_reply},
 		{"failed_version_closes", test_failed_version_closes},
+		{"the_server_sets_the_region_limit", test_the_server_sets_the_region_limit},
 		{"short_commands_are_refused", test_short_commands_are_refused},
 		{"status_says_when_maps_are_cut", test_status_says_when_maps_are_cut},
 	};

@@ -216,7 +216,7 @@ upcie_server_notify(int sock, struct upcie_ipc_hdr *msg)
 /** Descriptors the base keeps open for owners whose closes are at the server's bound */
 #define UPCIE_SERVER_PARKED_MAX 1024
 #define UPCIE_SERVER_DEVS_MAX 64   ///< Devices a server serves, a bit each in a client's devs
-#define UPCIE_SERVER_MAPS_MAX 1024 ///< Mappings and heap allocations of one client
+#define UPCIE_SERVER_MAPS_MAX 1024 ///< The default of upcie_server.maps_max
 #define UPCIE_SERVER_OUTBOX_NBYTES (64ULL << 20) ///< Default outbox_max_nbytes
 #define UPCIE_SERVER_OUTBOX_READ_MAX 64          ///< Default outbox_read_max
 #define UPCIE_SERVER_CHANNELS_MAX 32     ///< Channels of one client
@@ -278,7 +278,8 @@ struct upcie_server_conn {
 	int closing;  ///< The owed answer is the end of a release
 	struct upcie_ipc_hdr owed_cmd;     ///< The header of the command owed an answer
 	struct upcie_server_channel *owed_channel; ///< Freed with the owed answer to its destroy
-	struct upcie_server_map *maps;             ///< UPCIE_SERVER_MAPS_MAX of them
+	struct upcie_server_map *maps;             ///< nmaps of them
+	uint32_t nmaps; ///< The server's maps_max when the client was admitted; 0 for an observer
 	struct upcie_server_channel *channels[UPCIE_SERVER_CHANNELS_MAX]; ///< NULL when free
 	int wakes_blocked; ///< Its socket took no more CHANNEL_WAKE notices; poll for POLLOUT
 	int kept; ///< Ended, but its channels and mappings are kept, and the slot with them
@@ -668,6 +669,12 @@ struct upcie_server {
 	 * which refuses UPCIE_SERVER_ADMIT_MEDIATED
 	 */
 	uint64_t pin_max_nbytes;
+	/**
+	 * Regions one client may have: its mappings, heap allocations and domain
+	 * memory together; UPCIE_SERVER_MAPS_MAX by default. A change applies to
+	 * clients admitted after it
+	 */
+	uint32_t maps_max;
 
 	/**
 	 * Decide what a peer is, from its credentials; NULL admits the
@@ -725,6 +732,7 @@ upcie_server_init(struct upcie_server *srv)
 	srv->fds_max = UPCIE_IPC_FDS_MAX;
 	srv->outbox_max_nbytes = UPCIE_SERVER_OUTBOX_NBYTES;
 	srv->outbox_read_max = UPCIE_SERVER_OUTBOX_READ_MAX;
+	srv->maps_max = UPCIE_SERVER_MAPS_MAX;
 	srv->started_s = (uint64_t)time(NULL);
 	srv->client_id_next = 1;
 	srv->aspace.kind = UPCIE_IPC_ASPACE_KIND_NONE;
@@ -964,7 +972,7 @@ static inline struct upcie_server_map *
 upcie_server_map_add(struct upcie_server_conn *conn, uint8_t kind, uint64_t iova,
 		     uint64_t nbytes)
 {
-	for (int i = 0; i < UPCIE_SERVER_MAPS_MAX; ++i) {
+	for (uint32_t i = 0; i < conn->nmaps; ++i) {
 		struct upcie_server_map *map = &conn->maps[i];
 		uint64_t state = __atomic_load_n(&map->region_state, __ATOMIC_ACQUIRE);
 
@@ -1003,7 +1011,7 @@ upcie_server_map_overlaps(const struct upcie_server *srv, uint64_t iova, uint64_
 	for (int c = 0; c < UPCIE_SERVER_CONNS_MAX; ++c) {
 		const struct upcie_server_map *maps = srv->conns[c].maps;
 
-		for (int i = 0; maps && (i < UPCIE_SERVER_MAPS_MAX); ++i) {
+		for (uint32_t i = 0; maps && (i < srv->conns[c].nmaps); ++i) {
 			const struct upcie_server_map *map = &maps[i];
 
 			if (map->used && (iova < map->status.iova + map->status.nbytes) &&
@@ -1068,7 +1076,7 @@ upcie_server_region_get(struct upcie_server_conn *conn, const struct upcie_ipc_r
 	struct upcie_server_map *map;
 	uint64_t state;
 
-	if (!conn->maps || (index >= UPCIE_SERVER_MAPS_MAX)) {
+	if (!conn->maps || (index >= conn->nmaps)) {
 		return -ESTALE;
 	}
 	map = &conn->maps[index];
@@ -1155,7 +1163,7 @@ upcie_server_region_find(struct upcie_server_conn *conn, uint64_t handle)
 	struct upcie_server_map *map;
 	uint64_t state;
 
-	if (!conn->maps || !handle || (index >= UPCIE_SERVER_MAPS_MAX)) {
+	if (!conn->maps || !handle || (index >= conn->nmaps)) {
 		return NULL;
 	}
 	map = &conn->maps[index];
@@ -1251,7 +1259,7 @@ upcie_server_channel_free(struct upcie_server_channel *ch)
 static inline int
 upcie_server_regions_held(const struct upcie_server_conn *conn)
 {
-	for (int i = 0; conn->maps && (i < UPCIE_SERVER_MAPS_MAX); ++i) {
+	for (uint32_t i = 0; conn->maps && (i < conn->nmaps); ++i) {
 		if (__atomic_load_n(&conn->maps[i].region_state, __ATOMIC_ACQUIRE) &
 		    UPCIE_SERVER_REGION_HELD_MASK) {
 			return 1;
@@ -1329,7 +1337,7 @@ upcie_server_release_finish(struct upcie_server *srv, struct upcie_server_conn *
 	int held, keep_memory = 0;
 
 	// Invalid first, so that no request takes a hold after the check
-	for (int i = 0; conn->maps && (i < UPCIE_SERVER_MAPS_MAX); ++i) {
+	for (uint32_t i = 0; conn->maps && (i < conn->nmaps); ++i) {
 		__atomic_fetch_and(&conn->maps[i].region_state, ~UPCIE_SERVER_REGION_VALID,
 				   __ATOMIC_ACQ_REL);
 	}
@@ -1356,7 +1364,7 @@ upcie_server_release_finish(struct upcie_server *srv, struct upcie_server_conn *
 			upcie_server_channel_free(conn->channels[i]);
 		}
 	}
-	for (int i = 0; !keep_memory && conn->maps && (i < UPCIE_SERVER_MAPS_MAX); ++i) {
+	for (uint32_t i = 0; !keep_memory && conn->maps && (i < conn->nmaps); ++i) {
 		struct upcie_server_map *map = &conn->maps[i];
 
 		if (!map->used) {
@@ -1506,7 +1514,7 @@ upcie_server_adopt(struct upcie_server *srv, int sock)
 	}
 
 	if (admit != UPCIE_SERVER_ADMIT_OBSERVER) {
-		maps = calloc(UPCIE_SERVER_MAPS_MAX, sizeof(*maps));
+		maps = srv->maps_max ? calloc(srv->maps_max, sizeof(*maps)) : NULL;
 		if (!maps) {
 			upcie_server_fd_close(srv, sock, cred.uid);
 			return -ENOMEM;
@@ -1514,6 +1522,7 @@ upcie_server_adopt(struct upcie_server *srv, int sock)
 	}
 	memset(conn, 0, sizeof(*conn));
 	conn->maps = maps;
+	conn->nmaps = maps ? srv->maps_max : 0;
 	conn->sock = sock;
 	conn->id = srv->client_id_next++;
 	conn->cred = cred;
@@ -1699,7 +1708,7 @@ upcie_server_status_fill(struct upcie_server *srv, const struct upcie_server_con
 		const struct upcie_server_map *maps = srv->conns[c].maps;
 
 		nclients += (srv->conns[c].sock >= 0) ? 1 : 0;
-		for (int i = 0; maps && (i < UPCIE_SERVER_MAPS_MAX); ++i) {
+		for (uint32_t i = 0; maps && (i < srv->conns[c].nmaps); ++i) {
 			nmaps += maps[i].used ? 1 : 0;
 			if (maps[i].used && (maps[i].status.kind == UPCIE_IPC_MAP_KIND_HEAP)) {
 				heap_used += maps[i].status.nbytes;
@@ -1747,7 +1756,7 @@ upcie_server_status_fill(struct upcie_server *srv, const struct upcie_server_con
 	for (int c = 0; c < UPCIE_SERVER_CONNS_MAX; ++c) {
 		const struct upcie_server_map *maps = srv->conns[c].maps;
 
-		for (int i = 0; maps && (i < UPCIE_SERVER_MAPS_MAX) && (n < nmaps_fit); ++i) {
+		for (uint32_t i = 0; maps && (i < srv->conns[c].nmaps) && (n < nmaps_fit); ++i) {
 			struct upcie_ipc_status_map *entry;
 
 			if (!maps[i].used) {
@@ -1785,7 +1794,7 @@ upcie_server_status_fill(struct upcie_server *srv, const struct upcie_server_con
 			client->flags |= UPCIE_IPC_CLIENT_FLAG_REDACTED;
 			memset(client->comm, 0, sizeof(client->comm));
 		}
-		for (int m = 0; conn->maps && (m < UPCIE_SERVER_MAPS_MAX); ++m) {
+		for (uint32_t m = 0; conn->maps && (m < conn->nmaps); ++m) {
 			const struct upcie_server_map *map = &conn->maps[m];
 
 			if (map->used && (map->status.kind < UPCIE_IPC_MAP_KIND_COUNT)) {
@@ -2160,7 +2169,7 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 			return -EOPNOTSUPP;
 		}
 		if (cmd.op == UPCIE_IPC_OP_HEAP_FREE) {
-			for (int i = 0; i < UPCIE_SERVER_MAPS_MAX; ++i) {
+			for (uint32_t i = 0; i < conn->nmaps; ++i) {
 				map = &conn->maps[i];
 				if (map->used && (map->status.kind == UPCIE_IPC_MAP_KIND_HEAP) &&
 				    (map->heap_offset == alloc->offset)) {
@@ -2257,7 +2266,7 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 			return -EEXIST;
 		}
 		if (srv->pin_max_nbytes) {
-			for (int i = 0; i < UPCIE_SERVER_MAPS_MAX; ++i) {
+			for (uint32_t i = 0; i < conn->nmaps; ++i) {
 				const struct upcie_server_map *m = &conn->maps[i];
 
 				if (m->used && !m->reported &&
@@ -2347,7 +2356,7 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 			return -EINVAL;
 		}
 		if (rep->removed) {
-			for (int i = 0; i < UPCIE_SERVER_MAPS_MAX; ++i) {
+			for (uint32_t i = 0; i < conn->nmaps; ++i) {
 				map = &conn->maps[i];
 				if (map->used && (map->status.kind == rep->kind) &&
 				    (map->status.iova == rep->iova) &&
