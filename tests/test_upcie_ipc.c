@@ -41,6 +41,8 @@ enum serve_mode {
 	SERVE_REFUSED = 4,
 	SERVE_OTHER_MINOR = 5,
 	SERVE_REFUSE_MINOR = 6,
+	SERVE_SHORT_VERSION = 7,     ///< A successful VERSION reply of the header alone
+	SERVE_SHORT_REGION_INFO = 8, ///< Region information whose argsz claims more than it sent
 };
 
 static int
@@ -287,6 +289,9 @@ serve(int sock, enum serve_mode mode)
 			if (mode == SERVE_LONG_DOMAIN) {
 				memset(version->domain_name, 'd', sizeof(version->domain_name));
 			}
+			if (mode == SERVE_SHORT_VERSION) {
+				version->hdr.nbytes = sizeof(version->hdr);
+			}
 			version_done = !err;
 			close_after = (err == -EPROTONOSUPPORT);
 		} else if (!version_done) {
@@ -322,6 +327,10 @@ serve(int sock, enum serve_mode mode)
 					break;
 				}
 				n = serve_region_info(ri);
+				if (mode == SERVE_SHORT_REGION_INFO) {
+					n = sizeof(*ri);
+					ri->info.cap_offset = 0;
+				}
 				reply_bar0 = (ri->info.cap_offset != 0);
 				upcie_server_reply_init(msg, &req, n);
 				break;
@@ -547,6 +556,42 @@ test_a_refused_client_learns_the_minor(void)
 	    (conn.minor != UPCIE_IPC_VERSION_MINOR + 1)) {
 		printf("# FAILED: refused by minor; err(%d) version(%u.%u)\n", err, conn.major,
 		       conn.minor);
+		return -1;
+	}
+
+	return session_end(&s);
+}
+
+/**
+ * A successful reply shorter than its operation's structure, or region
+ * information whose argsz claims more than arrived, is refused
+ */
+static int
+test_short_replies_are_refused(void)
+{
+	uint8_t buf[REGION_INFO_NBYTES] = {0};
+	struct upcie_ipc_conn conn;
+	struct session s;
+	int err, fd = -1;
+
+	session_start(&s, SERVE_SHORT_VERSION);
+	err = upcie_ipc_conn_open_sock(&conn, s.sock);
+	if (err != -EPROTO) {
+		printf("# FAILED: a VERSION reply of the header alone; err(%d)\n", err);
+		return -1;
+	}
+	if (session_end(&s)) {
+		return -1;
+	}
+
+	if (session_open(&s, &conn, SERVE_SHORT_REGION_INFO)) {
+		return -1;
+	}
+	err = upcie_ipc_conn_region_info(&conn, 0, VFIO_PCI_BAR0_REGION_INDEX, (void *)buf,
+					 sizeof(buf), &fd);
+	if ((err != -EPROTO) || (fd != -1)) {
+		printf("# FAILED: region info with argsz past what arrived; err(%d) fd(%d)\n", err,
+		       fd);
 		return -1;
 	}
 
@@ -1424,6 +1469,7 @@ main(void)
 	} tests[] = {
 		{"version_agrees_on_the_smaller_limits",
 		 test_version_agrees_on_the_smaller_limits},
+		{"short_replies_are_refused", test_short_replies_are_refused},
 		{"another_major_version_is_refused", test_another_major_version_is_refused},
 		{"another_minor_of_major_0_is_refused", test_another_minor_of_major_0_is_refused},
 		{"a_refused_client_learns_the_minor", test_a_refused_client_learns_the_minor},
