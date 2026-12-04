@@ -4112,6 +4112,114 @@ out:
 	return ret;
 }
 
+static int
+later_close(void *UPCIE_UNUSED(arg), struct upcie_server_channel *UPCIE_UNUSED(ch))
+{
+	return -EINPROGRESS;
+}
+
+static int
+later_reset(void *UPCIE_UNUSED(arg), uint32_t UPCIE_UNUSED(dev_index))
+{
+	return -EINPROGRESS;
+}
+
+/** Dispatch cmd as a step does, owing the answer when the domain gives it later */
+static int
+dispatch_owed(struct upcie_server *srv, struct upcie_server_conn *conn, struct upcie_ipc_hdr *cmd)
+{
+	int reply_fds[UPCIE_IPC_FDS_MAX];
+	uint32_t reply_nfds = 0;
+	int n;
+
+	n = upcie_server_dispatch(srv, conn, cmd, NULL, 0, reply_fds, &reply_nfds);
+	if (n == -EINPROGRESS) {
+		conn->owed = 1;
+		conn->owed_cmd = *cmd;
+	}
+	return n;
+}
+
+/**
+ * A domain that answers a reset or a channel's destroy later has the same
+ * effect as one that answers at once: a failed destroy keeps the channel, and
+ * a reset that succeeded clears the device's failure
+ */
+static int
+test_an_answer_given_later_acts_as_one_given_at_once(void)
+{
+	static struct upcie_server srv;
+	struct upcie_ipc_channel cmd = {.hdr = {.op = UPCIE_IPC_OP_CHANNEL_CREATE}};
+	struct upcie_ipc_channel destroy = {.hdr = {.op = UPCIE_IPC_OP_CHANNEL_DESTROY,
+						    .nbytes = sizeof(destroy),
+						    .flags = UPCIE_IPC_HDR_TYPE_COMMAND}};
+	struct upcie_ipc_hdr reset = {.op = UPCIE_IPC_OP_DEVICE_RESET,
+				      .nbytes = sizeof(reset),
+				      .flags = UPCIE_IPC_HDR_TYPE_COMMAND};
+	int reply_fds[UPCIE_IPC_FDS_MAX];
+	uint32_t reply_nfds = 0;
+	struct upcie_server_conn *conn;
+	int sv[2], n, ret = -1;
+
+	if (upcie_server_init(&srv) || socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) ||
+	    upcie_server_adopt(&srv, sv[0])) {
+		return -1;
+	}
+	srv.aspaces[0].kind = UPCIE_IPC_ASPACE_KIND_IOMMUFD;
+	srv.ndevs = 1;
+	srv.domain = (struct upcie_server_domain){
+		.release = early_release,
+		.reset = later_reset,
+		.sq_slot_nbytes = sizeof(struct req),
+		.cq_slot_nbytes = sizeof(struct cpl),
+		.channel_open = early_open,
+		.channel_close = later_close,
+	};
+	conn = &srv.conns[0];
+	conn->fds_max = UPCIE_IPC_FDS_MAX;
+	conn->devs = 1;
+	if (upcie_server_channel_create(&srv, conn, &cmd, sizeof(cmd), reply_fds, &reply_nfds) <
+	    0) {
+		goto out;
+	}
+	for (uint32_t i = 0; i < reply_nfds; ++i) {
+		close(reply_fds[i]);
+	}
+	destroy.channel_id = conn->channels[0]->id;
+
+	n = dispatch_owed(&srv, conn, &destroy.hdr);
+	if ((n != -EINPROGRESS) || upcie_server_done(&srv, conn, -EIO) || !conn->channels[0]) {
+		printf("# FAILED: a destroy that failed later; n(%d) channel(%p)\n", n,
+		       (void *)conn->channels[0]);
+		goto out;
+	}
+	n = dispatch_owed(&srv, conn, &destroy.hdr);
+	if ((n != -EINPROGRESS) || upcie_server_done(&srv, conn, 0) || conn->channels[0]) {
+		printf("# FAILED: a destroy that succeeded later; n(%d)\n", n);
+		goto out;
+	}
+
+	srv.devs[0].status.flags |= UPCIE_IPC_DEV_FLAG_FAILED;
+	n = dispatch_owed(&srv, conn, &reset);
+	if ((n != -EINPROGRESS) || upcie_server_done(&srv, conn, -EIO) ||
+	    !(srv.devs[0].status.flags & UPCIE_IPC_DEV_FLAG_FAILED)) {
+		printf("# FAILED: a reset that failed later; n(%d)\n", n);
+		goto out;
+	}
+	n = dispatch_owed(&srv, conn, &reset);
+	if ((n != -EINPROGRESS) || upcie_server_done(&srv, conn, 0) ||
+	    (srv.devs[0].status.flags & UPCIE_IPC_DEV_FLAG_FAILED)) {
+		printf("# FAILED: a reset that succeeded later; n(%d)\n", n);
+		goto out;
+	}
+	ret = 0;
+out:
+	upcie_server_release(&srv, conn);
+	close(sv[1]);
+	upcie_server_term(&srv);
+	return ret;
+}
+
 int
 main(void)
 {
@@ -4180,6 +4288,8 @@ main(void)
 		 test_a_delegated_client_lets_the_server_choose},
 		{"a_late_put_outlives_the_client", test_a_late_put_outlives_the_client},
 		{"a_peers_descriptors_go_to_fd_close", test_a_peers_descriptors_go_to_fd_close},
+		{"an_answer_given_later_acts_as_one_given_at_once",
+		 test_an_answer_given_later_acts_as_one_given_at_once},
 		{"a_channel_the_domain_did_not_close_stays",
 		 test_a_channel_the_domain_did_not_close_stays},
 	};
