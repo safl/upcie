@@ -48,8 +48,6 @@ enum upcie_ipc_op {
 	UPCIE_IPC_OP_CHANNEL_CREATE = 13,
 	/** Remove them again */
 	UPCIE_IPC_OP_CHANNEL_DESTROY = 14,
-	/** A ring of a channel holds entries for a consumer that asked to be woken */
-	UPCIE_IPC_OP_CHANNEL_WAKE = 15,
 };
 
 /** The longest message before VERSION */
@@ -780,8 +778,7 @@ UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_status_client, _rsvd) == 76, "upci
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_status_client, map_nbytes) == 80, "upcie_ipc_status_client.map_nbytes")
 
 /**
- * UPCIE_IPC_OP_CHANNEL_CREATE, UPCIE_IPC_OP_CHANNEL_DESTROY and
- * UPCIE_IPC_OP_CHANNEL_WAKE: a channel's rings
+ * UPCIE_IPC_OP_CHANNEL_CREATE and UPCIE_IPC_OP_CHANNEL_DESTROY: a channel's rings
  */
 struct upcie_ipc_channel {
 	/** The header */
@@ -794,7 +791,7 @@ struct upcie_ipc_channel {
 	uint32_t sq_entry_nbytes;
 	/** Reply: the length of a completion entry */
 	uint32_t cq_entry_nbytes;
-	/** Reply, and the command of DESTROY and WAKE: the server's name for the channel, from 1 */
+	/** Reply, and the command of DESTROY: the server's name for the channel, from 1 */
 	uint32_t channel_id;
 	/** Reply: UPCIE_IPC_CHANNEL_FLAG_*; zero in a command */
 	uint32_t flags;
@@ -836,11 +833,11 @@ UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_ring, head) == 0, "upcie_ipc_ring.
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_ring, flags) == 4, "upcie_ipc_ring.flags")
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_ring, tail) == 64, "upcie_ipc_ring.tail")
 
-/** In flags: the consumer waits for the producer's tail, and a UPCIE_IPC_OP_CHANNEL_WAKE */
+/** In flags: the consumer waits for the producer's tail, and a wake-up */
 #define UPCIE_IPC_RING_FLAG_NEED_WAKEUP 0x1U
 /**
  * In the submission ring's flags: the server waits for the client's head of
- * the completion ring, since every credit is held, and a UPCIE_IPC_OP_CHANNEL_WAKE
+ * the completion ring, since every credit is held, and a wake-up
  */
 #define UPCIE_IPC_RING_FLAG_NEED_CREDIT 0x2U
 
@@ -962,7 +959,6 @@ upcie_ipc_op_observable(uint32_t op)
 	case UPCIE_IPC_OP_DOMAIN:
 	case UPCIE_IPC_OP_CHANNEL_CREATE:
 	case UPCIE_IPC_OP_CHANNEL_DESTROY:
-	case UPCIE_IPC_OP_CHANNEL_WAKE:
 		return 0;
 	}
 	return 0;
@@ -1006,7 +1002,6 @@ upcie_ipc_op_cmd_nbytes(uint32_t op)
 		return sizeof(struct upcie_ipc_hdr);
 	case UPCIE_IPC_OP_CHANNEL_CREATE:
 	case UPCIE_IPC_OP_CHANNEL_DESTROY:
-	case UPCIE_IPC_OP_CHANNEL_WAKE:
 		return sizeof(struct upcie_ipc_channel);
 	}
 	return 0;

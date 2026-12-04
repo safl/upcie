@@ -182,9 +182,9 @@ on cache lines of their own and entries of a fixed size. Every entry carries a
 tag, and completions arrive in any order. This is the model of PCIe 6.x
 Unordered I/O: every request completes with its tag, and a requester that
 needs order waits for a completion. The socket stays the control path: it
-sets the rings up, passing their memory as a memfd, and carries the wake-ups
-when a ring is idle, as `UPCIE_IPC_OP_CHANNEL_WAKE`. An eventfd shared with a
-client would let the client block the server's write to it. A socket message
+sets the rings up, passing their memory as a memfd and a socket pair per
+channel, which carries the wake-ups when a ring is idle. An eventfd shared
+with a client would let the client block the server's write to it. A socket message
 per I/O does not scale. On the Ryzen 7
 7840U below, `docs/design/bench/ipc_bench.c` sent 0.87M to 0.90M 64-byte
 requests per second at one request per message, and 33M to 35M per second at

@@ -221,7 +221,10 @@ upcie_server_notify(int sock, struct upcie_ipc_hdr *msg)
 #define UPCIE_SERVER_MAPS_MAX 1024 ///< The default of upcie_server.maps_max
 #define UPCIE_SERVER_OUTBOX_NBYTES (64ULL << 20) ///< Default outbox_max_nbytes
 #define UPCIE_SERVER_OUTBOX_READ_MAX 64          ///< Default outbox_read_max
-#define UPCIE_SERVER_CHANNELS_MAX 32     ///< Channels of one client
+#define UPCIE_SERVER_CHANNELS_MAX 32     ///< Channels of one client; each holds a descriptor
+#define UPCIE_SERVER_WAKES_MAX 64        ///< Wake-ups upcie_server_channel_drain() takes at once
+/** Descriptors a channel may not take: room to accept clients and receive one message */
+#define UPCIE_SERVER_FDS_RESERVE (UPCIE_SERVER_CONNS_MAX + UPCIE_IPC_RECV_FDS_MAX + 16)
 #define UPCIE_SERVER_RING_NENTRIES 256   ///< A ring's entries when the client leaves it to the server
 #define UPCIE_SERVER_RING_NENTRIES_MAX 4096 ///< A ring's entries at most
 
@@ -283,7 +286,6 @@ struct upcie_server_conn {
 	struct upcie_server_map *maps;             ///< nmaps of them
 	uint32_t nmaps; ///< The server's maps_max when the client was admitted; 0 for an observer
 	struct upcie_server_channel *channels[UPCIE_SERVER_CHANNELS_MAX]; ///< NULL when free
-	int wakes_blocked; ///< Its socket took no more CHANNEL_WAKE notices; poll for POLLOUT
 	int kept; ///< Ended, but its channels and mappings are kept, and the slot with them
 	struct upcie_server_out *out_head; ///< The outbox, oldest first; NULL when empty
 	struct upcie_server_out *out_tail; ///< Its newest
@@ -359,9 +361,10 @@ struct upcie_server_map {
  * The base creates and frees it, and the domain takes requests and places
  * completions with upcie_server_channel_take(), upcie_server_channel_complete()
  * and upcie_server_channel_publish(), from one thread at a time, without the
- * base's lock. The fields under "the taker's" belong to that thread. The
- * server keeps its own indices there and never reads them back from the
- * channel's memory, which the client can write.
+ * base's lock; the taker waits on upcie_server_channel_wake_fd() and takes the
+ * client's wake-ups with upcie_server_channel_drain(). The fields under "the
+ * taker's" belong to that thread. The server keeps its own indices there and
+ * never reads them back from the channel's memory, which the client can write.
  */
 struct upcie_server_channel {
 	struct upcie_server *srv;
@@ -380,7 +383,8 @@ struct upcie_server_channel {
 	uint32_t sq_entry_nbytes;
 	uint32_t cq_entry_nbytes;
 	void *domain; ///< The domain's state for the channel; the base does not touch it
-	uint32_t wake_pending; ///< A CHANNEL_WAKE notice is owed; set by the taker, atomic
+	int wake_fd;   ///< The server's end of the channel's wake socket
+	int wake_peer; ///< The client's end until the reply passed it, then -1
 
 	// The taker's
 	uint32_t sq_head;      ///< Entries taken from the submission ring
@@ -580,13 +584,6 @@ struct upcie_server_domain {
 	int (*channel_close)(void *arg, struct upcie_server_channel *ch);
 
 	/**
-	 * The client posted UPCIE_IPC_OP_CHANNEL_WAKE for ch; NULL for none. It
-	 * can run between the taker's upcie_server_channel_idle() and its wait,
-	 * so the domain records it rather than only signalling the taker
-	 */
-	void (*channel_wake)(void *arg, struct upcie_server_channel *ch);
-
-	/**
 	 * Write the domain's blob of the status, nbytes of room; return its
 	 * bytes, or a negative errno
 	 */
@@ -662,6 +659,13 @@ struct upcie_server {
 	 */
 	int (*fd_close_full)(void *arg, uid_t owner);
 	void *fd_close_arg; ///< Passed to fd_close and fd_close_full
+	/**
+	 * The most descriptors fd_close holds at once, queued or closing, across
+	 * owners; 0 when fd_close is NULL. A channel is created only while the
+	 * process has room for these besides the parked ones and
+	 * UPCIE_SERVER_FDS_RESERVE
+	 */
+	uint32_t fd_close_max;
 
 	/**
 	 * Where the base finds a device's configuration space, as
@@ -715,7 +719,6 @@ struct upcie_server {
 	struct upcie_server_conn conns[UPCIE_SERVER_CONNS_MAX];
 	pthread_mutex_t lock; ///< Held by a step, and by an answer from another thread
 	int wake[2];          ///< A pipe; an answer from another thread wakes the poll with it
-	uint32_t wakes_pending; ///< A channel owes a CHANNEL_WAKE notice; atomic
 	struct {
 		int fd;
 		uid_t owner;
@@ -1325,6 +1328,12 @@ upcie_server_channel_free(struct upcie_server_channel *ch)
 	if (ch->memfd >= 0) {
 		close(ch->memfd);
 	}
+	if (ch->wake_fd >= 0) {
+		close(ch->wake_fd);
+	}
+	if (ch->wake_peer >= 0) {
+		close(ch->wake_peer);
+	}
 	free(ch);
 }
 
@@ -1739,7 +1748,7 @@ upcie_server_pollfds(struct upcie_server *srv, struct pollfd *fds, int max)
 		if (conn->sock < 0) {
 			continue;
 		}
-		if (conn->out_head || conn->wakes_blocked) {
+		if (conn->out_head) {
 			events |= POLLOUT;
 		}
 		if (!conn->owed && (conn->nout < srv->outbox_read_max) &&
@@ -1960,6 +1969,39 @@ upcie_server_device_info(struct upcie_server *srv, struct upcie_server_conn *con
 	return (int)(sizeof(msg->hdr) + need);
 }
 
+/**
+ * Whether the process has room for a channel's descriptors and still for
+ * UPCIE_SERVER_FDS_RESERVE, the descriptors the base may yet park and those
+ * fd_close may yet hold, below RLIMIT_NOFILE, so that one user's channels
+ * cannot keep the server from accepting and receiving for every other user.
+ * A server that gives channels therefore raises RLIMIT_NOFILE above the
+ * default soft limit of 1024.
+ */
+static inline int
+upcie_server_fds_room(const struct upcie_server *srv)
+{
+	const uint64_t need = UPCIE_SERVER_FDS_RESERVE + (UPCIE_SERVER_PARKED_MAX - srv->nparked) +
+			      (uint64_t)srv->fd_close_max;
+	struct rlimit rl;
+	uint64_t nopen = 0;
+	DIR *dir;
+
+	if (getrlimit(RLIMIT_NOFILE, &rl) || (rl.rlim_cur == RLIM_INFINITY)) {
+		return 1;
+	}
+	dir = opendir("/proc/self/fd");
+	if (!dir) {
+		return errno != EMFILE;
+	}
+	while (readdir(dir)) {
+		nopen += 1;
+	}
+	closedir(dir);
+	// The listing has "." and "..", and the directory's own descriptor; a
+	// channel opens three while it is created
+	return nopen + need <= rl.rlim_cur;
+}
+
 static inline int
 upcie_server_ring_nentries(uint32_t proposed, uint32_t *nentries)
 {
@@ -1997,6 +2039,10 @@ upcie_server_channel_create(struct upcie_server *srv, struct upcie_server_conn *
 	if (!dom->sq_entry_nbytes || !dom->channel_open || !dom->channel_close || !dom->release) {
 		return -ENOSYS;
 	}
+	// The reply carries the memory and the wake socket
+	if (conn->fds_max < 2) {
+		return -EMSGSIZE;
+	}
 	for (int i = 0; i < 2; ++i) {
 		if ((esz[i] < UPCIE_IPC_RING_ENTRY_NBYTES_MIN) || (esz[i] & (esz[i] - 1))) {
 			return -EINVAL;
@@ -2011,12 +2057,17 @@ upcie_server_channel_create(struct upcie_server *srv, struct upcie_server_conn *
 	if (slot < 0) {
 		return -ENOSPC;
 	}
+	if (!upcie_server_fds_room(srv)) {
+		return -EMFILE;
+	}
 
 	ch = calloc(1, sizeof(*ch));
 	if (!ch) {
 		return -ENOMEM;
 	}
 	ch->memfd = -1;
+	ch->wake_fd = -1;
+	ch->wake_peer = -1;
 	ch->srv = srv;
 	ch->conn = conn;
 	ch->dev_index = cmd->hdr.dev_index;
@@ -2055,6 +2106,17 @@ upcie_server_channel_create(struct upcie_server *srv, struct upcie_server_conn *
 		upcie_server_channel_free(ch);
 		return err;
 	}
+	{
+		int sv[2];
+
+		if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv)) {
+			err = -errno;
+			upcie_server_channel_free(ch);
+			return err;
+		}
+		ch->wake_fd = sv[0];
+		ch->wake_peer = sv[1];
+	}
 	ch->sq = ch->mem;
 	ch->sq_entries = (uint8_t *)ch->mem + sizeof(struct upcie_ipc_ring);
 	ch->cq = (void *)((uint8_t *)ch->mem + upcie_ipc_channel_cq_offset(cmd));
@@ -2071,6 +2133,7 @@ upcie_server_channel_create(struct upcie_server *srv, struct upcie_server_conn *
 		return err;
 	}
 	reply_fds[(*reply_nfds)++] = ch->memfd;
+	reply_fds[(*reply_nfds)++] = ch->wake_peer;
 
 	return (int)sizeof(*cmd) + err;
 }
@@ -2561,59 +2624,8 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 		return (int)sizeof(*msg);
 	}
 
-	case UPCIE_IPC_OP_CHANNEL_WAKE: {
-		struct upcie_ipc_channel *chan = (void *)msg;
-		struct upcie_server_channel *ch;
-
-		if (!(cmd.flags & UPCIE_IPC_HDR_FLAG_NO_REPLY)) {
-			return -EINVAL;
-		}
-		ch = upcie_server_channel_find(conn, chan->channel_id);
-		if (ch && srv->domain.channel_wake) {
-			srv->domain.channel_wake(srv->domain.arg, ch);
-		}
-		return 0;
-	}
-
 	default:
 		return -ENOSYS;
-	}
-}
-
-/**
- * Send the CHANNEL_WAKE notices a connection's channels owe, after what its
- * outbox holds and only as far as its socket takes them, so that each channel
- * has at most one notice the socket has not taken
- */
-static inline void
-upcie_server_wakes_flush(struct upcie_server_conn *conn)
-{
-	conn->wakes_blocked = 0;
-	if ((conn->sock < 0) || conn->closing || conn->out_head) {
-		return;
-	}
-	for (int i = 0; i < UPCIE_SERVER_CHANNELS_MAX; ++i) {
-		struct upcie_server_channel *ch = conn->channels[i];
-		struct upcie_ipc_channel wake = {0};
-		int err;
-
-		if (!ch || !__atomic_exchange_n(&ch->wake_pending, 0, __ATOMIC_ACQ_REL)) {
-			continue;
-		}
-		wake.hdr.op = UPCIE_IPC_OP_CHANNEL_WAKE;
-		wake.hdr.nbytes = sizeof(wake);
-		wake.hdr.dev_index = ch->dev_index;
-		wake.channel_id = ch->id;
-		err = upcie_server_notify(conn->sock, &wake.hdr);
-		if (err == -EAGAIN) {
-			__atomic_store_n(&ch->wake_pending, 1, __ATOMIC_RELEASE);
-			conn->wakes_blocked = 1;
-			return;
-		}
-		if (err) {
-			shutdown(conn->sock, SHUT_RDWR);
-			return;
-		}
 	}
 }
 
@@ -2660,7 +2672,6 @@ upcie_server_step_locked(struct upcie_server *srv, int fd, short revents)
 			if (queued && srv->domain.drained) {
 				srv->domain.drained(srv->domain.arg, conn);
 			}
-			upcie_server_wakes_flush(conn);
 		}
 	}
 	if ((revents & (POLLERR | POLLHUP | POLLNVAL)) && !(revents & POLLIN)) {
@@ -2696,7 +2707,7 @@ upcie_server_step_locked(struct upcie_server *srv, int fd, short revents)
 		n = -EPROTO;
 		close_after = 1;
 	} else if ((cmd.flags & UPCIE_IPC_HDR_FLAG_NO_REPLY) &&
-		   (((cmd.op != UPCIE_IPC_OP_DOMAIN) && (cmd.op != UPCIE_IPC_OP_CHANNEL_WAKE)) ||
+		   ((cmd.op != UPCIE_IPC_OP_DOMAIN) ||
 		    !conn->version_done || conn->observer)) {
 		upcie_server_fds_close(srv, conn->cred.uid, fds, &nfds);
 		upcie_server_release(srv, conn);
@@ -2779,6 +2790,10 @@ send:
 			close(ch->memfd);
 			ch->memfd = -1;
 		}
+		if (ch && (ch->wake_peer >= 0)) {
+			close(ch->wake_peer);
+			ch->wake_peer = -1;
+		}
 	}
 	if (err || close_after) {
 		upcie_server_release(srv, conn);
@@ -2806,13 +2821,6 @@ upcie_server_step(struct upcie_server *srv, int fd, short revents)
 		char drain[64];
 
 		while (read(srv->wake[0], drain, sizeof(drain)) > 0) {
-		}
-		if (__atomic_exchange_n(&srv->wakes_pending, 0, __ATOMIC_ACQ_REL)) {
-			pthread_mutex_lock(&srv->lock);
-			for (int i = 0; i < UPCIE_SERVER_CONNS_MAX; ++i) {
-				upcie_server_wakes_flush(&srv->conns[i]);
-			}
-			pthread_mutex_unlock(&srv->lock);
 		}
 		if (srv->nparked) {
 			pthread_mutex_lock(&srv->lock);
@@ -3112,9 +3120,9 @@ upcie_server_channel_complete(struct upcie_server_channel *ch, const void *cpl)
  * Make the completions placed since the last call visible to the client, and
  * wake it when it asked to be woken
  *
- * Takes no lock: the wake-up is marked on the channel, and the thread that
- * steps sends it, at most one per channel that the client's socket has not
- * taken.
+ * The wake-up is a message on the channel's wake socket, sent without
+ * waiting; when the client's end holds as many as it takes, a wake-up waits
+ * there already. Takes no lock.
  */
 static inline void
 upcie_server_channel_publish(struct upcie_server_channel *ch)
@@ -3124,12 +3132,53 @@ upcie_server_channel_publish(struct upcie_server_channel *ch)
 	}
 	ch->cq_published = ch->cq_tail;
 	__atomic_store_n(&ch->cq->tail, ch->cq_tail, __ATOMIC_SEQ_CST);
-	if (!(__atomic_load_n(&ch->cq->flags, __ATOMIC_SEQ_CST) & UPCIE_IPC_RING_FLAG_NEED_WAKEUP) ||
-	    __atomic_exchange_n(&ch->wake_pending, 1, __ATOMIC_ACQ_REL)) {
-		return;
+	if (__atomic_load_n(&ch->cq->flags, __ATOMIC_SEQ_CST) & UPCIE_IPC_RING_FLAG_NEED_WAKEUP) {
+		ssize_t UPCIE_UNUSED(rc) = send(ch->wake_fd, "", 1, MSG_DONTWAIT | MSG_NOSIGNAL);
 	}
-	__atomic_store_n(&ch->srv->wakes_pending, 1, __ATOMIC_RELEASE);
-	upcie_server_wake(ch->srv);
+}
+
+/**
+ * The descriptor the taker polls for POLLIN while it waits for the client
+ */
+static inline int
+upcie_server_channel_wake_fd(const struct upcie_server_channel *ch)
+{
+	return ch->wake_fd;
+}
+
+/**
+ * Take the wake-ups the client sent on the channel's wake socket
+ *
+ * Reads at most UPCIE_SERVER_WAKES_MAX of them, without waiting, so a client
+ * that keeps sending does not occupy the taker.
+ *
+ * @return The wake-ups taken, or -EPROTO when the client closed or shut its
+ *         end, or sent an empty message, which reads alike; the domain then
+ *         ends the connection with upcie_server_channel_broken()
+ */
+static inline int
+upcie_server_channel_drain(struct upcie_server_channel *ch)
+{
+	int n = 0;
+
+	while (n < UPCIE_SERVER_WAKES_MAX) {
+		char byte;
+		ssize_t rc = recv(ch->wake_fd, &byte, 1, MSG_DONTWAIT);
+
+		if (rc > 0) {
+			n += 1;
+			continue;
+		}
+		if (!rc) {
+			return -EPROTO;
+		}
+		if (errno == EINTR) {
+			continue;
+		}
+		break;
+	}
+
+	return n;
 }
 
 static inline uint32_t
@@ -3156,10 +3205,11 @@ upcie_server_channel_waits_for(const struct upcie_server_channel *ch)
  * empty, and UPCIE_IPC_RING_FLAG_NEED_CREDIT when every credit is held, and
  * looks again at what the taker depends on.
  *
- * channel_wake can run before the taker waits, so the domain records it and
- * the taker waits only while no wake-up has come since before this call.
+ * A wake-up the client sends after this call waits on the channel's wake
+ * socket, so the taker loses none by polling upcie_server_channel_wake_fd()
+ * after it.
  *
- * @return 1 when the taker can take nothing and may wait for channel_wake, 0
+ * @return 1 when the taker can take nothing and may wait for a wake-up, 0
  *         when it might take a request, and the flags are cleared again
  */
 static inline int
