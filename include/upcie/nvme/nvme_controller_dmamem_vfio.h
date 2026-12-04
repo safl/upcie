@@ -14,7 +14,7 @@
  * The submit/reap path is the existing nvme_qpair primitives; only the
  * SQ/CQ backing (and the DMA-address arithmetic) is different, so the
  * dmamem-backed admin queue reuses nvme_qpair_enqueue,
- * nvme_qpair_sqdb_update, and nvme_qpair_reap_cpl unchanged.
+ * nvme_qpair_sqdb_update, and nvme_qpair_reap_cid unchanged.
  *
  * @file nvme_controller_dmamem_vfio.h
  * @version 0.13.0
@@ -388,9 +388,11 @@ nvme_controller_close_dmamem_vfio(struct nvme_controller *ctrlr, struct nvme_dma
 /**
  * Synchronous admin-command helper for the dmamem admin queue.
  *
- * The dmamem admin queue does not carry a request pool, so submit_sync
- * cannot be used. This helper does a manual enqueue + doorbell + reap
- * with a caller-supplied CID.
+ * This helper does a manual enqueue + doorbell + reap with a
+ * caller-supplied CID. The CID must not be one that the admin queue's
+ * request pool holds for a command in flight. The completion is taken by
+ * that CID with nvme_qpair_reap_cid(), so the rules of that function
+ * apply: no other command may be in flight, except those that timed out.
  */
 static inline int
 nvme_admin_sync_dmamem(struct nvme_controller *ctrlr, struct nvme_command *cmd, uint16_t cid,
@@ -406,7 +408,7 @@ nvme_admin_sync_dmamem(struct nvme_controller *ctrlr, struct nvme_command *cmd, 
 	}
 	nvme_qpair_sqdb_update(&ctrlr->aq);
 
-	err = nvme_qpair_reap_cpl(&ctrlr->aq, ctrlr->base.admin_timeout_ms, cpl);
+	err = nvme_qpair_reap_cid(&ctrlr->aq, cid, ctrlr->base.admin_timeout_ms, cpl);
 	if (err) {
 		return err;
 	}
