@@ -238,7 +238,45 @@ struct upcie_server_conn {
 	struct upcie_server_out *out_tail; ///< Its newest
 	uint32_t nout;                     ///< Messages in it
 	uint64_t out_nbytes;               ///< Their bytes
+	/** The reason text of the command failing now; see upcie_server_error_text() */
+	char error_text[UPCIE_IPC_ERROR_TEXT_NBYTES];
 };
+
+/**
+ * Give the command a callback is failing a reason text for a person to read
+ *
+ * Called from the callback before it returns a negative errno, or before
+ * upcie_server_done() or upcie_server_send() fail a command it owed. The base
+ * sends the text with the failed reply. A text that does not fit is cut.
+ */
+static inline void
+upcie_server_error_text(struct upcie_server_conn *conn, const char *text)
+{
+	size_t n = strnlen(text, sizeof(conn->error_text) - 1);
+
+	memcpy(conn->error_text, text, n);
+	conn->error_text[n] = '\0';
+}
+
+/**
+ * Append the connection's reason text, if any, to a failed reply, and forget it
+ *
+ * @param room The bytes reply may hold, its header included
+ */
+static inline void
+upcie_server_error_text_put(struct upcie_server_conn *conn, struct upcie_ipc_hdr *reply,
+			    size_t room)
+{
+	size_t n = strnlen(conn->error_text, sizeof(conn->error_text) - 1);
+
+	if (n && (reply->flags & UPCIE_IPC_HDR_FLAG_ERROR) &&
+	    (reply->nbytes + n + 1 <= room) && (reply->nbytes + n + 1 <= conn->msg_nbytes_max)) {
+		memcpy((uint8_t *)reply + reply->nbytes, conn->error_text, n);
+		((uint8_t *)reply)[reply->nbytes + n] = '\0';
+		reply->nbytes += (uint32_t)(n + 1);
+	}
+	conn->error_text[0] = '\0';
+}
 
 /**
  * A mapping, a heap allocation or memory of the domain's, kept for a client
@@ -381,8 +419,9 @@ struct upcie_server_domain {
 	int (*release)(void *arg, struct upcie_server_conn *conn);
 
 	/**
-	 * Called for each UPCIE_IPC_OP_ATTACH the base would answer with
-	 * success, before it changes anything of the client's; arrangement is
+	 * Called for the first UPCIE_IPC_OP_ATTACH of a device by a client that
+	 * the base would answer with success, before it changes anything of the
+	 * client's; arrangement is
 	 * the one the client would have. Return 0, or a negative errno, as
 	 * -EBUSY or -EDQUOT, with which the base answers. NULL accepts every
 	 * attachment
@@ -1720,7 +1759,8 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 		if (!mediated && ((uint32_t)((srv->heap != NULL) + (srv->aspace_fd >= 0)) > conn->fds_max)) {
 			return -EMSGSIZE;
 		}
-		if (srv->domain.attach) {
+		// The domain counts each device a client attaches to once
+		if (srv->domain.attach && !(conn->devs & (1ULL << cmd.dev_index))) {
 			int err = srv->domain.attach(srv->domain.arg, conn, cmd.dev_index,
 						     mediated ? UPCIE_IPC_ARRANGEMENT_MEDIATED
 							      : UPCIE_IPC_ARRANGEMENT_DIRECT);
@@ -1950,12 +1990,22 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 				if (map->used && (map->status.kind == rep->kind) &&
 				    (map->status.iova == rep->iova) &&
 				    (map->status.nbytes == rep->nbytes) && map->reported) {
-					int err = srv->ops.dma_unmap
+					int overlaps, err;
+
+					// The client unmapped it itself, against the rules, and
+					// the range went to another mapping
+					map->used = 0;
+					overlaps = upcie_server_map_overlaps(srv, rep->iova,
+									     rep->nbytes);
+					map->used = 1;
+					if (overlaps) {
+						return -EBUSY;
+					}
+					err = srv->ops.dma_unmap
 							  ? srv->ops.dma_unmap(srv->ops.arg,
 									       rep->iova,
 									       rep->nbytes)
 							  : 0;
-
 					if (err) {
 						return err;
 					}
@@ -2141,6 +2191,7 @@ upcie_server_step_locked(struct upcie_server *srv, int fd, short revents)
 		return 0;
 	}
 	cmd = *msg;
+	conn->error_text[0] = '\0';
 
 	if ((cmd.flags & UPCIE_IPC_HDR_TYPE_MASK) != UPCIE_IPC_HDR_TYPE_COMMAND) {
 		n = -EPROTO;
@@ -2207,6 +2258,7 @@ upcie_server_step_locked(struct upcie_server *srv, int fd, short revents)
 	}
 	if (n < 0) {
 		upcie_server_reply_error(msg, &cmd, n);
+		upcie_server_error_text_put(conn, msg, sizeof(srv->buf));
 		reply_nfds = 0;
 	} else {
 		upcie_server_reply_init(msg, &cmd, (uint32_t)n);
@@ -2356,7 +2408,10 @@ upcie_server_send(struct upcie_server *srv, struct upcie_server_conn *conn,
 static inline int
 upcie_server_done(struct upcie_server *srv, struct upcie_server_conn *conn, int err)
 {
-	struct upcie_ipc_hdr reply;
+	union {
+		struct upcie_ipc_hdr hdr;
+		uint8_t buf[sizeof(struct upcie_ipc_hdr) + UPCIE_IPC_ERROR_TEXT_NBYTES];
+	} reply;
 	int rc;
 
 	rc = pthread_mutex_lock(&srv->lock);
@@ -2380,11 +2435,12 @@ upcie_server_done(struct upcie_server *srv, struct upcie_server_conn *conn, int 
 		conn->owed = 0;
 	} else {
 		if (err) {
-			upcie_server_reply_error(&reply, &conn->owed_cmd, err);
+			upcie_server_reply_error(&reply.hdr, &conn->owed_cmd, err);
+			upcie_server_error_text_put(conn, &reply.hdr, sizeof(reply));
 		} else {
-			upcie_server_reply_init(&reply, &conn->owed_cmd, sizeof(reply));
+			upcie_server_reply_init(&reply.hdr, &conn->owed_cmd, sizeof(reply.hdr));
 		}
-		rc = upcie_server_out_send(srv, conn, &reply, NULL, 0);
+		rc = upcie_server_out_send(srv, conn, &reply.hdr, NULL, 0);
 		if (rc) {
 			shutdown(conn->sock, SHUT_RDWR);
 		}
