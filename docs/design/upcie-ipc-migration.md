@@ -75,8 +75,13 @@ order of xNVMe pull requests:
    delete timed out, which fails the controller for every client. A reset of
    a failed controller no longer waits for its other clients, so HOMI needs a
    path that sets the controller up again after the reset: a new admin
-   queue, a cleared qid table, and the other clients' queues declared gone.
-   A test fails a delete and then resets.
+   queue, and the other clients' queues declared gone. The qids of clients
+   attached before the reset stay reserved until each sends
+   `NVME_IPC_OP_QPAIR_FREE` or goes, since such a client may still ring the
+   doorbells of its old qids through its mapping of BAR0. The domain declares
+   its status blob's length in `status_nbytes`, so that mappings cannot crowd
+   the controller information out of `STATUS`. A test fails a delete, resets,
+   and runs I/O from a second client across the reset.
 5. The host client over upcie_ipc, with MAP_REPORT for
    `xnvme_buf_register()`, and a fallback to `nvme_cplane` for an old
    server. Without a server, xNVMe runs the server in its own process and
@@ -92,9 +97,12 @@ order of xNVMe pull requests:
    another, and each connection takes one of the server's 64 slots. Every
    allocation and registration then becomes a request over a socket,
    serialised by the lock, where `nvme_cplane_iommu_*` is a direct call
-   today. The pull request reports xNVMe's perf-buf results, for register,
-   heap and lookup, before and after, with more than one thread, so that the
-   cost is known before it is merged.
+   today. The base keeps a client's mappings in an array of `maps_max`
+   entries, allocated per connection and searched linearly under the base's
+   lock, so the pull request names the `maps_max` xNVMe sets. It reports
+   xNVMe's perf-buf results with that `maps_max`, for register, heap and
+   lookup, before and after, with more than one thread, so that the cost is
+   known before it is merged.
 6. The GPU paths: a dma-buf mapped per controller, and queues placed in it.
    Only HIP has a CI job; served CUDA stays uncovered.
 7. `libxnvme_cplane.h` over the observer STATUS, with its signatures
