@@ -477,8 +477,12 @@ deleted before the memory under it is unmapped.
 mapping and heap allocation is a region with a handle, with or without an
 IOMMU, and a queue names its memory by handle. The domain holds the region
 under a queue with `upcie_server_region_get()` until the queue is deleted, so
-an unmap of it returns `EBUSY`, and a hold that `release` keeps, as when a
-delete fails, keeps the client's mappings in place. A domain that allocates
+an unmap of it returns `EBUSY`. When a hold outlives `release`, as when a
+delete fails, the base calls the domain's `stop`, which aborts only that client's queues
+where it can, so that the other clients keep the device. Failing that, the
+base clears Bus Master Enable and marks the device failed until a reset.
+Then it frees the client's memory; it keeps the memory only when the device
+cannot be stopped at all. A domain that allocates
 memory of its own for a client, as a GPU server allocates device memory,
 enters it with `upcie_server_region_enter()`, and the client's requests name
 it like any other region.
