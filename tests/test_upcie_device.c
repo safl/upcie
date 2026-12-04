@@ -75,6 +75,51 @@ test_a_closed_handle(void)
 	return 0;
 }
 
+/**
+ * The driver a function is bound to picks the open; the function does not
+ * exist, so an open that is reached fails in pci_func_open() with -ENOENT
+ */
+static int
+test_open_func_dispatches_by_driver(void)
+{
+	struct iommufd iommufd = {0};
+	struct vfio_group group = {0};
+	struct upcie_device dev;
+	struct pci_func func = {0};
+	char name[32] = "x";
+	struct {
+		const char *driver;
+		struct iommufd *iommufd;
+		struct vfio_group *group;
+		int want;
+	} cases[] = {
+		{"", &iommufd, &group, -ENODEV},          {"nvme", &iommufd, &group, -EBUSY},
+		{"vfio-pci", NULL, NULL, -EINVAL},        {"vfio-pci", &iommufd, NULL, -EINVAL},
+		{"vfio-pci", NULL, &group, -ENOENT},      {"vfio-pci", &iommufd, &group, -ENOENT},
+		{"uio_pci_generic", NULL, NULL, -ENOENT},
+	};
+
+	if (pci_func_driver(ABSENT_BDF, name, sizeof(name)) || name[0]) {
+		printf("# FAILED: the driver of an absent function(%s)\n", name);
+		return -1;
+	}
+	snprintf(func.bdf, sizeof(func.bdf), "%s", ABSENT_BDF);
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+		int err;
+
+		snprintf(func.driver, sizeof(func.driver), "%s", cases[i].driver);
+		err = upcie_device_open_func(&dev, &func, cases[i].iommufd, cases[i].group);
+		if ((err != cases[i].want) || dev.backend || (dev.config_fd != -1)) {
+			printf("# FAILED: driver(%s) iommufd(%d) group(%d); err(%d) want(%d)\n",
+			       cases[i].driver, !!cases[i].iommufd, !!cases[i].group, err,
+			       cases[i].want);
+			return -1;
+		}
+	}
+
+	return 0;
+}
+
 static int
 test_config_space(void)
 {
@@ -188,6 +233,7 @@ main(void)
 		int (*fn)(void);
 	} tests[] = {
 		{"a_closed_handle", test_a_closed_handle},
+		{"open_func_dispatches_by_driver", test_open_func_dispatches_by_driver},
 		{"config_space", test_config_space},
 		{"uio_is_described_as_vfio", test_uio_is_described_as_vfio},
 	};
