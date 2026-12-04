@@ -957,6 +957,99 @@ out:
 }
 
 /**
+ * Fill the status as asker reads it; return whether conns[1]'s entry and its
+ * mapping are withheld, or -1 when they are missing
+ */
+static int
+status_hidden(struct upcie_server *srv, const struct upcie_server_conn *asker)
+{
+	static uint64_t buf[UPCIE_IPC_MSG_NBYTES_MAX / 8];
+	struct upcie_ipc_hdr *msg = (void *)buf;
+	struct upcie_ipc_status *status = (void *)((uint8_t *)buf + sizeof(*msg));
+	struct upcie_ipc_status_client *client = NULL;
+	struct upcie_ipc_status_map *map = NULL;
+	int n = upcie_server_status_fill(srv, asker, msg, sizeof(buf));
+
+	for (uint16_t i = 0; (n > 0) && (i < status->nclients); ++i) {
+		struct upcie_ipc_status_client *c =
+			upcie_ipc_status_entry(status, UPCIE_IPC_STATUS_PART_CLIENT, i);
+
+		client = (c->id == srv->conns[1].id) ? c : client;
+	}
+	for (uint16_t i = 0; (n > 0) && (i < status->nmaps); ++i) {
+		struct upcie_ipc_status_map *m =
+			upcie_ipc_status_entry(status, UPCIE_IPC_STATUS_PART_MAP, i);
+
+		map = (m->client == srv->conns[1].id) ? m : map;
+	}
+	if (!client || !map) {
+		return -1;
+	}
+	if ((client->flags & UPCIE_IPC_CLIENT_FLAG_REDACTED) && !client->pid &&
+	    (client->uid == UPCIE_IPC_STATUS_UID_REDACTED) && !client->comm[0] && !map->iova) {
+		return 1;
+	}
+	if (!(client->flags & UPCIE_IPC_CLIENT_FLAG_REDACTED) && (client->pid == 77) &&
+	    (client->uid == 4243) && !strcmp(client->comm, "other") && (map->iova == 0x100000)) {
+		return 0;
+	}
+	return -1;
+}
+
+/**
+ * The status withholds a client's identity and addresses from an asker of
+ * another user, but not from root, nor from an observer the server admitted,
+ * nor from the client itself
+ */
+static int
+test_the_status_hides_other_users(void)
+{
+	static struct upcie_server srv;
+	struct upcie_server_conn *asker, *other;
+	int sv[2], sv2[2], ret = -1;
+
+	if (upcie_server_init(&srv) || socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) ||
+	    upcie_server_adopt(&srv, sv[0]) || socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv2) ||
+	    upcie_server_adopt(&srv, sv2[0])) {
+		return -1;
+	}
+	asker = &srv.conns[0];
+	other = &srv.conns[1];
+	asker->cred.uid = 4242;
+	other->cred.uid = 4243;
+	other->cred.pid = 77;
+	snprintf(other->comm, sizeof(other->comm), "other");
+	if (!upcie_server_map_add(other, UPCIE_IPC_MAP_KIND_HOST_FD, 0x100000, 4096)) {
+		goto out;
+	}
+	if (status_hidden(&srv, asker) != 1) {
+		printf("# FAILED: another user's client was shown\n");
+		goto out;
+	}
+	if (status_hidden(&srv, other) != 0) {
+		printf("# FAILED: the client's own entry was hidden\n");
+		goto out;
+	}
+	asker->sees_all = 1;
+	if (status_hidden(&srv, asker) != 0) {
+		printf("# FAILED: hidden from an admitted observer\n");
+		goto out;
+	}
+	asker->sees_all = 0;
+	asker->cred.uid = 0;
+	if (status_hidden(&srv, asker) != 0) {
+		printf("# FAILED: hidden from root\n");
+		goto out;
+	}
+	ret = 0;
+out:
+	close(sv[1]);
+	close(sv2[1]);
+	upcie_server_term(&srv);
+	return ret;
+}
+
+/**
  * A client has as many channels as a GPU device server has queues per client, 32, and the next
  * one is refused
  */
@@ -2549,6 +2642,7 @@ main(void)
 		 test_mediated_attach_gives_nothing_of_the_device},
 		{"a_direct_client_is_told_so", test_a_direct_client_is_told_so},
 		{"a_client_has_32_channels", test_a_client_has_32_channels},
+		{"the_status_hides_other_users", test_the_status_hides_other_users},
 		{"channels_need_attach_and_powers_of_two",
 		 test_channels_need_attach_and_powers_of_two},
 		{"channel_memory_is_sealed", test_channel_memory_is_sealed},

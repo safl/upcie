@@ -29,12 +29,14 @@
 #define DOMAIN_NOTICE_FIRST 'N'
 #define NOTICE_NBYTES 96
 #define DOMAIN_WRONG_MSG_ID 'W'
+#define REFUSED_TEXT "admits only the users of group nvme"
 
 enum serve_mode {
 	SERVE_CURRENT = 0,
 	SERVE_OBSERVER = 1,
 	SERVE_OTHER_VERSION = 2,
 	SERVE_LONG_DOMAIN = 3,
+	SERVE_REFUSED = 4,
 };
 
 static int
@@ -249,7 +251,12 @@ serve(int sock, enum serve_mode mode)
 		}
 		req = *msg;
 
-		if (req.op == UPCIE_IPC_OP_VERSION) {
+		if ((req.op == UPCIE_IPC_OP_VERSION) && (mode == SERVE_REFUSED)) {
+			upcie_server_version_refuse((void *)buf, SERVER_MSG_NBYTES_MAX,
+						    SERVER_FDS_MAX, -EACCES, REFUSED_TEXT,
+						    (void *)buf);
+			close_after = 1;
+		} else if (req.op == UPCIE_IPC_OP_VERSION) {
 			struct upcie_ipc_version *version = (void *)buf;
 
 			if (mode == SERVE_OTHER_VERSION) {
@@ -455,7 +462,7 @@ session_end(struct session *s)
 static int
 test_version_agrees_on_the_smaller_limits(void)
 {
-	struct upcie_ipc_conn conn;
+	struct upcie_ipc_conn conn = {0};
 	struct session s;
 
 	if (session_open(&s, &conn, SERVE_CURRENT)) {
@@ -478,7 +485,7 @@ test_version_agrees_on_the_smaller_limits(void)
 static int
 test_another_major_version_is_refused(void)
 {
-	struct upcie_ipc_conn conn;
+	struct upcie_ipc_conn conn = {0};
 	struct session s;
 	int err;
 
@@ -487,6 +494,50 @@ test_another_major_version_is_refused(void)
 	err = upcie_ipc_conn_open_sock(&conn, s.sock);
 	if ((err != -EPROTONOSUPPORT) || (conn.major != UPCIE_IPC_VERSION_MAJOR + 1)) {
 		printf("# FAILED: version to another major; err(%d) major(%u)\n", err, conn.major);
+		return -1;
+	}
+
+	return session_end(&s);
+}
+
+/**
+ * A peer the server does not admit learns why at VERSION, from the text after
+ * the version, also though the reply is longer than the version
+ */
+static int
+test_a_refused_peer_learns_why(void)
+{
+	struct upcie_ipc_conn conn = {0};
+	struct session s;
+	int err;
+
+	session_start(&s, SERVE_REFUSED);
+
+	err = upcie_ipc_conn_open_sock(&conn, s.sock);
+	if ((err != -EACCES) || strcmp(conn.error_text, REFUSED_TEXT)) {
+		printf("# FAILED: a refused peer; err(%d) text(%s)\n", err, conn.error_text);
+		return -1;
+	}
+
+	return session_end(&s);
+}
+
+/**
+ * A client that asks to be an observer refuses a server that does not make it
+ * one, since it would otherwise become a client unawares
+ */
+static int
+test_an_observer_must_be_made_one(void)
+{
+	struct upcie_ipc_conn conn = {0};
+	struct session s;
+	int err;
+
+	session_start(&s, SERVE_CURRENT);
+
+	err = upcie_ipc_conn_open_sock_as(&conn, s.sock, UPCIE_IPC_VERSION_FLAG_OBSERVER);
+	if (err != -EPROTO) {
+		printf("# FAILED: an observer made a client; err(%d)\n", err);
 		return -1;
 	}
 
@@ -524,7 +575,7 @@ test_status_lists_reported_mappings(void)
 	struct upcie_ipc_status_dev *dev;
 	struct upcie_ipc_status_client *client;
 	struct upcie_ipc_status_map *map;
-	struct upcie_ipc_conn conn;
+	struct upcie_ipc_conn conn = {0};
 	size_t status_nbytes = 0;
 	struct session s;
 	int err;
@@ -601,7 +652,7 @@ test_domain_echoes_long_messages_and_fds(void)
 	const size_t nbytes = 8000;
 	struct upcie_ipc_hdr *msg = (void *)buf;
 	int pipefd[2], fds[UPCIE_IPC_FDS_MAX];
-	struct upcie_ipc_conn conn;
+	struct upcie_ipc_conn conn = {0};
 	uint32_t nfds = 0;
 	struct session s;
 	char c = 0;
@@ -662,7 +713,7 @@ test_reply_to_another_command_is_refused(void)
 {
 	uint8_t buf[sizeof(struct upcie_ipc_hdr) + 8] = {0};
 	struct upcie_ipc_hdr *msg = (void *)buf;
-	struct upcie_ipc_conn conn;
+	struct upcie_ipc_conn conn = {0};
 	struct session s;
 	int err;
 
@@ -705,7 +756,7 @@ test_notice_arrives_before_the_reply(void)
 {
 	uint8_t buf[sizeof(struct upcie_ipc_hdr) + 8] = {0};
 	struct upcie_ipc_hdr *msg = (void *)buf;
-	struct upcie_ipc_conn conn;
+	struct upcie_ipc_conn conn = {0};
 	struct notices n = {0};
 	struct session s;
 	int err;
@@ -740,7 +791,7 @@ test_observer_reads_and_changes_nothing(void)
 		.nbytes = 4096,
 	};
 	struct upcie_ipc_status *status = NULL;
-	struct upcie_ipc_conn conn;
+	struct upcie_ipc_conn conn = {0};
 	size_t status_nbytes = 0;
 	struct session s;
 	int err;
@@ -771,7 +822,7 @@ static int
 test_device_info_and_unknown_device(void)
 {
 	struct vfio_device_info info = {0};
-	struct upcie_ipc_conn conn;
+	struct upcie_ipc_conn conn = {0};
 	struct session s;
 	int err;
 
@@ -811,7 +862,7 @@ test_region_info_grows_to_argsz(void)
 	uint8_t buf[REGION_INFO_NBYTES] = {0};
 	struct vfio_region_info *info = (void *)buf;
 	struct vfio_region_info_cap_sparse_mmap *sparse;
-	struct upcie_ipc_conn conn;
+	struct upcie_ipc_conn conn = {0};
 	struct session s;
 	struct stat st;
 	int err, fd;
@@ -864,7 +915,7 @@ test_dma_map_overlap_and_unmap_by_region(void)
 		.size = 0x200000,
 		.page_size = 4096,
 	};
-	struct upcie_ipc_conn conn;
+	struct upcie_ipc_conn conn = {0};
 	struct session s;
 	int err, memfd;
 
@@ -960,7 +1011,7 @@ test_status_of_another_version(void)
 static int
 test_unterminated_domain_name_is_refused(void)
 {
-	struct upcie_ipc_conn conn;
+	struct upcie_ipc_conn conn = {0};
 	struct session s;
 	int err;
 
@@ -980,7 +1031,7 @@ test_attach_with_unknown_values_is_refused(void)
 	const char *cases[] = {"a good reply", "an unknown aspace_kind", "an unknown iova_policy",
 			       "a bdf with no NUL", "an unknown arrangement"};
 	struct upcie_ipc_attach attach;
-	struct upcie_ipc_conn conn;
+	struct upcie_ipc_conn conn = {0};
 	struct session s;
 	int heap_fd, aspace_fd;
 
@@ -1164,6 +1215,23 @@ test_cut_messages_are_refused(void)
 	return 0;
 }
 
+/**
+ * A client trusts a server of root or of its own user, and no other
+ */
+static int
+test_a_client_trusts_root_and_itself(void)
+{
+	uid_t other = geteuid() + 1;
+
+	if (!upcie_ipc_server_trusted(0) || !upcie_ipc_server_trusted(geteuid()) ||
+	    (other && upcie_ipc_server_trusted(other))) {
+		printf("# FAILED: trust of uid 0, %u, %u\n", (unsigned)geteuid(), (unsigned)other);
+		return -1;
+	}
+
+	return 0;
+}
+
 static int
 test_info_cap_chain_is_checked(void)
 {
@@ -1217,6 +1285,8 @@ main(void)
 		{"version_agrees_on_the_smaller_limits",
 		 test_version_agrees_on_the_smaller_limits},
 		{"another_major_version_is_refused", test_another_major_version_is_refused},
+		{"a_refused_peer_learns_why", test_a_refused_peer_learns_why},
+		{"an_observer_must_be_made_one", test_an_observer_must_be_made_one},
 		{"unterminated_domain_name_is_refused", test_unterminated_domain_name_is_refused},
 		{"attach_with_unknown_values_is_refused",
 		 test_attach_with_unknown_values_is_refused},
@@ -1234,6 +1304,7 @@ main(void)
 		{"dma_map_overlap_and_unmap_by_region", test_dma_map_overlap_and_unmap_by_region},
 		{"status_of_another_version", test_status_of_another_version},
 		{"info_cap_chain_is_checked", test_info_cap_chain_is_checked},
+		{"a_client_trusts_root_and_itself", test_a_client_trusts_root_and_itself},
 	};
 	int nfailed = 0;
 

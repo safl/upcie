@@ -119,12 +119,19 @@ treat a message whose data or descriptors were cut (`MSG_TRUNC`,
 it closes every descriptor that arrived with the message, and ends the
 connection.
 
-A server MUST admit a connection by the peer's credentials (`SO_PEERCRED`)
-before it reads from it. A server SHOULD admit, by default, only peers of its
-own user id. A server refuses a peer either by closing the connection before
-it reads from it, or by answering the peer's `UPCIE_IPC_OP_VERSION` with
-`EACCES` and a reason text, as section 4 describes, and closing the
-connection after it.
+A server MUST decide whether to admit a connection, by the peer's
+credentials (`SO_PEERCRED`), before it reads from it. A server SHOULD admit,
+by default, only peers of its own user id. A server refuses a peer either by
+closing the connection without reading from it, or by reading only the peer's
+`UPCIE_IPC_OP_VERSION`, answering it with `EACCES` and a reason text, as
+section 4 describes, without waiting for the peer's socket to take the reply,
+and closing the connection.
+
+A client MUST check the server's credentials before it sends
+`UPCIE_IPC_OP_VERSION`, and refuse a server that runs as neither root nor
+the client's own user, unless it is told to trust another. The server's
+socket can sit in a directory that others can write, and the client maps
+memory the server passes it.
 
 Before `UPCIE_IPC_OP_VERSION` has been answered, a message MUST NOT be longer
 than `UPCIE_IPC_MSG_NBYTES_BASE` nor carry more than `UPCIE_IPC_FDS_BASE`
@@ -168,6 +175,8 @@ After that payload, a failed reply MAY carry a reason text for a person to
 read, terminated, of at most `UPCIE_IPC_ERROR_TEXT_NBYTES` bytes with its
 NUL. A client MUST NOT act on the text, takes the errno as the outcome, and
 MUST accept a failed reply up to that much longer than the reply it expects.
+A client that receives a text without its NUL, or a longer one, cuts it to
+`UPCIE_IPC_ERROR_TEXT_NBYTES` with its NUL, and the errno stands.
 
 A server MUST answer a connection's commands in the order it received them. It
 MAY take as long as it needs to answer one, and MUST NOT read the
@@ -199,7 +208,7 @@ Either end may close the connection in any state.
 |---|---|---|
 | Admitted | the server accepts and admits it | `UPCIE_IPC_OP_VERSION` only |
 | Client | the server answers `VERSION` without `UPCIE_IPC_VERSION_FLAG_OBSERVER` | every operation |
-| Observer | the server answers `VERSION` with `UPCIE_IPC_VERSION_FLAG_OBSERVER` | the observable operations of section 6 |
+| Observer | the server answers `VERSION` with `UPCIE_IPC_VERSION_FLAG_OBSERVER`, because it admitted the peer as one or the peer asked for it | the observable operations of section 6 |
 | Closed | either end closes it, or the server ends it | nothing |
 
 A server MUST answer any other command in the Admitted state with `EPROTO`
@@ -229,7 +238,9 @@ section 10.
 
 An observer MAY send `UPCIE_IPC_OP_VERSION`, `UPCIE_IPC_OP_DEVICE_GET_INFO`
 and `UPCIE_IPC_OP_STATUS`, the operations for which
-`upcie_ipc_op_observable()` returns 1, and no other.
+`upcie_ipc_op_observable()` returns 1, and the `UPCIE_IPC_OP_DOMAIN`
+commands its domain lets an observer send, as a subscription to the
+domain's notices, and no other. An observer posts nothing.
 
 A command MUST be at least as long as its operation's structure below, which
 `upcie_ipc_op_cmd_nbytes()` gives.
@@ -273,7 +284,14 @@ The server MUST answer with the same major version, a minor version no higher
 than the proposed one, its own limits, its IOMMU's page sizes, and the name
 and version of its domain in `domain_name`, terminated. Both ends then use the
 smaller of each limit. A failed `VERSION` is the only reply with an error that
-carries a payload, and the server MUST close the connection after sending it.
+carries a payload: the whole `struct upcie_ipc_version`, with the server's
+major and minor version and limits, and zeros elsewhere. The server MUST
+close the connection after sending it.
+
+A client that sets `UPCIE_IPC_VERSION_FLAG_OBSERVER` in `flags` asks to be an
+observer, as a status query that must not become a client. The server MUST
+then make the connection an observer and say so in the reply, and a client
+whose reply does not say so MUST close the connection.
 A client MUST check `domain_name` before it sends `UPCIE_IPC_OP_DOMAIN`.
 
 ```{literalinclude} ../../include/upcie/upcie_ipc_msg.h
@@ -284,7 +302,7 @@ A client MUST check `domain_name` before it sends `UPCIE_IPC_OP_DOMAIN`.
 
 ```{literalinclude} ../../include/upcie/upcie_ipc_msg.h
 :language: c
-:start-at: "/** The server admitted the client as an observer */"
+:start-at: "/** Command: the client asks to be an observer; reply: the connection is one */"
 :end-at: "#define UPCIE_IPC_VERSION_FLAG_OBSERVER "
 ```
 
@@ -649,6 +667,15 @@ Its own statuses:
 * `EPERM`: the client is in `UPCIE_IPC_ARRANGEMENT_MEDIATED`, whatever the
   server would withhold from it; section 11 gives the rule.
 
+A server MAY withhold from the asker what the status says about another
+client: its `pid`, `uid` and `comm`, and the `iova`, `st_dev` and `st_ino` of
+its mappings. It then gives zero for each, `UPCIE_IPC_STATUS_UID_REDACTED` for
+the `uid`, and sets `UPCIE_IPC_CLIENT_FLAG_REDACTED` in the client's `flags`.
+What a server withholds depends on who asks, by the asker's credentials and
+admission, and not on whether the asker has attached. A server SHOULD
+withhold another user's clients from an asker that is neither root nor an
+observer it admitted.
+
 ### UPCIE_IPC_OP_DOMAIN
 
 The payload, of any length up to the agreed limit, and the descriptors belong
@@ -753,7 +780,9 @@ yet waits at the server. A server MAY drop a notice that its domain defines
 as one it may drop, MAY stop reading a client while messages wait for it, and
 MAY end the connection of a client that leaves more waiting than the server
 holds. A client MUST NOT wait to send a command without reading what arrives
-meanwhile.
+meanwhile. The end of the connection arrives after the notices sent before
+it, so a client that checks between commands whether the server is still
+there takes the notices that wait first.
 
 These rules leave no state in which the client and the server wait for each
 other.

@@ -108,7 +108,7 @@ UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_hdr, dev_index) == 16, "upcie_ipc_
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_hdr, nfds) == 20, "upcie_ipc_hdr.nfds")
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_hdr, _rsvd) == 24, "upcie_ipc_hdr._rsvd")
 
-/** The server admitted the client as an observer */
+/** Command: the client asks to be an observer; reply: the connection is one */
 #define UPCIE_IPC_VERSION_FLAG_OBSERVER 0x1U
 
 /**
@@ -125,7 +125,7 @@ struct upcie_ipc_version {
 	uint32_t msg_nbytes_max;
 	/** Command and reply: the most descriptors the sender accepts */
 	uint32_t fds_max;
-	/** Reply: UPCIE_IPC_VERSION_FLAG_* */
+	/** Command and reply: UPCIE_IPC_VERSION_FLAG_* */
 	uint32_t flags;
 	/** Reply: the IOMMU page sizes, a bit per size, 0 without one */
 	uint64_t pgsizes;
@@ -726,6 +726,10 @@ UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_status_map, _rsvd) == 38, "upcie_i
 
 /** The client is an observer */
 #define UPCIE_IPC_CLIENT_FLAG_OBSERVER 0x1U
+/** The server withheld the client's pid, uid and comm, and its mappings' addresses */
+#define UPCIE_IPC_CLIENT_FLAG_REDACTED 0x2U
+/** The uid of a client whose entry the server redacted */
+#define UPCIE_IPC_STATUS_UID_REDACTED 0xffffffffU
 
 /**
  * A client connected to the server
