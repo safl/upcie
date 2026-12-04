@@ -101,8 +101,9 @@ The heap, a device's BARs, memory mapped with `UPCIE_IPC_OP_DMA_MAP` and a
 channel's memory are shared: devices, the server and other clients write them while a process
 reads them. An implementation MUST access shared memory by volatile or atomic
 accesses, or by copying it out, and MUST NOT assume that two reads of it give
-the same value. In Rust this rules out a reference, `&` or `&mut`, into
-shared memory. A server that checks what a client wrote in shared memory
+the same value. In Rust this rules out a reference, `&` or `&mut`, to a
+type in shared memory that is not atomic; a reference to an atomic type, as
+`AtomicU64::from_ptr()` returns, is how Rust makes an atomic access. A server that checks what a client wrote in shared memory
 MUST copy it out first and check the copy.
 
 ## 3. Transport
@@ -200,8 +201,12 @@ and close the connection, and so a `VERSION` in any other state. It MUST answer 
 may not send with `EPERM`.
 
 A client is attached to a device after `UPCIE_IPC_OP_ATTACH` for it
-succeeds. A server MUST answer `UPCIE_IPC_OP_DEVICE_GET_REGION_INFO` and
-`UPCIE_IPC_OP_DEVICE_RESET` with `EPERM` for a device the client is not
+succeeds. The first `UPCIE_IPC_OP_ATTACH` that succeeds gives the client its
+arrangement and the IOVA policy. A server MUST answer
+`UPCIE_IPC_OP_DMA_MAP`, `UPCIE_IPC_OP_HEAP_ALLOC` and
+`UPCIE_IPC_OP_MAP_REPORT` with `EPERM` before then, and
+`UPCIE_IPC_OP_DEVICE_GET_REGION_INFO`, `UPCIE_IPC_OP_DEVICE_RESET` and
+`UPCIE_IPC_OP_CHANNEL_CREATE` with `EPERM` for a device the client is not
 attached to.
 
 When the connection closes, the server releases what the client held, in
@@ -242,9 +247,14 @@ operation says so.
 | `EPROTO` | yes | the message is not a command, the command comes before `VERSION`, or a `VERSION` comes after it |
 | `EINVAL` | no | the command is shorter than its operation's structure |
 | `ENODEV` | no | an operation about a device names no device with `dev_index` |
-| `EPERM` | no | an observer sends an operation it may not send, or a client sends an operation that needs it attached to a device it is not attached to |
+| `EPERM` | no | an observer sends an operation it may not send, or a client sends an operation that needs it attached, as section 5 says, and is not |
 | `ENOSYS` | no | the server does not know the operation |
 | `EMSGSIZE` | no | the reply would be longer, or carry more descriptors, than agreed |
+
+A posted command that fails closes the connection, whatever its status,
+unless its domain reports the failure in a notice, as section 7 says. A server MAY answer an errno that neither this table nor the
+operation lists, as a domain's; a client MUST take it as the command's
+failure.
 
 ### UPCIE_IPC_OP_VERSION
 
@@ -413,8 +423,16 @@ refuses. Closing a connection's socket releases the descriptors of messages
 the server has not received, so the same holds for the socket of every
 connection, also one the server refuses when it accepts it. A close of a
 FUSE file can wait without bound, so a server bounds the descriptors that
-wait to be closed, and SHOULD turn off `SO_LINGER` on a socket a client sent
-before closing it.
+wait to be closed, reads no client while they are at the bound, and SHOULD
+turn off `SO_LINGER` on a socket a client sent before closing it.
+
+`fcntl()` with `F_GETFL` or `F_GET_SEALS` reaches no file system, and
+`F_GET_SEALS` succeeds on shmem and hugetlbfs memory only. This version names
+no call that tells a dma-buf from a file without reaching the file system, so
+a server learns that a descriptor is a dma-buf only from the kernel interface
+that maps it. A server that maps the memory for accesses of its own CPU MAY
+require `F_SEAL_SHRINK`, since a client that shrinks a memfd makes those
+accesses fault.
 
 ```{literalinclude} ../../include/upcie/upcie_ipc_msg.h
 :language: c
@@ -437,7 +455,8 @@ Its own statuses:
 * `EEXIST`: the range overlaps a mapping.
 * `ERANGE`: the address space does not allow the IOVA.
 * `EACCES`: the descriptor does not allow the access the flags give the
-  device.
+  device, or the server requires `F_SEAL_SHRINK` and the memory is not sealed
+  with it.
 * `ENOSPC`: the client holds as many mappings as the server gives one
   client.
 * `EDQUOT`: the client's mappings would exceed what the server lets it pin.
@@ -495,6 +514,11 @@ Its own statuses:
 * `EOPNOTSUPP`: the client asks for `UPCIE_IPC_ARRANGEMENT_MEDIATED` and the
   server does not give that arrangement, as a server without an IOMMU does
   not.
+
+The server's domain MAY refuse the attachment with an errno of its own, such
+as `EBUSY` when the device takes one client at a time, or `EDQUOT` when the
+client's user holds as much as the domain lets it. A refused
+`UPCIE_IPC_OP_ATTACH` changes nothing of the client's.
 
 Under `UPCIE_IPC_IOVA_POLICY_VA` the heap's IOVA is the server's address of
 it, and a description by base address names that address. A client that maps
@@ -703,7 +727,9 @@ command of the same connection waits for its answer; a client that waits for
 such an answer while it uses a channel uses a second connection for one of
 them. When a posted command
 fails, the domain MAY report the failure in a notice; otherwise the server
-MUST end the connection. A server MUST end the connection of a client that
+MUST end the connection. A domain whose posted command carries several
+requests defines whether the refusal of one fails the command, or is
+reported in that request's completion. A server MUST end the connection of a client that
 posts a command of another operation, or posts before `UPCIE_IPC_OP_VERSION`.
 A posted `UPCIE_IPC_OP_CHANNEL_WAKE` of the full length of
 `struct upcie_ipc_channel` never fails and is never answered; a shorter one
@@ -719,6 +745,12 @@ meanwhile.
 
 These rules leave no state in which the client and the server wait for each
 other.
+
+No order holds between the messages on the socket and the entries of a
+channel's rings. A domain that needs a notice to reach the client before a
+completion, as output a request wrote, MUST provide the order itself, as by a
+count in the completion that the client compares with the notices it has
+received.
 
 ## 8. Domains
 

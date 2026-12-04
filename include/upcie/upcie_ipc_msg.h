@@ -69,7 +69,7 @@ enum upcie_ipc_op {
 #define UPCIE_IPC_HDR_TYPE_COMMAND 0x0U
 /** The reply to the command of the same msg_id */
 #define UPCIE_IPC_HDR_TYPE_REPLY 0x1U
-/** A notice: the server's command, no reply */
+/** No reply: a notice, or a command a client posts */
 #define UPCIE_IPC_HDR_FLAG_NO_REPLY 0x10U
 /** The reply reports a failure in error */
 #define UPCIE_IPC_HDR_FLAG_ERROR 0x20U
