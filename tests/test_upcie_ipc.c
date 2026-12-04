@@ -491,7 +491,7 @@ session_end(struct session *s)
 static int
 test_version_agrees_on_the_smaller_limits(void)
 {
-	struct upcie_ipc_conn conn;
+	struct upcie_ipc_conn conn = {0};
 	struct session s;
 
 	if (session_open(&s, &conn, SERVE_CURRENT)) {
@@ -518,7 +518,7 @@ test_version_agrees_on_the_smaller_limits(void)
 static int
 test_another_minor_of_major_0_is_refused(void)
 {
-	struct upcie_ipc_conn conn;
+	struct upcie_ipc_conn conn = {0};
 	struct session s;
 	int err;
 
@@ -542,7 +542,7 @@ test_another_minor_of_major_0_is_refused(void)
 static int
 test_a_refused_client_learns_the_minor(void)
 {
-	struct upcie_ipc_conn conn;
+	struct upcie_ipc_conn conn = {0};
 	struct session s;
 	int err;
 
@@ -570,7 +570,7 @@ static int
 test_short_replies_are_refused(void)
 {
 	uint8_t buf[REGION_INFO_NBYTES] = {0};
-	struct upcie_ipc_conn conn;
+	struct upcie_ipc_conn conn = {0};
 	struct session s;
 	int err, fd = -1;
 
@@ -601,7 +601,7 @@ test_short_replies_are_refused(void)
 static int
 test_another_major_version_is_refused(void)
 {
-	struct upcie_ipc_conn conn;
+	struct upcie_ipc_conn conn = {0};
 	struct session s;
 	int err;
 
@@ -623,7 +623,7 @@ test_another_major_version_is_refused(void)
 static int
 test_a_refused_peer_learns_why(void)
 {
-	struct upcie_ipc_conn conn;
+	struct upcie_ipc_conn conn = {0};
 	struct session s;
 	int err;
 
@@ -645,7 +645,7 @@ test_a_refused_peer_learns_why(void)
 static int
 test_an_observer_must_be_made_one(void)
 {
-	struct upcie_ipc_conn conn;
+	struct upcie_ipc_conn conn = {0};
 	struct session s;
 	int err;
 
@@ -691,7 +691,7 @@ test_status_lists_reported_mappings(void)
 	struct upcie_ipc_status_dev *dev;
 	struct upcie_ipc_status_client *client;
 	struct upcie_ipc_status_map *map;
-	struct upcie_ipc_conn conn;
+	struct upcie_ipc_conn conn = {0};
 	size_t status_nbytes = 0;
 	struct session s;
 	int err;
@@ -768,7 +768,7 @@ test_domain_echoes_long_messages_and_fds(void)
 	const size_t nbytes = 8000;
 	struct upcie_ipc_hdr *msg = (void *)buf;
 	int pipefd[2], fds[UPCIE_IPC_FDS_MAX];
-	struct upcie_ipc_conn conn;
+	struct upcie_ipc_conn conn = {0};
 	uint32_t nfds = 0;
 	struct session s;
 	char c = 0;
@@ -829,7 +829,7 @@ test_reply_to_another_command_is_refused(void)
 {
 	uint8_t buf[sizeof(struct upcie_ipc_hdr) + 8] = {0};
 	struct upcie_ipc_hdr *msg = (void *)buf;
-	struct upcie_ipc_conn conn;
+	struct upcie_ipc_conn conn = {0};
 	struct session s;
 	int err;
 
@@ -859,7 +859,7 @@ test_more_descriptors_than_agreed_are_refused(void)
 	uint8_t buf[sizeof(struct upcie_ipc_hdr) + 8] = {0};
 	struct upcie_ipc_hdr *msg = (void *)buf;
 	int fds[UPCIE_IPC_FDS_MAX];
-	struct upcie_ipc_conn conn;
+	struct upcie_ipc_conn conn = {0};
 	uint32_t nfds = 0;
 	struct session s;
 	int err, before;
@@ -955,7 +955,7 @@ test_notice_arrives_before_the_reply(void)
 {
 	uint8_t buf[sizeof(struct upcie_ipc_hdr) + 8] = {0};
 	struct upcie_ipc_hdr *msg = (void *)buf;
-	struct upcie_ipc_conn conn;
+	struct upcie_ipc_conn conn = {0};
 	struct notices n = {0};
 	struct session s;
 	int err;
@@ -990,7 +990,7 @@ test_observer_reads_and_changes_nothing(void)
 		.nbytes = 4096,
 	};
 	struct upcie_ipc_status *status = NULL;
-	struct upcie_ipc_conn conn;
+	struct upcie_ipc_conn conn = {0};
 	size_t status_nbytes = 0;
 	struct session s;
 	int err;
@@ -1021,7 +1021,7 @@ static int
 test_device_info_and_unknown_device(void)
 {
 	struct vfio_device_info info = {0};
-	struct upcie_ipc_conn conn;
+	struct upcie_ipc_conn conn = {0};
 	struct session s;
 	int err;
 
@@ -1061,7 +1061,7 @@ test_region_info_grows_to_argsz(void)
 	uint8_t buf[REGION_INFO_NBYTES] = {0};
 	struct vfio_region_info *info = (void *)buf;
 	struct vfio_region_info_cap_sparse_mmap *sparse;
-	struct upcie_ipc_conn conn;
+	struct upcie_ipc_conn conn = {0};
 	struct session s;
 	struct stat st;
 	int err, fd;
@@ -1114,7 +1114,7 @@ test_dma_map_overlap_and_unmap_by_region(void)
 		.size = 0x200000,
 		.page_size = 4096,
 	};
-	struct upcie_ipc_conn conn;
+	struct upcie_ipc_conn conn = {0};
 	struct session s;
 	int err, memfd;
 
@@ -1210,7 +1210,7 @@ test_status_of_another_version(void)
 static int
 test_unterminated_domain_name_is_refused(void)
 {
-	struct upcie_ipc_conn conn;
+	struct upcie_ipc_conn conn = {0};
 	struct session s;
 	int err;
 
@@ -1230,7 +1230,7 @@ test_attach_with_unknown_values_is_refused(void)
 	const char *cases[] = {"a good reply", "an unknown aspace_kind", "an unknown iova_policy",
 			       "a bdf with no NUL", "an unknown arrangement"};
 	struct upcie_ipc_attach attach;
-	struct upcie_ipc_conn conn;
+	struct upcie_ipc_conn conn = {0};
 	struct session s;
 	int heap_fd, aspace_fd;
 
