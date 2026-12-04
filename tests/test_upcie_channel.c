@@ -3746,6 +3746,92 @@ out:
 	return ret;
 }
 
+static int g_release_err; ///< What failing_release() returns
+
+static int
+failing_release(void *UPCIE_UNUSED(arg), struct upcie_server_conn *UPCIE_UNUSED(conn))
+{
+	return g_release_err;
+}
+
+/**
+ * A release that fails, at once or later, has the base stop the client's
+ * devices before it frees the client's memory, as a held region does; when
+ * the stop fails too, the memory and the slot stay until the server ends
+ */
+static int
+test_a_failed_release_stops_the_device(void)
+{
+	static struct upcie_server srv;
+	const struct {
+		const char *name;
+		int release_err, done_err, stop_err, stops, kept;
+	} cases[] = {
+		{"a release that succeeds", 0, 0, 0, 0, 0},
+		{"a release that fails", -EIO, 0, 0, 1, 0},
+		{"a release that fails later", -EINPROGRESS, -EIO, 0, 1, 0},
+		{"a release that succeeds later", -EINPROGRESS, 0, 0, 0, 0},
+		{"a release and a stop that fail", -EIO, 0, -EIO, 1, 1},
+	};
+	struct upcie_server_conn *conn = NULL;
+	struct upcie_server_map *map;
+	int ret = -1;
+
+	if (upcie_server_init(&srv)) {
+		return -1;
+	}
+	srv.ndevs = 1;
+	srv.aspaces[0].kind = UPCIE_IPC_ASPACE_KIND_IOMMUFD;
+	srv.ops.dma_unmap = failing_dma_unmap;
+	srv.pci_sysfs = "/nonexistent/upcie-test-sysfs";
+	srv.domain = (struct upcie_server_domain){
+		.arg = &srv,
+		.release = failing_release,
+		.stop = early_stop,
+		.reset = early_reset,
+	};
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+		int sv[2];
+
+		if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) ||
+		    upcie_server_adopt(&srv, sv[0])) {
+			goto out;
+		}
+		close(sv[1]);
+		conn = NULL;
+		for (int c = 0; c < UPCIE_SERVER_CONNS_MAX; ++c) {
+			conn = (srv.conns[c].sock == sv[0]) ? &srv.conns[c] : conn;
+		}
+		conn->devs = 1;
+		map = upcie_server_map_add(conn, UPCIE_IPC_MAP_KIND_HOST_FD, 0x100000, 4096);
+		if (!map) {
+			goto out;
+		}
+		g_release_err = cases[i].release_err;
+		g_stop_err = cases[i].stop_err;
+		g_stops = 0;
+		g_failed_unmaps = 0;
+		upcie_server_release(&srv, conn);
+		if ((cases[i].release_err == -EINPROGRESS) &&
+		    upcie_server_done(&srv, conn, cases[i].done_err)) {
+			goto out;
+		}
+		upcie_server_reclaim(&srv);
+		if ((g_stops != (uint32_t)cases[i].stops) || (conn->kept != cases[i].kept) ||
+		    (g_failed_unmaps != (uint32_t)!cases[i].kept) ||
+		    (cases[i].kept && !conn->maps)) {
+			printf("# FAILED: %s; stops(%u) kept(%d) unmaps(%u)\n", cases[i].name,
+			       g_stops, conn->kept, g_failed_unmaps);
+			goto out;
+		}
+		upcie_server_dev_recovered(&srv, 0);
+	}
+	ret = 0;
+out:
+	upcie_server_term(&srv);
+	return ret;
+}
+
 /**
  * A TCP socket whose close() waits LINGER_SECONDS, as a peer can send one:
  * its send buffer is full, its peer reads nothing, and it is set to linger
@@ -4566,6 +4652,7 @@ main(void)
 		{"a_failed_version_carries_the_servers_limits",
 		 test_a_failed_version_carries_the_servers_limits},
 		{"maps_give_way_to_the_domains_blob", test_maps_give_way_to_the_domains_blob},
+		{"a_failed_release_stops_the_device", test_a_failed_release_stops_the_device},
 		{"dma_map_arguments_are_checked", test_dma_map_arguments_are_checked},
 		{"an_answer_given_later_acts_as_one_given_at_once",
 		 test_an_answer_given_later_acts_as_one_given_at_once},
