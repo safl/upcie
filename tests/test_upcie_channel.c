@@ -43,6 +43,7 @@
 #define DOMAIN_UNHOLD 'U'
 #define DOMAIN_COUNTS 'C'
 #define DOMAIN_ADMIT_DIRECT 'D'
+#define DOMAIN_IN_ORDER 'O' ///< The next channel is created with UPCIE_IPC_CHANNEL_FLAG_IN_ORDER
 #define CHANNEL_REFUSE 0xee ///< A CHANNEL_CREATE payload the test domain refuses
 
 #define OP_FILL 1  ///< The device writes pattern into the range
@@ -113,6 +114,7 @@ static struct {
 	int stop;
 	uint64_t events; ///< Changes the taker waits for, counted so that none is lost
 	int admit_direct;
+	int in_order;
 	struct counts counts;
 	struct {
 		uint64_t iova;
@@ -255,6 +257,9 @@ test_handle(void *UPCIE_UNUSED(arg), struct upcie_server_conn *UPCIE_UNUSED(conn
 	case DOMAIN_ADMIT_DIRECT:
 		g_dom.admit_direct = 1;
 		break;
+	case DOMAIN_IN_ORDER:
+		g_dom.in_order = 1;
+		break;
 	default:
 		break;
 	}
@@ -293,6 +298,10 @@ test_channel_open(void *UPCIE_UNUSED(arg), struct upcie_server_channel *ch,
 	ch->domain = t;
 	pthread_mutex_lock(&g_dom.lock);
 	g_dom.chans[g_dom.nchans++] = t;
+	if (g_dom.in_order) {
+		msg->flags |= UPCIE_IPC_CHANNEL_FLAG_IN_ORDER;
+		g_dom.in_order = 0;
+	}
 	signal_taker();
 	pthread_mutex_unlock(&g_dom.lock);
 	for (uint32_t i = 0; i < n; ++i) {
@@ -974,6 +983,58 @@ test_a_channel_carries_the_domains_payload(void)
 						 &small_nbytes, &chan);
 	if ((err != -EMSGSIZE) || (chan.fd != -1)) {
 		printf("# FAILED: a reply payload longer than the room; err(%d)\n", err);
+		goto out;
+	}
+	ret = 0;
+out:
+	client_close(&c);
+	return ret;
+}
+
+/**
+ * UPCIE_IPC_CHANNEL_FLAG_IN_ORDER reaches the client when the domain sets it
+ * in channel_open, and only then, whatever the command's flags hold
+ */
+static int
+test_a_channel_is_in_order_when_the_domain_says_so(void)
+{
+	struct upcie_ipc_channel raw = {
+		.hdr = {.op = UPCIE_IPC_OP_CHANNEL_CREATE, .nbytes = sizeof(raw)},
+		.flags = UPCIE_IPC_CHANNEL_FLAG_IN_ORDER,
+	};
+	int fds[UPCIE_IPC_FDS_MAX];
+	struct upcie_ipc_chan chan;
+	uint32_t nfds = 0;
+	struct client c;
+	int err, ret = -1;
+
+	if (client_open(&c, 1)) {
+		return -1;
+	}
+	if (c.chan.info.flags) {
+		printf("# FAILED: flags(0x%x) of a channel the domain set none for\n",
+		       c.chan.info.flags);
+		goto out;
+	}
+	if (domain_say(DOMAIN_IN_ORDER) || upcie_ipc_conn_channel_create(&c.conn, 0, 0, 0, &chan)) {
+		goto out;
+	}
+	err = upcie_ipc_conn_channel_destroy(&c.conn, &chan);
+	if (err || (chan.info.flags != UPCIE_IPC_CHANNEL_FLAG_IN_ORDER)) {
+		printf("# FAILED: flags(0x%x) of a channel the domain set in order; err(%d)\n",
+		       chan.info.flags, err);
+		goto out;
+	}
+	err = upcie_ipc_conn_request(&c.conn, &raw.hdr, sizeof(raw), NULL, 0, fds, &nfds);
+	upcie_ipc_fds_close(fds, &nfds);
+	if (err || raw.flags) {
+		printf("# FAILED: flags(0x%x) after a command that set them; err(%d)\n", raw.flags,
+		       err);
+		goto out;
+	}
+	raw.hdr.op = UPCIE_IPC_OP_CHANNEL_DESTROY;
+	raw.hdr.nbytes = sizeof(raw);
+	if (upcie_ipc_conn_request(&c.conn, &raw.hdr, sizeof(raw), NULL, 0, NULL, NULL)) {
 		goto out;
 	}
 	ret = 0;
@@ -3263,6 +3324,8 @@ main(void)
 		 test_dma_map_needs_the_device_and_its_policy},
 		{"the_status_hides_other_users", test_the_status_hides_other_users},
 		{"a_channel_carries_the_domains_payload", test_a_channel_carries_the_domains_payload},
+		{"a_channel_is_in_order_when_the_domain_says_so",
+		 test_a_channel_is_in_order_when_the_domain_says_so},
 		{"channels_need_attach_and_powers_of_two",
 		 test_channels_need_attach_and_powers_of_two},
 		{"channel_memory_is_sealed", test_channel_memory_is_sealed},

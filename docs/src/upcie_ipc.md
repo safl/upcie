@@ -733,6 +733,13 @@ channel's queue; their layout is the domain's, as for `UPCIE_IPC_OP_DOMAIN`.
 A server whose domain takes no payload answers a command with one with
 `EINVAL`. A client MUST accept a reply longer than the structure.
 
+The reply's `flags` holds what the server promises of the channel. A client
+MUST send `flags` as zero in the command, and a server MUST ignore the
+command's `flags`. A server sets `UPCIE_IPC_CHANNEL_FLAG_IN_ORDER` for a
+channel whose completions it places in the order of their requests, as
+section 11 describes, and MUST NOT set a flag that the agreed version does
+not define.
+
 The rings lie in the channel's memory as section 11 describes, and the memfd
 is at least as long as they are. A client MUST refuse a reply whose rings do
 not fit the memfd.
@@ -746,6 +753,12 @@ memfd with `F_SEAL_SHRINK` before it maps it, and SHOULD also seal it with
 :language: c
 :start-at: "struct upcie_ipc_channel {"
 :end-at: "};"
+```
+
+```{literalinclude} ../../include/upcie/upcie_ipc_msg.h
+:language: c
+:start-at: "/** In the reply's flags: the server places"
+:end-at: "#define UPCIE_IPC_CHANNEL_FLAG_IN_ORDER "
 ```
 
 Its own statuses:
@@ -1080,9 +1093,30 @@ write to it blocks.
 Every entry of a submission ring starts with `struct upcie_ipc_ring_req`, and
 every entry of a completion ring with `struct upcie_ipc_ring_cpl`; the domain
 defines the rest. The server MUST complete every request it takes exactly
-once, with the request's `tag`, and MAY complete them in any order. A client
-that needs one request done before another waits for the first one's
-completion before it places the second.
+once, with the request's `tag`.
+
+When the reply to `UPCIE_IPC_OP_CHANNEL_CREATE` does not set
+`UPCIE_IPC_CHANNEL_FLAG_IN_ORDER`, the server MAY complete the channel's
+requests in any order. A client MUST NOT assume an order then, and MUST match
+a completion to its request by `tag`. A client that needs one request done
+before another waits for the first one's completion before it places the
+second.
+
+When the reply sets `UPCIE_IPC_CHANNEL_FLAG_IN_ORDER`, the server MUST place
+the channel's completions in the completion ring in the order in which the
+client placed their requests in the submission ring. The completion that the
+completion ring counts `n` is then that of the request that the submission
+ring counts `n`, and a client MAY match completions to requests by that count
+and MAY place a request before the completions of the requests ahead of it
+have arrived. The order holds for every completion, also for one whose
+`error` is not zero. Each completion still carries the `tag` of its request.
+
+`UPCIE_IPC_CHANNEL_FLAG_IN_ORDER` orders the completions of one channel. A
+client MUST NOT take from it an order between the completions of two
+channels. A client MUST NOT take from it that the device carries out the
+requests in the order of their submission, nor that a request that failed
+keeps the requests after it from the device; the domain defines whether
+either holds.
 
 `error` is zero when the request reached the device, and `status`, which the
 domain defines, then holds the outcome, such as the device's status. Otherwise
