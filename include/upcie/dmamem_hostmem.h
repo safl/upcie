@@ -53,7 +53,7 @@ dmamem_from_hostmem_iommufd(struct dmamem *dmem, struct iommufd *iommufd,
 	}
 
 	memset(dmem, 0, sizeof(*dmem));
-	dmem->fd = -1;
+	dmem->fd = hp->fd;
 	dmem->cpu_va = hp->virt;
 	dmem->base_va = dmem->cpu_va;
 	dmem->size = hp->size;
@@ -94,7 +94,7 @@ dmamem_from_hostmem_type1(struct dmamem *dmem, struct vfio_container *container,
 	}
 
 	memset(dmem, 0, sizeof(*dmem));
-	dmem->fd = -1;
+	dmem->fd = hp->fd;
 	dmem->cpu_va = hp->virt;
 	dmem->base_va = dmem->cpu_va;
 	dmem->size = hp->size;
@@ -509,7 +509,7 @@ dmamem_from_hostmem_registry(struct dmamem *dmem, struct hostmem_hugepage *hp, i
 		return err;
 	}
 
-	dmem->fd = -1;
+	dmem->fd = hp->fd;
 	dmem->cpu_va = hp->virt;
 	dmem->base_va = dmem->cpu_va;
 	dmem->size = hp->size;
