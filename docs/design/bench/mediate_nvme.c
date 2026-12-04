@@ -55,7 +55,7 @@ struct client {
 	_Atomic int drained;
 };
 
-static struct iommufd g_iommufd;
+static struct upcie_aspace g_aspace; ///< The IOAS all controllers share
 static struct ctrlr g_ctrlrs[MAX_CTRLRS];
 static struct client g_clients[MAX_CLIENTS];
 static int g_nclients, g_qdepth;
@@ -115,38 +115,11 @@ random_slba(struct client *c, uint64_t *seed)
 	return (xorshift(seed) % (c->ctrlr->nlba / nlb)) * nlb;
 }
 
-// As nvme_open_iommufd() of the example, on the IOAS all controllers share
+// As nvme_open() of the example, in the IOAS all controllers share
 static int
 ctrlr_open(struct nvme *nvme, const char *bdf)
 {
-	int err;
-
-	nvme->backend = NVME_BACKEND_VFIO_IOMMUFD;
-	err = dmamem_from_memfd(&nvme->dmem, &g_iommufd, HEAP_NBYTES, HUGEPGSZ);
-	if (err) {
-		printf("FAILED: dmamem_from_memfd(); err(%d)\n", err);
-		return err;
-	}
-	nvme->dmem_alive = 1;
-	err = dmamem_heap_init(&nvme->heap, &nvme->dmem, 4096);
-	if (err) {
-		printf("FAILED: dmamem_heap_init(); err(%d)\n", err);
-		return err;
-	}
-	nvme->heap_alive = 1;
-	err = upcie_device_open_vfio_cdev(&nvme->ctrlr.dev, bdf, &g_iommufd);
-	if (err) {
-		printf("FAILED: upcie_device_open_vfio_cdev(%s); err(%d)\n", bdf, err);
-		return err;
-	}
-	nvme->dev_alive = 1;
-	err = nvme_controller_open_dmamem(&nvme->ctrlr, &nvme->heap);
-	if (err) {
-		printf("FAILED: nvme_controller_open_dmamem(%s); err(%d)\n", bdf, err);
-		return err;
-	}
-	nvme->ctrlr_alive = 1;
-	return 0;
+	return nvme_open(nvme, &g_aspace, bdf);
 }
 
 // The composite temperature in degrees Celsius, from the SMART / Health Information log page
@@ -540,28 +513,21 @@ sum_client_busy(void)
 }
 
 static int
-iommufd_setup(void)
+aspace_setup(void)
 {
 	int err;
 
-	err = iommufd_open(&g_iommufd);
-	if (!err) {
-		err = iommufd_ioas_alloc(&g_iommufd);
-		if (err) {
-			iommufd_close(&g_iommufd);
-		}
-	}
+	err = upcie_aspace_open(&g_aspace, UPCIE_IPC_ASPACE_KIND_IOMMUFD);
 	if (err) {
-		printf("FAILED: iommufd; err(%d)\n", err);
+		printf("FAILED: upcie_aspace_open(IOMMUFD); err(%d)\n", err);
 	}
 	return err;
 }
 
 static void
-iommufd_teardown(void)
+aspace_teardown(void)
 {
-	iommufd_destroy(&g_iommufd, g_iommufd.ioas_id);
-	iommufd_close(&g_iommufd);
+	upcie_aspace_close(&g_aspace);
 }
 
 static int
@@ -569,7 +535,7 @@ do_format(int nbdfs, char **bdfs)
 {
 	int err;
 
-	if ((nbdfs > MAX_CTRLRS) || iommufd_setup()) {
+	if ((nbdfs > MAX_CTRLRS) || aspace_setup()) {
 		return 1;
 	}
 	for (int i = 0; i < nbdfs; ++i) {
@@ -589,7 +555,7 @@ do_format(int nbdfs, char **bdfs)
 			break;
 		}
 	}
-	iommufd_teardown();
+	aspace_teardown();
 	return err ? 1 : 0;
 }
 
@@ -629,7 +595,7 @@ main(int argc, char **argv)
 		return 1;
 	}
 
-	if (iommufd_setup()) {
+	if (aspace_setup()) {
 		return 1;
 	}
 	for (int i = 0; i < nctrlrs && !err; ++i) {
@@ -768,6 +734,6 @@ main(int argc, char **argv)
 	for (int i = 0; i < nctrlrs; ++i) {
 		nvme_term(&g_ctrlrs[i].nvme);
 	}
-	iommufd_teardown();
+	aspace_teardown();
 	return (err || nerr) ? 1 : 0;
 }
