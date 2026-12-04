@@ -471,7 +471,8 @@ struct upcie_server_domain {
 	 * reply_fds are sent and not closed. For a command with
 	 * UPCIE_IPC_HDR_FLAG_NO_REPLY in msg->flags nothing is sent, and a
 	 * negative errno ends the connection; a domain that reports such a
-	 * failure in a notice returns 0
+	 * failure in a notice returns 0. A command that acts on a device names
+	 * it in msg->dev_index; check it with upcie_server_dev_check()
 	 */
 	int (*handle)(void *arg, struct upcie_server_conn *conn, struct upcie_ipc_hdr *msg,
 		      size_t buf_nbytes, int *fds, uint32_t nfds, int *reply_fds,
@@ -1995,6 +1996,34 @@ upcie_server_channel_create(struct upcie_server *srv, struct upcie_server_conn *
 	reply_fds[(*reply_nfds)++] = ch->memfd;
 
 	return (int)sizeof(*cmd) + err;
+}
+
+/**
+ * Check that a client may use the device a domain command names, as the base
+ * checks for its own operations
+ *
+ * @param srv The server
+ * @param conn The client
+ * @param dev_index The command's dev_index
+ *
+ * @return 0, or -ENODEV for a device the server does not have, -EPERM for one
+ *         the client has not attached, -EIO for one that failed
+ */
+static inline int
+upcie_server_dev_check(const struct upcie_server *srv, const struct upcie_server_conn *conn,
+		       uint32_t dev_index)
+{
+	if (dev_index >= srv->ndevs) {
+		return -ENODEV;
+	}
+	if (!(conn->devs & (1ULL << dev_index))) {
+		return -EPERM;
+	}
+	if (srv->devs[dev_index].status.flags & UPCIE_IPC_DEV_FLAG_FAILED) {
+		return -EIO;
+	}
+
+	return 0;
 }
 
 static inline struct upcie_server_channel *

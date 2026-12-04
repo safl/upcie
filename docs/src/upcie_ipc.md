@@ -266,7 +266,7 @@ operation says so.
 | `EPROTO` | yes | the message is not a command, the command comes before `VERSION`, or a `VERSION` comes after it |
 | `EINVAL` | no | the command is shorter than its operation's structure |
 | `ENODEV` | no | an operation about a device names no device with `dev_index` |
-| `EIO` | no | `DEVICE_GET_REGION_INFO`, `ATTACH`, `DMA_MAP` or `CHANNEL_CREATE` names a device marked `UPCIE_IPC_DEV_FLAG_FAILED`, as section 10 says |
+| `EIO` | no | `DEVICE_GET_REGION_INFO`, `ATTACH`, `DMA_MAP`, `CHANNEL_CREATE`, or a `DOMAIN` command that acts on a device, names a device marked `UPCIE_IPC_DEV_FLAG_FAILED`, as section 10 says |
 | `EPERM` | no | an observer sends an operation it may not send, or a client sends an operation that needs it attached, as section 5 says, and is not |
 | `ENOSYS` | no | the server does not know the operation |
 | `EMSGSIZE` | no | the reply would be longer, or carry more descriptors, than agreed |
@@ -703,6 +703,13 @@ The payload, of any length up to the agreed limit, and the descriptors belong
 to the server's domain, which defines its own operations, version and
 structures. The protocol does not read the payload. A domain's errnos are its
 own.
+
+The header's `dev_index` is the domain's to use. A domain command that acts
+on a device MUST name it in `dev_index`, and the server MUST answer it as the
+statuses of section 5 say for a device: `ENODEV` for a device the
+server does not have, `EPERM` for a device the client has not attached, and
+`EIO` for a device that failed. A domain command that acts on no device
+ignores `dev_index`.
 
 Its own statuses:
 

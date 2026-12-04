@@ -1844,6 +1844,38 @@ out:
 }
 
 /**
+ * A domain checks the device its command names as the base checks its own
+ */
+static int
+test_a_domain_checks_the_device_as_the_base_does(void)
+{
+	static struct upcie_server srv;
+	struct upcie_server_conn conn = {.devs = 0x1};
+	struct {
+		uint32_t dev_index;
+		uint32_t failed;
+		int expected;
+	} cases[] = {
+		{0, 0, 0}, {1, 0, -EPERM}, {2, 0, -ENODEV}, {0, 1, -EIO}, {UINT32_MAX, 0, -ENODEV},
+	};
+
+	srv.ndevs = 2;
+	for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+		int err;
+
+		srv.devs[0].status.flags = cases[i].failed ? UPCIE_IPC_DEV_FLAG_FAILED : 0;
+		err = upcie_server_dev_check(&srv, &conn, cases[i].dev_index);
+		if (err != cases[i].expected) {
+			printf("# FAILED: dev_index(%u) failed(%u); err(%d) expected(%d)\n",
+			       cases[i].dev_index, cases[i].failed, err, cases[i].expected);
+			return -1;
+		}
+	}
+
+	return 0;
+}
+
+/**
  * The server's maps_max bounds a client's regions, from the next client on
  */
 static int
@@ -2820,6 +2852,8 @@ main(void)
 		{"send_refuses_an_oversized_reply", test_send_refuses_an_oversized_reply},
 		{"failed_version_closes", test_failed_version_closes},
 		{"the_server_sets_the_region_limit", test_the_server_sets_the_region_limit},
+		{"a_domain_checks_the_device_as_the_base_does",
+		 test_a_domain_checks_the_device_as_the_base_does},
 		{"a_hostmem_heap_keeps_its_descriptor", test_a_hostmem_heap_keeps_its_descriptor},
 		{"short_commands_are_refused", test_short_commands_are_refused},
 		{"status_says_when_maps_are_cut", test_status_says_when_maps_are_cut},
