@@ -713,7 +713,8 @@ observer it admitted.
 The payload, of any length up to the agreed limit, and the descriptors belong
 to the server's domain, which defines its own operations, version and
 structures. The protocol does not read the payload. A domain's errnos are its
-own.
+own. A domain with more to return than the agreed limit returns it in parts,
+over several commands.
 
 The header's `dev_index` is the domain's to use. A domain command that acts
 on a device MUST name it in `dev_index`, and the server MUST answer it as the
