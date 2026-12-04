@@ -30,9 +30,9 @@
 #define SERVER_DOMAIN "upcie-chan-test 1"
 #define SERVER_HEAP_NBYTES (2 * 1024 * 1024)
 #define SERVER_PIN_MAX_NBYTES (8 * 1024 * 1024)
-#define SERVER_SQ_NENTRIES 64
-#define SERVER_CQ_NENTRIES 16
-#define SERVER_CREDITS SERVER_CQ_NENTRIES ///< A credit per entry of the completion ring
+#define SERVER_SQ_NSLOTS 64
+#define SERVER_CQ_NSLOTS 16
+#define SERVER_CREDITS SERVER_CQ_NSLOTS ///< A credit per entry of the completion ring
 #define DESCRIBED_PAGE_SIZE 12345           ///< Makes the mapper describe the mapping in the heap
 #define TAKE_MAX 16
 #define PENDING_MAX 1024
@@ -60,7 +60,16 @@ struct req {
 	uint32_t opcode;
 	uint32_t pattern;
 	struct upcie_ipc_ring_buf buf;
-	uint8_t _rsvd[24];
+	uint8_t _rsvd[16];
+};
+
+/**
+ * A request of two slots; the device takes the pattern from the second
+ */
+struct req_long {
+	struct req r;
+	uint32_t pattern;
+	uint8_t _rsvd[60];
 };
 
 struct cpl {
@@ -68,6 +77,7 @@ struct cpl {
 };
 
 UPCIE_STATIC_ASSERT(sizeof(struct req) == 64, "req")
+UPCIE_STATIC_ASSERT(sizeof(struct req_long) == 2 * sizeof(struct req), "req_long")
 UPCIE_STATIC_ASSERT(sizeof(struct cpl) == 16, "cpl")
 
 struct counts {
@@ -406,6 +416,7 @@ device_take(struct tchan *t, const struct req *r)
 {
 	struct upcie_server_conn *conn = t->ch->conn;
 	struct cpl c = {.hdr = {.tag = r->hdr.tag}};
+	uint32_t pattern = (r->hdr.nslots == 2) ? ((const struct req_long *)r)->pattern : r->pattern;
 	struct upcie_server_map *held = NULL;
 	uint32_t access = 0;
 	uint64_t iova = 0;
@@ -440,7 +451,7 @@ device_take(struct tchan *t, const struct req *r)
 		.held = held,
 		.tag = r->hdr.tag,
 		.opcode = r->opcode,
-		.pattern = r->pattern,
+		.pattern = pattern,
 		.iova = iova,
 		.nbytes = r->buf.nbytes,
 	};
@@ -536,7 +547,7 @@ static void *
 device_main(void *UPCIE_UNUSED(arg))
 {
 	struct tchan *chans[UPCIE_SERVER_CONNS_MAX * UPCIE_SERVER_CHANNELS_MAX];
-	static struct req reqs[TAKE_MAX];
+	static struct req_long reqs[TAKE_MAX];
 
 	for (;;) {
 		uint32_t nchans, work = 0;
@@ -566,12 +577,16 @@ device_main(void *UPCIE_UNUSED(arg))
 			if (!closing && !t->broken) {
 				int n = upcie_server_channel_take(t->ch, reqs, TAKE_MAX);
 
+				if (upcie_server_channel_entry_nbytes(t->ch) != sizeof(*reqs)) {
+					n = -EPROTO;
+				}
+
 				if (n < 0) {
 					t->broken = 1;
 					upcie_server_channel_broken(t->ch);
 				}
 				for (int j = 0; j < n; ++j) {
-					device_take(t, &reqs[j]);
+					device_take(t, &reqs[j].r);
 				}
 				work += (n > 0) ? (uint32_t)n : 0;
 			}
@@ -683,8 +698,9 @@ serve(void)
 		.name = SERVER_DOMAIN,
 		.handle = test_handle,
 		.release = test_release,
-		.sq_entry_nbytes = sizeof(struct req),
-		.cq_entry_nbytes = sizeof(struct cpl),
+		.sq_slot_nbytes = sizeof(struct req),
+		.cq_slot_nbytes = sizeof(struct cpl),
+		.sq_entry_slots_max = 2,
 		.channel_open = test_channel_open,
 		.channel_close = test_channel_close,
 	};
@@ -783,7 +799,7 @@ client_open(struct client *c, int with_chan)
 	if (!with_chan) {
 		return 0;
 	}
-	err = upcie_ipc_conn_channel_create(&c->conn, 0, SERVER_SQ_NENTRIES, SERVER_CQ_NENTRIES,
+	err = upcie_ipc_conn_channel_create(&c->conn, 0, SERVER_SQ_NSLOTS, SERVER_CQ_NSLOTS,
 					    &c->chan);
 	if (err) {
 		printf("# FAILED: upcie_ipc_conn_channel_create(); err(%d)\n", err);
@@ -849,7 +865,7 @@ req_make(uint64_t tag, uint32_t opcode, uint32_t pattern, uint64_t region, uint6
 	 uint64_t nbytes)
 {
 	return (struct req){
-		.hdr = {.tag = tag},
+		.hdr = {.tag = tag, .nslots = 1},
 		.opcode = opcode,
 		.pattern = pattern,
 		.buf = {.region = region, .offset = offset, .nbytes = nbytes},
@@ -1162,10 +1178,10 @@ test_channels_need_attach_and_powers_of_two(void)
 		goto out;
 	}
 	err = upcie_ipc_conn_channel_create(&c.conn, 0, 0, 0, &chan);
-	if (err || (chan.info.sq_nentries != UPCIE_SERVER_RING_NENTRIES) ||
-	    (chan.info.sq_entry_nbytes != sizeof(struct req)) ||
-	    (chan.info.cq_entry_nbytes != sizeof(struct cpl))) {
-		printf("# FAILED: default; err(%d) sq_nentries(%u)\n", err, chan.info.sq_nentries);
+	if (err || (chan.info.sq_nslots != UPCIE_SERVER_RING_NSLOTS) ||
+	    (chan.info.sq_slot_nbytes != sizeof(struct req)) ||
+	    (chan.info.cq_slot_nbytes != sizeof(struct cpl))) {
+		printf("# FAILED: default; err(%d) sq_nslots(%u)\n", err, chan.info.sq_nslots);
 		goto out;
 	}
 	err = upcie_ipc_conn_channel_destroy(&c.conn, &chan);
@@ -1669,7 +1685,7 @@ test_a_broken_ring_ends_the_connection(void)
 	if (client_open(&bad, 1)) {
 		return -1;
 	}
-	__atomic_store_n(&bad.chan.sq->tail, SERVER_SQ_NENTRIES + 1, __ATOMIC_RELEASE);
+	__atomic_store_n(&bad.chan.sq->tail, SERVER_SQ_NSLOTS + 1, __ATOMIC_RELEASE);
 	upcie_ipc_chan_wake_server(&bad.chan, UPCIE_IPC_RING_FLAG_NEED_WAKEUP);
 	if (!WAIT_FOR(recv(bad.conn.sock, &byte, 1, MSG_DONTWAIT | MSG_PEEK) == 0)) {
 		printf("# FAILED: the server kept the connection\n");
@@ -1687,6 +1703,70 @@ test_a_broken_ring_ends_the_connection(void)
 out:
 	upcie_ipc_chan_unmap(&bad.chan);
 	upcie_ipc_conn_close(&bad.conn);
+	return ret;
+}
+
+/**
+ * A request takes consecutive slots, also across the end of the ring, and one
+ * credit; a client that names more slots than the channel allows, or none,
+ * has its connection ended
+ */
+static int
+test_a_request_takes_several_slots(void)
+{
+	struct req_long lr = {0};
+	struct client c;
+	struct buf b;
+	struct cpl cpl;
+	char byte;
+	int ret = -1;
+
+	if (client_open(&c, 1) || buf_map(&c, &b, BUF_NBYTES, UPCIE_IPC_DMA_MAP_FLAG_WRITE)) {
+		return -1;
+	}
+	if (c.chan.info.sq_entry_slots_max != 2) {
+		printf("# FAILED: sq_entry_slots_max(%u)\n", c.chan.info.sq_entry_slots_max);
+		goto out;
+	}
+	// One slot short of the end, so that the long request wraps
+	for (uint32_t i = 0; i < SERVER_SQ_NSLOTS - 1; ++i) {
+		if (run_one(&c, req_make(i, OP_FILL, 1, b.region, 0, 512), &cpl) || cpl.hdr.error) {
+			goto out;
+		}
+	}
+	lr.r = req_make(1000, OP_FILL, 1, b.region, 4096, 4096);
+	lr.r.hdr.nslots = 2;
+	lr.pattern = 0x5a;
+	if ((upcie_ipc_chan_place(&c.chan, &lr, 1) != 1) || reap_n(&c, &cpl, 1) ||
+	    (cpl.hdr.tag != 1000) || cpl.hdr.error || (b.va[4096] != 0x5a) ||
+	    (b.va[8191] != 0x5a)) {
+		printf("# FAILED: a request across the ring's end; error(%u) byte(0x%x)\n",
+		       cpl.hdr.error, b.va[4096]);
+		goto out;
+	}
+	lr.r.hdr.nslots = 3;
+	if (upcie_ipc_chan_place(&c.chan, &lr, 1) != -EINVAL) {
+		printf("# FAILED: the client placed a request of 3 slots\n");
+		goto out;
+	}
+	if (buf_unmap(&c, &b)) {
+		goto out;
+	}
+
+	// Written past the client's checks, all three slots, the server ends the connection
+	memcpy(c.chan.sq_slots + (size_t)(c.chan.sq_tail & (SERVER_SQ_NSLOTS - 1)) * sizeof(struct req),
+	       &lr.r, sizeof(lr.r));
+	c.chan.sq_tail += 3;
+	__atomic_store_n(&c.chan.sq->tail, c.chan.sq_tail, __ATOMIC_SEQ_CST);
+	upcie_ipc_chan_wake_server(&c.chan, UPCIE_IPC_RING_FLAG_NEED_WAKEUP);
+	if (!WAIT_FOR(recv(c.conn.sock, &byte, 1, MSG_DONTWAIT | MSG_PEEK) == 0)) {
+		printf("# FAILED: the server took a request of 3 slots\n");
+		goto out;
+	}
+	ret = 0;
+out:
+	upcie_ipc_chan_unmap(&c.chan);
+	upcie_ipc_conn_close(&c.conn);
 	return ret;
 }
 
@@ -2768,8 +2848,8 @@ test_a_late_put_outlives_the_client(void)
 	g_failed_unmaps = 0;
 	srv.domain = (struct upcie_server_domain){
 		.release = early_release,
-		.sq_entry_nbytes = sizeof(struct req),
-		.cq_entry_nbytes = sizeof(struct cpl),
+		.sq_slot_nbytes = sizeof(struct req),
+		.cq_slot_nbytes = sizeof(struct cpl),
 		.channel_open = early_open,
 		.channel_close = early_close,
 	};
@@ -3538,8 +3618,8 @@ test_a_channel_the_domain_did_not_close_stays(void)
 	srv.aspace.kind = UPCIE_IPC_ASPACE_KIND_IOMMUFD;
 	srv.domain = (struct upcie_server_domain){
 		.release = early_release,
-		.sq_entry_nbytes = sizeof(struct req),
-		.cq_entry_nbytes = sizeof(struct cpl),
+		.sq_slot_nbytes = sizeof(struct req),
+		.cq_slot_nbytes = sizeof(struct cpl),
 		.channel_open = early_open,
 		.channel_close = failing_close,
 	};
@@ -3613,6 +3693,7 @@ main(void)
 		{"a_held_region_is_not_unmapped", test_a_held_region_is_not_unmapped},
 		{"credits_bound_what_is_taken", test_credits_bound_what_is_taken},
 		{"a_broken_ring_ends_the_connection", test_a_broken_ring_ends_the_connection},
+		{"a_request_takes_several_slots", test_a_request_takes_several_slots},
 		{"a_client_that_does_not_reap_stalls_only_itself",
 		 test_a_client_that_does_not_reap_stalls_only_itself},
 		{"wakes_go_both_ways", test_wakes_go_both_ways},

@@ -22,7 +22,7 @@ maintainer.
 | 2 | The domain decides how the heap is allocated, under one lock | HOMI (2 MiB granules, queue memory from the same heap) | `heap_alloc` and `heap_free` callbacks of the domain, called by the base under its lock; the base's allocator is the default |
 | 3 | A domain command names a device that need not exist | HOMI | A base helper the domain calls, which answers `ENODEV`, `EPERM` and `EIO` as the base does for its own operations. No wire change |
 | 4 | Address spaces other than the IOMMU's: a GPU VA per context, HOMI's IOMMU domain per controller, and no IOMMU at all (oXIO's emulated card) | oXIO, HOMI | `upcie_server_region_enter()` and each mapping take an address-space index, which the status already lists per mapping and per device, and a kind `UPCIE_IPC_ASPACE_KIND_DEVICE` for a device's own addresses. Decided: the mediated arrangement may run without an IOMMU, with a pin limit, when the server checks every address a request names |
-| 5 | Channel entries longer than one slot (oXIO's operations run to 5704 bytes) | oXIO | An entry spans consecutive slots, with its length in the entry's header |
+| 5 | Channel entries longer than one slot (oXIO's operations run to 5704 bytes) | oXIO | Done: a request takes consecutive slots, `nslots` in `struct upcie_ipc_ring_req`, up to the channel's `sq_entry_slots_max`, which the domain sets; a request holds one credit whatever its slots |
 | 6 | Channels that complete in order (oXIO's queues run in order, and clients pipeline 128 operations) | oXIO | A `CHANNEL_CREATE` flag by which the domain promises completion in order |
 | 7 | A wake that does not wait behind a pending command | oXIO | A `SOCK_SEQPACKET` socketpair per channel, one end passed in the reply to `CHANNEL_CREATE`; wake-ups in both directions are one-byte messages on it, the `CHANNEL_WAKE` operation is gone, and the server sends and reads with `MSG_DONTWAIT` on its own end, which nothing the client does to its end can block. Done: a channel no longer uses the connection after its creation. Not an eventfd, for the reason section 11 of the specification gives: a client that reads it between the server's `poll()` and `read()` would block the server |
 | 8 | `CHANNEL_DESTROY` waits without bound for the device | oXIO | The domain may abort what the device holds, and completes each aborted request with `ECANCELED` |
@@ -32,7 +32,7 @@ maintainer.
 | 12 | The name of the NVMe domain, and where its header lives | HOMI | Decided: "nvme", with `include/upcie/nvme/nvme_ipc_msg.h` in uPCIe beside the NVMe structures it embeds. It moves with the NVMe driver, under the same name, if the driver moves to xNVMe |
 | 13 | A process that drives its devices itself, without a server, as xNVMe does without HOMI, has a code path of its own | xNVMe | Decided: the process serves itself. `upcie_server_connect_local()` connects a client in the server's own process over a socket pair, whose requests step the server while they wait, so the served and the unserved case are one code path |
 
-Items 2, 3, 6, 7, 8, 9, 10, 11, 12 and 13 are done on `wip`. Items 1, 4 and 5
+Items 2, 3, 5, 6, 7, 8, 9, 10, 11, 12 and 13 are done on `wip`. Items 1 and 4
 are open.
 
 Items 5 to 8 concern channels only, which HOMI does not use, since its

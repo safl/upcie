@@ -1433,8 +1433,8 @@ struct upcie_ipc_chan {
 	uint64_t mem_nbytes;           ///< upcie_ipc_channel_nbytes() of info
 	struct upcie_ipc_ring *sq;     ///< The submission ring, written by the client
 	struct upcie_ipc_ring *cq;     ///< The completion ring, written by the server
-	uint8_t *sq_entries;
-	uint8_t *cq_entries;
+	uint8_t *sq_slots;
+	uint8_t *cq_slots;
 	uint32_t sq_tail; ///< Requests placed
 	uint32_t cq_head; ///< Completions taken
 };
@@ -1442,8 +1442,12 @@ struct upcie_ipc_chan {
 static inline int
 upcie_ipc_chan_geometry_ok(const struct upcie_ipc_channel *info, uint64_t fd_nbytes)
 {
-	uint32_t vals[] = {info->sq_nentries, info->cq_nentries, info->sq_entry_nbytes,
-			   info->cq_entry_nbytes};
+	uint32_t vals[] = {info->sq_nslots, info->cq_nslots, info->sq_slot_nbytes,
+			   info->cq_slot_nbytes};
+
+	if (!info->sq_entry_slots_max || (info->sq_entry_slots_max > info->sq_nslots)) {
+		return 0;
+	}
 
 	for (size_t i = 0; i < sizeof(vals) / sizeof(*vals); ++i) {
 		if (!vals[i] || (vals[i] & (vals[i] - 1))) {
@@ -1452,8 +1456,8 @@ upcie_ipc_chan_geometry_ok(const struct upcie_ipc_channel *info, uint64_t fd_nby
 	}
 
 	// Each product is below 2^63, so the sum cannot wrap
-	return (info->sq_entry_nbytes >= UPCIE_IPC_RING_ENTRY_NBYTES_MIN) &&
-	       (info->cq_entry_nbytes >= UPCIE_IPC_RING_ENTRY_NBYTES_MIN) &&
+	return (info->sq_slot_nbytes >= UPCIE_IPC_RING_SLOT_NBYTES_MIN) &&
+	       (info->cq_slot_nbytes >= UPCIE_IPC_RING_SLOT_NBYTES_MIN) &&
 	       (upcie_ipc_channel_nbytes(info) <= fd_nbytes);
 }
 
@@ -1485,9 +1489,9 @@ upcie_ipc_conn_channel_destroy_mapped(struct upcie_ipc_conn *conn, struct upcie_
  *
  * @param conn The connection
  * @param dev_index The device
- * @param sq_nentries Entries wanted in the submission ring, a power of two, or
+ * @param sq_nslots Slots wanted in the submission ring, a power of two, or
  *                    0 for the server's choice
- * @param cq_nentries Likewise for the completion ring
+ * @param cq_nslots Likewise for the completion ring
  * @param payload The domain's payload of the command, or NULL
  * @param payload_nbytes Its length
  * @param reply Set to the domain's payload of the reply, or NULL to drop it
@@ -1501,7 +1505,7 @@ upcie_ipc_conn_channel_destroy_mapped(struct upcie_ipc_conn *conn, struct upcie_
  */
 static inline int
 upcie_ipc_conn_channel_create_with(struct upcie_ipc_conn *conn, uint32_t dev_index,
-				   uint32_t sq_nentries, uint32_t cq_nentries, const void *payload,
+				   uint32_t sq_nslots, uint32_t cq_nslots, const void *payload,
 				   uint32_t payload_nbytes, void *reply, uint32_t *reply_nbytes,
 				   struct upcie_ipc_chan *chan)
 {
@@ -1526,8 +1530,8 @@ upcie_ipc_conn_channel_create_with(struct upcie_ipc_conn *conn, uint32_t dev_ind
 	msg->hdr.op = UPCIE_IPC_OP_CHANNEL_CREATE;
 	msg->hdr.nbytes = (uint32_t)sizeof(*msg) + payload_nbytes;
 	msg->hdr.dev_index = dev_index;
-	msg->sq_nentries = sq_nentries;
-	msg->cq_nentries = cq_nentries;
+	msg->sq_nslots = sq_nslots;
+	msg->cq_nslots = cq_nslots;
 	if (payload_nbytes) {
 		memcpy(msg + 1, payload, payload_nbytes);
 	}
@@ -1569,8 +1573,8 @@ upcie_ipc_conn_channel_create_with(struct upcie_ipc_conn *conn, uint32_t dev_ind
 	chan->wake_fd = fds[1];
 	chan->sq = chan->mem;
 	chan->cq = (void *)((uint8_t *)chan->mem + upcie_ipc_channel_cq_offset(info));
-	chan->sq_entries = (uint8_t *)chan->sq + sizeof(struct upcie_ipc_ring);
-	chan->cq_entries = (uint8_t *)chan->cq + sizeof(struct upcie_ipc_ring);
+	chan->sq_slots = (uint8_t *)chan->sq + sizeof(struct upcie_ipc_ring);
+	chan->cq_slots = (uint8_t *)chan->cq + sizeof(struct upcie_ipc_ring);
 
 	return 0;
 }
@@ -1582,9 +1586,9 @@ upcie_ipc_conn_channel_create_with(struct upcie_ipc_conn *conn, uint32_t dev_ind
  */
 static inline int
 upcie_ipc_conn_channel_create(struct upcie_ipc_conn *conn, uint32_t dev_index,
-			      uint32_t sq_nentries, uint32_t cq_nentries, struct upcie_ipc_chan *chan)
+			      uint32_t sq_nslots, uint32_t cq_nslots, struct upcie_ipc_chan *chan)
 {
-	return upcie_ipc_conn_channel_create_with(conn, dev_index, sq_nentries, cq_nentries, NULL,
+	return upcie_ipc_conn_channel_create_with(conn, dev_index, sq_nslots, cq_nslots, NULL,
 						  0, NULL, NULL, chan);
 }
 
@@ -1649,35 +1653,54 @@ upcie_ipc_chan_wake_server(struct upcie_ipc_chan *chan, uint32_t flag)
  * Place requests in a channel's submission ring
  *
  * @param chan The channel
- * @param reqs Requests, each info.sq_entry_nbytes long and starting with
- *             struct upcie_ipc_ring_req
+ * @param reqs Requests back to back, each starting with struct
+ *             upcie_ipc_ring_req and taking its nslots slots of
+ *             info.sq_slot_nbytes
  * @param n How many
  *
- * @return The requests placed, as many as the ring has room for; a failure to
- *         wake the server means the server is gone, which the connection shows
+ * @return The requests placed, as many whole ones as the ring has room for,
+ *         or -EINVAL when the first one's nslots is 0 or above
+ *         info.sq_entry_slots_max; placing stops before a later such one. A
+ *         failure to wake the server means the server is gone, which the
+ *         connection shows
  */
 static inline int
 upcie_ipc_chan_place(struct upcie_ipc_chan *chan, const void *reqs, uint32_t n)
 {
-	const uint32_t nentries = chan->info.sq_nentries, esz = chan->info.sq_entry_nbytes;
+	const uint32_t nslots = chan->info.sq_nslots, ssz = chan->info.sq_slot_nbytes;
 	uint32_t head = __atomic_load_n(&chan->sq->head, __ATOMIC_ACQUIRE);
-	uint32_t room = nentries - (chan->sq_tail - head);
+	uint32_t room = nslots - (chan->sq_tail - head), used = 0, placed;
+	const uint8_t *src = reqs;
 
-	n = (n < room) ? n : room;
-	if (!n) {
+	for (placed = 0; placed < n; ++placed) {
+		struct upcie_ipc_ring_req req;
+
+		memcpy(&req, src, sizeof(req));
+		if (!req.nslots || (req.nslots > chan->info.sq_entry_slots_max)) {
+			if (!placed) {
+				return -EINVAL;
+			}
+			break;
+		}
+		if (req.nslots > room - used) {
+			break;
+		}
+		for (uint32_t j = 0; j < req.nslots; ++j) {
+			uint32_t index = (chan->sq_tail + used + j) & (nslots - 1);
+
+			memcpy(chan->sq_slots + (size_t)index * ssz, src + (size_t)j * ssz, ssz);
+		}
+		used += req.nslots;
+		src += (size_t)req.nslots * ssz;
+	}
+	if (!used) {
 		return 0;
 	}
-	for (uint32_t i = 0; i < n; ++i) {
-		uint32_t index = (chan->sq_tail + i) & (nentries - 1);
-
-		memcpy(chan->sq_entries + (size_t)index * esz, (const uint8_t *)reqs + (size_t)i * esz,
-		       esz);
-	}
-	chan->sq_tail += n;
+	chan->sq_tail += used;
 	__atomic_store_n(&chan->sq->tail, chan->sq_tail, __ATOMIC_SEQ_CST);
 	upcie_ipc_chan_wake_server(chan, UPCIE_IPC_RING_FLAG_NEED_WAKEUP);
 
-	return (int)n;
+	return (int)placed;
 }
 
 /**
@@ -1687,7 +1710,7 @@ upcie_ipc_chan_place(struct upcie_ipc_chan *chan, const void *reqs, uint32_t n)
  * them.
  *
  * @param chan The channel
- * @param cpls Room for max completions, each info.cq_entry_nbytes long
+ * @param cpls Room for max completions, each info.cq_slot_nbytes long
  * @param max How many
  *
  * @return The completions taken
@@ -1695,7 +1718,7 @@ upcie_ipc_chan_place(struct upcie_ipc_chan *chan, const void *reqs, uint32_t n)
 static inline int
 upcie_ipc_chan_reap(struct upcie_ipc_chan *chan, void *cpls, uint32_t max)
 {
-	const uint32_t nentries = chan->info.cq_nentries, esz = chan->info.cq_entry_nbytes;
+	const uint32_t nslots = chan->info.cq_nslots, esz = chan->info.cq_slot_nbytes;
 	uint32_t tail = __atomic_load_n(&chan->cq->tail, __ATOMIC_ACQUIRE);
 	uint32_t n = tail - chan->cq_head;
 
@@ -1704,9 +1727,9 @@ upcie_ipc_chan_reap(struct upcie_ipc_chan *chan, void *cpls, uint32_t max)
 		return 0;
 	}
 	for (uint32_t i = 0; i < n; ++i) {
-		uint32_t index = (chan->cq_head + i) & (nentries - 1);
+		uint32_t index = (chan->cq_head + i) & (nslots - 1);
 
-		memcpy((uint8_t *)cpls + (size_t)i * esz, chan->cq_entries + (size_t)index * esz,
+		memcpy((uint8_t *)cpls + (size_t)i * esz, chan->cq_slots + (size_t)index * esz,
 		       esz);
 	}
 	chan->cq_head += n;
