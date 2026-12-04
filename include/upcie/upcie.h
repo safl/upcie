@@ -111,6 +111,7 @@ extern "C" {
 #include <upcie/dmamem_heap.h>
 #include <upcie/upcie_ipc_msg.h>
 #include <upcie/upcie_device.h>
+#include <upcie/upcie_aspace.h>
 #include <upcie/upcie_ipc.h>
 #include <upcie/upcie_ipc_mem.h>
 #include <upcie/upcie_server.h>
