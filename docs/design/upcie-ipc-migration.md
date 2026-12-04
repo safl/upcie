@@ -58,7 +58,14 @@ order of xNVMe pull requests:
    `nvme_cplane` today.
 4. The NVMe domain in the server: the controller's base, admin commands,
    queue pairs in the heap and in client memory, release with the stop
-   callback, the status blob, and dma-bufs through `iommu_map_pa`.
+   callback, the status blob, and dma-bufs through `iommu_map_pa`. HOMI's
+   stop returns 0 only when both deletes of the client's queues succeeded or
+   an abort was confirmed, and `UPCIE_SERVER_STOPPED` or an errno when a
+   delete timed out, which fails the controller for every client. A reset of
+   a failed controller no longer waits for its other clients, so HOMI needs a
+   path that sets the controller up again after the reset: a new admin
+   queue, a cleared qid table, and the other clients' queues declared gone.
+   A test fails a delete and then resets.
 5. The host client over upcie_ipc, with MAP_REPORT for
    `xnvme_buf_register()`, and a fallback to `nvme_cplane` for an old
    server.
