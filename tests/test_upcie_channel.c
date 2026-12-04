@@ -46,6 +46,9 @@
 #define DOMAIN_IN_ORDER 'O' ///< The next channel is created with UPCIE_IPC_CHANNEL_FLAG_IN_ORDER
 #define DOMAIN_ABORT 'A'    ///< A destroyed channel's requests are aborted, not carried out
 #define DOMAIN_NO_ABORT 'N'
+#define DOMAIN_FDS_LOW 'L'   ///< RLIMIT_NOFILE a few channels above what the server holds
+#define DOMAIN_FDS_HIGH 'R'  ///< RLIMIT_NOFILE as it was
+#define DOMAIN_FDS_PROBE 'P' ///< Open as many descriptors as the server may park and receive
 #define CHANNEL_REFUSE 0xee ///< A CHANNEL_CREATE payload the test domain refuses
 
 #define OP_FILL 1  ///< The device writes pattern into the range
@@ -69,7 +72,7 @@ UPCIE_STATIC_ASSERT(sizeof(struct cpl) == 16, "cpl")
 
 struct counts {
 	uint32_t device_ops;       ///< Requests that reached the device
-	uint32_t wakes;            ///< CHANNEL_WAKE posted by clients
+	uint32_t wakes;            ///< Wake-ups the clients sent
 	uint32_t unmap_while_held; ///< Unmaps of memory the device still held
 	uint32_t unmaps;
 	uint32_t dma_maps;     ///< Calls of the mapper
@@ -119,6 +122,7 @@ static struct {
 	int in_order;
 	int abort;
 	struct counts counts;
+	int pipe[2]; ///< Written by signal_taker(), so that the taker's poll returns
 	struct {
 		uint64_t iova;
 		uint64_t nbytes;
@@ -127,6 +131,7 @@ static struct {
 } g_dom = {
 	.lock = PTHREAD_MUTEX_INITIALIZER,
 	.cond = PTHREAD_COND_INITIALIZER,
+	.pipe = {-1, -1},
 };
 
 static struct upcie_server g_srv;
@@ -139,6 +144,8 @@ static char g_path[108];
 static void
 signal_taker(void)
 {
+	ssize_t UPCIE_UNUSED(rc) = write(g_dom.pipe[1], "", 1);
+
 	g_dom.events += 1;
 	pthread_cond_signal(&g_dom.cond);
 }
@@ -263,6 +270,46 @@ test_handle(void *UPCIE_UNUSED(arg), struct upcie_server_conn *UPCIE_UNUSED(conn
 	case DOMAIN_IN_ORDER:
 		g_dom.in_order = 1;
 		break;
+	case DOMAIN_FDS_LOW:
+	case DOMAIN_FDS_HIGH: {
+		static struct rlimit was;
+		struct rlimit rl;
+		DIR *dir = opendir("/proc/self/fd");
+		rlim_t nopen = 0;
+
+		if (dm->what == DOMAIN_FDS_HIGH) {
+			setrlimit(RLIMIT_NOFILE, &was);
+			break;
+		}
+		while (dir && readdir(dir)) {
+			nopen += 1;
+		}
+		if (dir) {
+			closedir(dir);
+		}
+		getrlimit(RLIMIT_NOFILE, &was);
+		rl = was;
+		rl.rlim_cur = nopen + UPCIE_SERVER_FDS_RESERVE + UPCIE_SERVER_PARKED_MAX + 4;
+		setrlimit(RLIMIT_NOFILE, &rl);
+		break;
+	}
+	case DOMAIN_FDS_PROBE: {
+		static int fds[UPCIE_SERVER_PARKED_MAX + UPCIE_SERVER_CONNS_MAX + UPCIE_IPC_RECV_FDS_MAX];
+		int n = 0, err = 0;
+
+		for (; n < (int)(sizeof(fds) / sizeof(*fds)); ++n) {
+			fds[n] = fcntl(0, F_DUPFD_CLOEXEC, 0);
+			if (fds[n] < 0) {
+				err = -EMFILE;
+				break;
+			}
+		}
+		while (n-- > 0) {
+			close(fds[n]);
+		}
+		pthread_mutex_unlock(&g_dom.lock);
+		return err ? err : (int)msg->nbytes;
+	}
 	case DOMAIN_ABORT:
 	case DOMAIN_NO_ABORT:
 		g_dom.abort = (dm->what == DOMAIN_ABORT);
@@ -330,15 +377,6 @@ test_channel_close(void *UPCIE_UNUSED(arg), struct upcie_server_channel *ch)
 	pthread_mutex_unlock(&g_dom.lock);
 
 	return -EINPROGRESS;
-}
-
-static void
-test_channel_wake(void *UPCIE_UNUSED(arg), struct upcie_server_channel *UPCIE_UNUSED(ch))
-{
-	pthread_mutex_lock(&g_dom.lock);
-	g_dom.counts.wakes += 1;
-	signal_taker();
-	pthread_mutex_unlock(&g_dom.lock);
 }
 
 static int
@@ -560,15 +598,38 @@ device_main(void *UPCIE_UNUSED(arg))
 				idle &= chans[i]->broken || upcie_server_channel_idle(chans[i]->ch);
 			}
 			if (idle) {
-				struct timespec ts;
+				static struct pollfd pfds[UPCIE_SERVER_CONNS_MAX * UPCIE_SERVER_CHANNELS_MAX + 1];
+				char drain[64];
+				nfds_t npfds = 0;
+				uint64_t now;
 
-				clock_gettime(CLOCK_REALTIME, &ts);
-				// Long, so that a wake-up the protocol loses shows as a stall
-				ts.tv_sec += 1;
-				pthread_mutex_lock(&g_dom.lock);
-				while ((g_dom.events == events) &&
-				       !pthread_cond_timedwait(&g_dom.cond, &g_dom.lock, &ts)) {
+				pfds[npfds++] = (struct pollfd){.fd = g_dom.pipe[0], .events = POLLIN};
+				for (uint32_t i = 0; i < nchans; ++i) {
+					if (!chans[i]->broken) {
+						pfds[npfds++] = (struct pollfd){
+							.fd = upcie_server_channel_wake_fd(chans[i]->ch),
+							.events = POLLIN};
+					}
 				}
+				pthread_mutex_lock(&g_dom.lock);
+				now = g_dom.events;
+				pthread_mutex_unlock(&g_dom.lock);
+				// Long, so that a wake-up the protocol loses shows as a stall
+				if (now == events) {
+					poll(pfds, npfds, 1000);
+				}
+				while (read(g_dom.pipe[0], drain, sizeof(drain)) > 0) {
+				}
+			}
+			for (uint32_t i = 0; i < nchans; ++i) {
+				int n = chans[i]->broken ? 0 : upcie_server_channel_drain(chans[i]->ch);
+
+				if (n < 0) {
+					chans[i]->broken = 1;
+					upcie_server_channel_broken(chans[i]->ch);
+				}
+				pthread_mutex_lock(&g_dom.lock);
+				g_dom.counts.wakes += (n > 0) ? (uint32_t)n : 0;
 				pthread_mutex_unlock(&g_dom.lock);
 			}
 			for (uint32_t i = 0; i < nchans; ++i) {
@@ -589,7 +650,8 @@ serve(void)
 	size_t desc_offset = 0;
 	pthread_t device;
 
-	if (upcie_server_init(srv) || pthread_create(&device, NULL, device_main, NULL)) {
+	if (upcie_server_init(srv) || pipe2(g_dom.pipe, O_NONBLOCK | O_CLOEXEC) ||
+	    pthread_create(&device, NULL, device_main, NULL)) {
 		_exit(2);
 	}
 	if (dmamem_from_memfd(&dmem, NULL, SERVER_HEAP_NBYTES, 4096) ||
@@ -625,7 +687,6 @@ serve(void)
 		.cq_entry_nbytes = sizeof(struct cpl),
 		.channel_open = test_channel_open,
 		.channel_close = test_channel_close,
-		.channel_wake = test_channel_wake,
 	};
 	srv->admit = test_admit;
 
@@ -666,7 +727,6 @@ struct client {
 	struct upcie_ipc_conn conn;
 	struct upcie_ipc_attach attach;
 	struct upcie_ipc_chan chan;
-	uint32_t wakes; ///< CHANNEL_WAKE notices received
 };
 
 
@@ -680,14 +740,6 @@ struct buf {
 	uint64_t iova; ///< The server's choice, which a mediated client needs only to unmap
 	uint64_t region;
 };
-
-static void
-client_notice(void *arg, const struct upcie_ipc_hdr *msg)
-{
-	struct client *c = arg;
-
-	c->wakes += (msg->op == UPCIE_IPC_OP_CHANNEL_WAKE);
-}
 
 static int
 domain_send(struct upcie_ipc_conn *conn, uint8_t what, struct counts *counts)
@@ -717,8 +769,6 @@ client_open(struct client *c, int with_chan)
 		printf("# FAILED: upcie_ipc_conn_open(); err(%d)\n", err);
 		return err;
 	}
-	c->conn.notice = client_notice;
-	c->conn.notice_arg = c;
 	err = upcie_ipc_conn_attach(&c->conn, 0, &c->attach, &heap_fd, &aspace_fd);
 	if (heap_fd >= 0) {
 		close(heap_fd);
@@ -831,14 +881,14 @@ reap_n(struct client *c, struct cpl *cpls, uint32_t n)
 	uint32_t got = 0;
 
 	while (got < n) {
-		int rc = upcie_ipc_chan_reap(&c->conn, &c->chan, cpls + got, n - got);
+		int rc = upcie_ipc_chan_reap(&c->chan, cpls + got, n - got);
 
 		if (rc < 0) {
 			printf("# FAILED: upcie_ipc_chan_reap(); err(%d)\n", rc);
 			return rc;
 		}
 		got += (uint32_t)rc;
-		if ((got < n) && upcie_ipc_chan_wait(&c->conn, &c->chan, 1000)) {
+		if ((got < n) && upcie_ipc_chan_wait(&c->chan, 1000)) {
 			printf("# FAILED: %u of %u completions\n", got, n);
 			return -ETIMEDOUT;
 		}
@@ -853,7 +903,7 @@ reap_n(struct client *c, struct cpl *cpls, uint32_t n)
 static int
 run_one(struct client *c, struct req r, struct cpl *out)
 {
-	int rc = upcie_ipc_chan_place(&c->conn, &c->chan, &r, 1);
+	int rc = upcie_ipc_chan_place(&c->chan, &r, 1);
 
 	if (rc != 1) {
 		printf("# FAILED: upcie_ipc_chan_place(); rc(%d)\n", rc);
@@ -1015,6 +1065,12 @@ test_a_channel_carries_the_domains_payload(void)
 		printf("# FAILED: a reply payload longer than the room; err(%d)\n", err);
 		goto out;
 	}
+	// The refused channel was destroyed before its wake socket closed
+	usleep(100 * 1000);
+	if (domain_send(&c.conn, DOMAIN_COUNTS, NULL)) {
+		printf("# FAILED: the connection after a refused reply\n");
+		goto out;
+	}
 	ret = 0;
 out:
 	client_close(&c);
@@ -1046,7 +1102,12 @@ test_a_channel_is_in_order_when_the_domain_says_so(void)
 		       c.chan.info.flags);
 		goto out;
 	}
-	if (domain_say(DOMAIN_IN_ORDER) || upcie_ipc_conn_channel_create(&c.conn, 0, 0, 0, &chan)) {
+	if (domain_say(DOMAIN_IN_ORDER)) {
+		goto out;
+	}
+	err = upcie_ipc_conn_channel_create(&c.conn, 0, 0, 0, &chan);
+	if (err) {
+		printf("# FAILED: a second channel; err(%d)\n", err);
 		goto out;
 	}
 	err = upcie_ipc_conn_channel_destroy(&c.conn, &chan);
@@ -1056,7 +1117,6 @@ test_a_channel_is_in_order_when_the_domain_says_so(void)
 		goto out;
 	}
 	err = upcie_ipc_conn_request(&c.conn, &raw.hdr, sizeof(raw), NULL, 0, fds, &nfds);
-	upcie_ipc_fds_close(fds, &nfds);
 	if (err || raw.flags) {
 		printf("# FAILED: flags(0x%x) after a command that set them; err(%d)\n", raw.flags,
 		       err);
@@ -1064,11 +1124,14 @@ test_a_channel_is_in_order_when_the_domain_says_so(void)
 	}
 	raw.hdr.op = UPCIE_IPC_OP_CHANNEL_DESTROY;
 	raw.hdr.nbytes = sizeof(raw);
-	if (upcie_ipc_conn_request(&c.conn, &raw.hdr, sizeof(raw), NULL, 0, NULL, NULL)) {
+	err = upcie_ipc_conn_request(&c.conn, &raw.hdr, sizeof(raw), NULL, 0, NULL, NULL);
+	if (err) {
+		printf("# FAILED: destroy of the raw channel; err(%d)\n", err);
 		goto out;
 	}
 	ret = 0;
 out:
+	upcie_ipc_fds_close(fds, &nfds);
 	client_close(&c);
 	return ret;
 }
@@ -1251,6 +1314,52 @@ out:
 	return ret;
 }
 
+/**
+ * Channels stop at a reserve below the server's descriptor limit, which leaves
+ * the server room to accept another client and take its memory
+ */
+static int
+test_channels_leave_descriptors_for_others(void)
+{
+	static struct upcie_ipc_chan chans[UPCIE_SERVER_CHANNELS_MAX];
+	struct client c, other;
+	struct buf b;
+	int err = 0, n = 0, ret = -1;
+
+	if (client_open(&c, 0) || domain_send(&c.conn, DOMAIN_FDS_LOW, NULL)) {
+		return -1;
+	}
+	for (; n < UPCIE_SERVER_CHANNELS_MAX; ++n) {
+		err = upcie_ipc_conn_channel_create(&c.conn, 0, 0, 0, &chans[n]);
+		if (err) {
+			break;
+		}
+	}
+	if ((err != -EMFILE) || !n) {
+		printf("# FAILED: %d channels under a low limit; err(%d)\n", n, err);
+		goto out;
+	}
+	// Room for every descriptor the base may park, and a client's message besides
+	if (domain_send(&c.conn, DOMAIN_FDS_PROBE, NULL)) {
+		printf("# FAILED: the channels took the room for parked descriptors\n");
+		goto out;
+	}
+	if (client_open(&other, 0) ||
+	    buf_map(&other, &b, BUF_NBYTES, UPCIE_IPC_DMA_MAP_FLAG_WRITE) || buf_unmap(&other, &b)) {
+		printf("# FAILED: another client at the limit\n");
+		goto out;
+	}
+	upcie_ipc_conn_close(&other.conn);
+	ret = 0;
+out:
+	while (n-- > 0) {
+		upcie_ipc_conn_channel_destroy(&c.conn, &chans[n]);
+	}
+	domain_send(&c.conn, DOMAIN_FDS_HIGH, NULL);
+	upcie_ipc_conn_close(&c.conn);
+	return ret;
+}
+
 static int
 test_channel_memory_is_sealed(void)
 {
@@ -1287,7 +1396,7 @@ test_requests_complete_with_their_tags(void)
 	for (uint32_t i = 0; i < n; ++i) {
 		reqs[i] = req_make(100 + i, OP_FILL, 0x10 + i, b.region, i * 4096ULL, 4096);
 	}
-	if ((upcie_ipc_chan_place(&c.conn, &c.chan, reqs, n) != (int)n) || reap_n(&c, cpls, n)) {
+	if ((upcie_ipc_chan_place(&c.chan, reqs, n) != (int)n) || reap_n(&c, cpls, n)) {
 		goto out;
 	}
 	for (uint32_t i = 0; i < n; ++i) {
@@ -1469,7 +1578,7 @@ test_a_held_region_is_not_unmapped(void)
 		return -1;
 	}
 	r = req_make(1, OP_FILL, 3, b.region, 0, 4096);
-	if (upcie_ipc_chan_place(&c.conn, &c.chan, &r, 1) != 1 ||
+	if (upcie_ipc_chan_place(&c.chan, &r, 1) != 1 ||
 	    !WAIT_FOR(__atomic_load_n(&c.chan.sq->head, __ATOMIC_ACQUIRE) == 1)) {
 		printf("# FAILED: the server did not take the request\n");
 		goto out;
@@ -1508,7 +1617,7 @@ test_credits_bound_what_is_taken(void)
 	for (uint32_t i = 0; i < n; ++i) {
 		reqs[i] = req_make(i, OP_FILL, 1, b.region, 0, 512);
 	}
-	if (upcie_ipc_chan_place(&c.conn, &c.chan, reqs, n) != (int)n ||
+	if (upcie_ipc_chan_place(&c.chan, reqs, n) != (int)n ||
 	    !WAIT_FOR(__atomic_load_n(&c.chan.sq->head, __ATOMIC_ACQUIRE) == SERVER_CREDITS)) {
 		printf("# FAILED: the server did not take its credits' worth\n");
 		goto out;
@@ -1561,7 +1670,7 @@ test_a_broken_ring_ends_the_connection(void)
 		return -1;
 	}
 	__atomic_store_n(&bad.chan.sq->tail, SERVER_SQ_NENTRIES + 1, __ATOMIC_RELEASE);
-	upcie_ipc_chan_wake_server(&bad.conn, &bad.chan, UPCIE_IPC_RING_FLAG_NEED_WAKEUP);
+	upcie_ipc_chan_wake_server(&bad.chan, UPCIE_IPC_RING_FLAG_NEED_WAKEUP);
 	if (!WAIT_FOR(recv(bad.conn.sock, &byte, 1, MSG_DONTWAIT | MSG_PEEK) == 0)) {
 		printf("# FAILED: the server kept the connection\n");
 		goto out;
@@ -1576,8 +1685,7 @@ test_a_broken_ring_ends_the_connection(void)
 	client_close(&good);
 	ret = 0;
 out:
-	munmap(bad.chan.mem, bad.chan.mem_nbytes);
-	close(bad.chan.fd);
+	upcie_ipc_chan_unmap(&bad.chan);
 	upcie_ipc_conn_close(&bad.conn);
 	return ret;
 }
@@ -1599,7 +1707,7 @@ test_a_client_that_does_not_reap_stalls_only_itself(void)
 	for (uint32_t i = 0; i < SERVER_CREDITS * 2; ++i) {
 		reqs[i] = req_make(i, OP_FILL, 1, bi.region, 0, 512);
 	}
-	if (upcie_ipc_chan_place(&idle.conn, &idle.chan, reqs, SERVER_CREDITS * 2) !=
+	if (upcie_ipc_chan_place(&idle.chan, reqs, SERVER_CREDITS * 2) !=
 	    SERVER_CREDITS * 2) {
 		goto out;
 	}
@@ -1665,12 +1773,12 @@ test_wakes_go_both_ways(void)
 		goto out;
 	}
 	r = req_make(2, OP_FILL, 1, b.region, 0, 4096);
-	if ((upcie_ipc_chan_place(&c.conn, &c.chan, &r, 1) != 1) ||
+	if ((upcie_ipc_chan_place(&c.chan, &r, 1) != 1) ||
 	    pthread_create(&u.thread, NULL, unhold_main, &u)) {
 		goto out;
 	}
-	if (upcie_ipc_chan_wait(&c.conn, &c.chan, 2000) || !c.wakes) {
-		printf("# FAILED: the client was not woken; wakes(%u)\n", c.wakes);
+	if (upcie_ipc_chan_wait(&c.chan, 2000)) {
+		printf("# FAILED: the client was not woken\n");
 		pthread_join(u.thread, NULL);
 		goto out;
 	}
@@ -1702,7 +1810,7 @@ test_destroy_waits_for_the_device(void)
 		return -1;
 	}
 	r = req_make(1, OP_FILL, 9, b.region, 0, 4096);
-	if ((upcie_ipc_chan_place(&c.conn, &c.chan, &r, 1) != 1) ||
+	if ((upcie_ipc_chan_place(&c.chan, &r, 1) != 1) ||
 	    !WAIT_FOR(__atomic_load_n(&c.chan.sq->head, __ATOMIC_ACQUIRE) == 1) ||
 	    pthread_create(&u.thread, NULL, unhold_main, &u)) {
 		goto out;
@@ -1749,7 +1857,7 @@ test_destroy_aborts_what_the_device_holds(void)
 	for (uint32_t i = 0; i < 3; ++i) {
 		reqs[i] = req_make(i + 1, OP_FILL, 9, b.region, i * 4096, 4096);
 	}
-	if ((upcie_ipc_chan_place(&c.conn, &c.chan, reqs, 3) != 3) ||
+	if ((upcie_ipc_chan_place(&c.chan, reqs, 3) != 3) ||
 	    !WAIT_FOR(__atomic_load_n(&c.chan.sq->head, __ATOMIC_ACQUIRE) == 3)) {
 		printf("# FAILED: the server did not take the requests\n");
 		goto out;
@@ -1769,7 +1877,7 @@ test_destroy_aborts_what_the_device_holds(void)
 		printf("# FAILED: destroy while the device holds requests; err(%d)\n", err);
 		goto out;
 	}
-	n = upcie_ipc_chan_reap(&c.conn, &c.chan, cpls, 4);
+	n = upcie_ipc_chan_reap(&c.chan, cpls, 4);
 	for (int i = 0; i < n; ++i) {
 		if ((cpls[i].hdr.error != ECANCELED) || !cpls[i].hdr.tag || (cpls[i].hdr.tag > 3)) {
 			printf("# FAILED: tag(%" PRIu64 ") error(%u)\n", cpls[i].hdr.tag,
@@ -1810,7 +1918,7 @@ test_a_departed_client_is_unmapped_after_the_device(void)
 		return -1;
 	}
 	r = req_make(1, OP_FILL, 1, b.region, 0, 4096);
-	if ((upcie_ipc_chan_place(&c.conn, &c.chan, &r, 1) != 1) ||
+	if ((upcie_ipc_chan_place(&c.chan, &r, 1) != 1) ||
 	    !WAIT_FOR(__atomic_load_n(&c.chan.sq->head, __ATOMIC_ACQUIRE) == 1)) {
 		domain_say(DOMAIN_UNHOLD);
 		return -1;
@@ -1861,27 +1969,31 @@ out:
 	return ret;
 }
 
+/**
+ * A client that closes its end of a channel's wake socket, which the server
+ * cannot tell from an empty wake-up, has its connection ended
+ */
 static int
-test_a_wake_wanting_a_reply_is_refused(void)
+test_a_closed_wake_socket_ends_the_connection(void)
 {
-	struct upcie_ipc_channel wake = {
-		.hdr = {.op = UPCIE_IPC_OP_CHANNEL_WAKE, .nbytes = sizeof(wake)},
-	};
 	struct client c;
-	int err;
+	char byte;
+	int ret = -1;
 
 	if (client_open(&c, 1)) {
 		return -1;
 	}
-	wake.channel_id = c.chan.info.channel_id;
-	err = upcie_ipc_conn_request(&c.conn, &wake.hdr, sizeof(wake), NULL, 0, NULL, NULL);
-	client_close(&c);
-	if (err != -EINVAL) {
-		printf("# FAILED: err(%d)\n", err);
-		return -1;
+	close(c.chan.wake_fd);
+	c.chan.wake_fd = -1;
+	if (WAIT_FOR(recv(c.conn.sock, &byte, 1, MSG_DONTWAIT | MSG_PEEK) == 0)) {
+		ret = 0;
+	} else {
+		printf("# FAILED: the server kept the connection\n");
 	}
+	upcie_ipc_chan_unmap(&c.chan);
+	upcie_ipc_conn_close(&c.conn);
 
-	return 0;
+	return ret;
 }
 
 static int
@@ -2426,9 +2538,9 @@ test_wake_notices_do_not_pile_up(void)
 	for (uint32_t i = 0; i < n; ++i) {
 		struct req r = req_make(i, OP_FILL, 1, b.region, 0, 64);
 
-		if ((upcie_ipc_chan_place(&c.conn, &c.chan, &r, 1) != 1) ||
+		if ((upcie_ipc_chan_place(&c.chan, &r, 1) != 1) ||
 		    !WAIT_FOR(__atomic_load_n(&c.chan.cq->tail, __ATOMIC_ACQUIRE) != c.chan.cq_head) ||
-		    (upcie_ipc_chan_reap(&c.conn, &c.chan, &cpl, 1) != 1)) {
+		    (upcie_ipc_chan_reap(&c.chan, &cpl, 1) != 1)) {
 			printf("# FAILED: request %u\n", i);
 			goto out;
 		}
@@ -2662,6 +2774,7 @@ test_a_late_put_outlives_the_client(void)
 		.channel_close = early_close,
 	};
 	conn = &srv.conns[0];
+	conn->fds_max = UPCIE_IPC_FDS_MAX;
 	if (upcie_server_channel_create(&srv, conn, &cmd, sizeof(cmd), reply_fds, &reply_nfds) <
 	    0) {
 		goto out;
@@ -3431,6 +3544,14 @@ test_a_channel_the_domain_did_not_close_stays(void)
 		.channel_close = failing_close,
 	};
 	conn = &srv.conns[0];
+	// A client that agreed to one descriptor gets no channel, and none is opened
+	if ((upcie_server_channel_create(&srv, conn, &cmd, sizeof(cmd), reply_fds, &reply_nfds) !=
+	     -EMSGSIZE) ||
+	    conn->channels[0] || reply_nfds) {
+		printf("# FAILED: a channel for a client that agreed to one descriptor\n");
+		goto out;
+	}
+	conn->fds_max = UPCIE_IPC_FDS_MAX;
 	if (upcie_server_channel_create(&srv, conn, &cmd, sizeof(cmd), reply_fds, &reply_nfds) <
 	    0) {
 		goto out;
@@ -3465,6 +3586,7 @@ main(void)
 		 test_mediated_attach_gives_nothing_of_the_device},
 		{"a_delegated_client_is_told_so", test_a_delegated_client_is_told_so},
 		{"a_client_has_32_channels", test_a_client_has_32_channels},
+		{"channels_leave_descriptors_for_others", test_channels_leave_descriptors_for_others},
 		{"the_base_keeps_what_an_owner_at_its_bound_closes",
 		 test_the_base_keeps_what_an_owner_at_its_bound_closes},
 		{"a_stopped_device_frees_the_memory", test_a_stopped_device_frees_the_memory},
@@ -3499,7 +3621,7 @@ main(void)
 		{"a_departed_client_is_unmapped_after_the_device",
 		 test_a_departed_client_is_unmapped_after_the_device},
 		{"pinning_is_limited", test_pinning_is_limited},
-		{"a_wake_wanting_a_reply_is_refused", test_a_wake_wanting_a_reply_is_refused},
+		{"a_closed_wake_socket_ends_the_connection", test_a_closed_wake_socket_ends_the_connection},
 		{"mapping_needs_the_clients_access", test_mapping_needs_the_clients_access},
 		{"a_full_map_table_holds_back_only_its_client",
 		 test_a_full_map_table_holds_back_only_its_client},
