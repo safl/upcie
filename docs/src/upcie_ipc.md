@@ -428,6 +428,10 @@ allowed ranges only from that refusal. The reply names the mapping's description
 heap, which without an IOMMU is a table of physical addresses, one per
 granule, or `UPCIE_IPC_DMA_MAP_NO_DESC` when the IOVA is all a client needs.
 The reply also gives the mapping's region handle, as section 11 describes.
+To a client in `UPCIE_IPC_ARRANGEMENT_MEDIATED` the server MUST answer
+`address` as zero and `desc_offset` as `UPCIE_IPC_DMA_MAP_NO_DESC`, since
+such a client names memory only by region, and without an IOMMU both would
+give it physical addresses.
 
 The device MUST NOT reach memory in a way the client cannot. For a descriptor
 that is not a dma-buf, a server MUST answer `EACCES` when the flags let the
@@ -550,8 +554,8 @@ Its own statuses:
 * `EPERM`: the client asks for `UPCIE_IPC_ARRANGEMENT_DIRECT` and the server
   gives it `UPCIE_IPC_ARRANGEMENT_MEDIATED`.
 * `EOPNOTSUPP`: the client asks for `UPCIE_IPC_ARRANGEMENT_MEDIATED` and the
-  server does not give that arrangement, as a server without an IOMMU does
-  not.
+  server does not give that arrangement, as a server without a limit on what
+  a client pins does not.
 
 An `UPCIE_IPC_OP_ATTACH` of a device the client is attached to answers as
 the first one did, and changes nothing. The server's domain MAY refuse the
@@ -962,9 +966,24 @@ The server MUST answer `UPCIE_IPC_OP_DEVICE_GET_REGION_INFO`,
 `UPCIE_IPC_OP_MAP_REPORT` with `EOPNOTSUPP`, and MUST NOT pass it the address
 space nor the heap, which every client of the device shares. The server
 chooses the IOVAs of its mappings, and answers with
-`UPCIE_IPC_IOVA_POLICY_ALLOC`. A server without an IOMMU MUST NOT give this
-arrangement, since the device then reaches all of physical memory, and a
-server SHOULD limit what such a client pins.
+`UPCIE_IPC_IOVA_POLICY_ALLOC`. A server MUST limit what such a client pins.
+
+A server without an IOMMU MAY give this arrangement. The device then reaches
+all of physical memory, and the server hands it the physical addresses of
+the client's pinned pages, so the server MUST check every address a request
+names against the client's regions before the device sees it, and MUST NOT
+let a client name an address of its own. The client keeps the memfd it
+mapped and can remove pages from it, as by punching a hole, and the kernel
+can move a page that is only locked, while the device keeps the page's
+address. A server without an IOMMU that gives the device the physical
+addresses of a client's pages therefore MUST hold a long-term pin on every
+page it gives the device, as `pin_user_pages()` with `FOLL_LONGTERM` does,
+from `UPCIE_IPC_OP_DMA_MAP` until the device no longer reaches the page, and
+MUST answer `UPCIE_IPC_OP_DMA_MAP` of a memfd from such a client with
+`EOPNOTSUPP` when it cannot. A device emulated in software, which reaches the
+memory through the server's own mapping, is given no physical address, and
+the server serves such a client's memfd. The status shows the address space as
+`UPCIE_IPC_ASPACE_KIND_NONE`, so that a client can tell.
 
 ### Rings
 

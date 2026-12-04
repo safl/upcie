@@ -156,11 +156,14 @@ test_admit(void *UPCIE_UNUSED(arg), const struct ucred *UPCIE_UNUSED(cred))
 /** The policy the last DMA_MAP gave test_dma_map() */
 static int g_last_policy;
 
+static uint32_t g_dma_map_calls; ///< Every call of test_dma_map(), refused or not
+
 static int
 test_dma_map(void *UPCIE_UNUSED(arg), int fd, const struct upcie_ipc_dma_map *cmd,
 	     enum upcie_ipc_iova_policy policy, uint64_t *iova, uint64_t *desc_offset,
 	     uint64_t *UPCIE_UNUSED(cookie))
 {
+	g_dma_map_calls += 1;
 	void *va;
 
 	g_last_policy = (int)policy;
@@ -1885,6 +1888,80 @@ dispatch_map(struct upcie_server *srv, struct upcie_ipc_dma_map *map, int fd)
 }
 
 /**
+ * Without an IOMMU a mapping's address and description are physical; a
+ * mediated client, which names memory by region, is given neither, and a
+ * delegated client both
+ */
+static int
+test_a_mediated_client_gets_no_physical_address(void)
+{
+	static struct upcie_server srv;
+	struct upcie_ipc_dma_map map = {
+		.flags = UPCIE_IPC_DMA_MAP_FLAG_WRITE, .size = 4096, .page_size = DESCRIBED_PAGE_SIZE};
+	int sv[2], fd, n, ret = -1;
+
+	fd = memfd_create("upcie-test-phys", MFD_CLOEXEC);
+	if ((fd < 0) || ftruncate(fd, 2 * 4096) || upcie_server_init(&srv) ||
+	    socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) || upcie_server_adopt(&srv, sv[0])) {
+		return -1;
+	}
+	srv.ndevs = 1;
+	srv.aspace.kind = UPCIE_IPC_ASPACE_KIND_NONE;
+	srv.aspace.iova_policy = UPCIE_IPC_IOVA_POLICY_PHYS;
+	srv.pin_max_nbytes = BUF_NBYTES;
+	srv.ops = (struct upcie_server_aspace_ops){.dma_map = test_dma_map,
+						   .dma_unmap = test_dma_unmap};
+	srv.conns[0].arranged = 1;
+	srv.conns[0].devs = 1;
+
+	// A mapper that does not pin maps no memfd of a mediated client, nor one
+	// that claims to be a dma-buf
+	srv.conns[0].mediated = 1;
+	n = dispatch_map(&srv, &map, fd);
+	if (n != -EOPNOTSUPP) {
+		printf("# FAILED: a mediated memfd without a pin; n(%d)\n", n);
+		goto out;
+	}
+	map.flags |= UPCIE_IPC_DMA_MAP_FLAG_DMABUF;
+	g_dma_map_calls = 0;
+	n = dispatch_map(&srv, &map, fd);
+	map.flags &= ~UPCIE_IPC_DMA_MAP_FLAG_DMABUF;
+	if ((n != -EOPNOTSUPP) || g_dma_map_calls) {
+		printf("# FAILED: a mediated memfd flagged as a dma-buf; n(%d) calls(%u)\n", n,
+		       g_dma_map_calls);
+		goto out;
+	}
+	srv.conns[0].mediated = 0;
+	srv.ops.holds_pages = 1;
+
+	n = dispatch_map(&srv, &map, fd);
+	if ((n < 0) || !map.address || (map.desc_offset == UPCIE_IPC_DMA_MAP_NO_DESC)) {
+		printf("# FAILED: a delegated client's mapping; n(%d)\n", n);
+		goto out;
+	}
+	srv.conns[0].mediated = 1;
+	map = (struct upcie_ipc_dma_map){.flags = UPCIE_IPC_DMA_MAP_FLAG_WRITE,
+					 .offset = 4096,
+					 .size = 4096,
+					 .page_size = DESCRIBED_PAGE_SIZE};
+	n = dispatch_map(&srv, &map, fd);
+	if ((n < 0) || !map.region || map.address ||
+	    (map.desc_offset != UPCIE_IPC_DMA_MAP_NO_DESC)) {
+		printf("# FAILED: a mediated client's mapping; n(%d) address(0x%" PRIx64
+		       ") desc_offset(0x%" PRIx64 ")\n",
+		       n, map.address, map.desc_offset);
+		goto out;
+	}
+	ret = 0;
+out:
+	upcie_server_release(&srv, &srv.conns[0]);
+	close(sv[1]);
+	upcie_server_term(&srv);
+	close(fd);
+	return ret;
+}
+
+/**
  * DMA_MAP names a device the client attached to, and ANY_IOVA changes no
  * policy but UPCIE_IPC_IOVA_POLICY_VA
  */
@@ -2345,6 +2422,15 @@ test_mediated_needs_a_pin_limit(void)
 	if ((n != -EOPNOTSUPP) || srv.conns[0].mediated) {
 		printf("# FAILED: mediated without a pin limit; n(%d) mediated(%d)\n", n,
 		       srv.conns[0].mediated);
+		goto out;
+	}
+	// Without an IOMMU, as an emulated device, the pin limit is enough
+	srv.aspace.kind = UPCIE_IPC_ASPACE_KIND_NONE;
+	srv.pin_max_nbytes = BUF_NBYTES;
+	n = upcie_server_dispatch(&srv, &srv.conns[0], &attach.hdr, NULL, 0, reply_fds,
+				  &reply_nfds);
+	if ((n < 0) || !srv.conns[0].mediated) {
+		printf("# FAILED: mediated without an IOMMU; n(%d)\n", n);
 		goto out;
 	}
 	ret = 0;
@@ -3131,6 +3217,8 @@ main(void)
 		{"a_stopped_device_frees_the_memory", test_a_stopped_device_frees_the_memory},
 		{"an_owner_at_its_close_bound_is_not_read",
 		 test_an_owner_at_its_close_bound_is_not_read},
+		{"a_mediated_client_gets_no_physical_address",
+		 test_a_mediated_client_gets_no_physical_address},
 		{"dma_map_needs_the_device_and_its_policy",
 		 test_dma_map_needs_the_device_and_its_policy},
 		{"the_status_hides_other_users", test_the_status_hides_other_users},
