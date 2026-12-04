@@ -976,7 +976,7 @@ The reply to `UPCIE_IPC_OP_ATTACH` says in `arrangement` how the client uses
 the device. The server chooses it per client, from the client's credentials
 and its own policy. A client MAY ask for an arrangement in the command. A
 server MUST give `UPCIE_IPC_ARRANGEMENT_MEDIATED` to a client that asks for
-it, when the server has an IOMMU, and MUST NOT give
+it, when the server limits what a client pins, and MUST NOT give
 `UPCIE_IPC_ARRANGEMENT_DELEGATED` to a client it would mediate. The first
 `UPCIE_IPC_OP_ATTACH` of a client fixes its arrangement for the connection. A
 device trusts its queues, its doorbells and every
@@ -1015,8 +1015,9 @@ from `UPCIE_IPC_OP_DMA_MAP` until the device no longer reaches the page, and
 MUST answer `UPCIE_IPC_OP_DMA_MAP` of a memfd from such a client with
 `EOPNOTSUPP` when it cannot. A device emulated in software, which reaches the
 memory through the server's own mapping, is given no physical address, and
-the server serves such a client's memfd. The status shows the address space as
-`UPCIE_IPC_ASPACE_KIND_NONE`, so that a client can tell.
+the server serves such a client's memfd. The reply to `UPCIE_IPC_OP_ATTACH`
+gives `UPCIE_IPC_ASPACE_KIND_NONE` in `aspace_kind`, so that a client can
+tell.
 
 ### Rings
 

@@ -2592,8 +2592,10 @@ test_mediated_needs_a_pin_limit(void)
 	srv.pin_max_nbytes = BUF_NBYTES;
 	n = upcie_server_dispatch(&srv, &srv.conns[0], &attach.hdr, NULL, 0, reply_fds,
 				  &reply_nfds);
-	if ((n < 0) || !srv.conns[0].mediated) {
-		printf("# FAILED: mediated without an IOMMU; n(%d)\n", n);
+	if ((n < 0) || !srv.conns[0].mediated ||
+	    (attach.aspace_kind != UPCIE_IPC_ASPACE_KIND_NONE)) {
+		printf("# FAILED: mediated without an IOMMU; n(%d) aspace_kind(%u)\n", n,
+		       attach.aspace_kind);
 		goto out;
 	}
 	ret = 0;
@@ -2823,12 +2825,18 @@ test_term_tells_clients_before_release(void)
 
 static uint32_t g_stops;      ///< Calls of early_stop()
 static int g_stop_err;        ///< What early_stop() returns
+static struct upcie_server_map *g_stop_put; ///< A hold early_stop() puts, then reclaims
 
 static int
-early_stop(void *UPCIE_UNUSED(arg), struct upcie_server_conn *UPCIE_UNUSED(conn),
+early_stop(void *arg, struct upcie_server_conn *UPCIE_UNUSED(conn),
 	   uint32_t UPCIE_UNUSED(dev_index))
 {
 	g_stops += 1;
+	if (g_stop_put) {
+		upcie_server_region_put(g_stop_put);
+		g_stop_put = NULL;
+		upcie_server_reclaim(arg);
+	}
 	return g_stop_err;
 }
 
@@ -2868,6 +2876,7 @@ test_a_stopped_device_frees_the_memory(void)
 	srv.aspace.kind = UPCIE_IPC_ASPACE_KIND_IOMMUFD;
 	srv.ops.dma_unmap = failing_dma_unmap;
 	srv.domain = (struct upcie_server_domain){
+		.arg = &srv,
 		.release = early_release,
 		.stop = early_stop,
 		.reset = early_reset,
@@ -2945,6 +2954,30 @@ test_a_stopped_device_frees_the_memory(void)
 		}
 		upcie_server_region_put(held);
 		upcie_server_reclaim(&srv);
+	}
+
+	// A stop that puts the last hold and reclaims: the release frees the slot
+	{
+		struct upcie_server_conn *fourth;
+		int sv4[2];
+
+		if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv4) || upcie_server_adopt(&srv, sv4[0])) {
+			goto out;
+		}
+		fourth = &srv.conns[0];
+		fourth->devs = 1;
+		map = upcie_server_map_add(fourth, UPCIE_IPC_MAP_KIND_HOST_FD, 0x400000, 4096);
+		named.region = upcie_server_region_set(fourth, map, UPCIE_IPC_DMA_MAP_FLAG_WRITE);
+		if (upcie_server_region_get(fourth, &named, UPCIE_IPC_DMA_MAP_FLAG_WRITE, &iova,
+					    &g_stop_put)) {
+			goto out;
+		}
+		upcie_server_release(&srv, fourth);
+		close(sv4[1]);
+		if (fourth->kept || fourth->maps || g_stop_put || upcie_server_reclaim(&srv)) {
+			printf("# FAILED: a stop that reclaims; kept(%d)\n", fourth->kept);
+			goto out;
+		}
 	}
 
 	// A domain that cannot stop the device: the base clears Bus Master Enable
