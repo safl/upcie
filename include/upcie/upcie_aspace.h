@@ -6,10 +6,11 @@
  *
  * struct upcie_aspace is one of the kinds of address space of the device
  * server protocol: the IOAS of an iommufd, a vfio type1 container, or none,
- * where devices reach memory by its physical address. A driver opens one, opens
- * each of its devices into it with upcie_aspace_device_open(), and takes the
- * memory the devices reach from it with upcie_aspace_mem_alloc(). How the
- * device and the memory are reached is the address space's business.
+ * where devices reach memory by its physical address. A driver opens one with
+ * the memory its devices reach, then opens each device into it with
+ * upcie_aspace_device_open(), and builds a dmamem_heap on mem.dmem. The order
+ * is the same in every kind; how the device and the memory are reached is the
+ * address space's business.
  *
  * The IOMMU isolates groups of devices, not devices, and the kernel holds a
  * group to one owner: every device of an IOMMU group goes into the same address
@@ -19,7 +20,10 @@
  *
  * In both IOMMU kinds memory is mapped at an IOVA equal to its address, as
  * UPCIE_IPC_IOVA_POLICY_VA describes. A type1 container takes mappings only
- * once a group is in it, so the devices are opened before the memory.
+ * while a group is in it, so there the memory of the open is mapped when the
+ * first device opens and unmapped when the last one closes; mem.dmem is valid
+ * from the first device on. Without an IOMMU nothing restricts what a device
+ * reaches, and the address space is the memory the driver hands it.
  *
  * @file upcie_aspace.h
  * @version 0.13.0
@@ -36,14 +40,6 @@ struct upcie_aspace_group {
 	int refs;                ///< Devices opened through it
 };
 
-struct upcie_aspace {
-	uint8_t kind;                    ///< An enum upcie_ipc_aspace_kind; 0 when not open
-	struct iommufd iommufd;          ///< IOMMUFD: the iommufd and its IOAS
-	struct vfio_container container; ///< TYPE1: the container
-	int iommu_set;                   ///< TYPE1: whether VFIO_SET_IOMMU was done
-	struct upcie_aspace_group groups[UPCIE_ASPACE_GROUPS_MAX]; ///< TYPE1
-};
-
 /**
  * Memory that the devices of an address space reach
  */
@@ -53,6 +49,29 @@ struct upcie_aspace_mem {
 	struct hostmem_hugepage hp;   ///< TYPE1 and NONE: the hugepage under dmem
 	int hp_alive;                 ///< Whether hp is allocated
 };
+
+struct upcie_aspace {
+	uint8_t kind;                    ///< An enum upcie_ipc_aspace_kind; 0 when not open
+	struct iommufd iommufd;          ///< IOMMUFD: the iommufd and its IOAS
+	struct vfio_container container; ///< TYPE1: the container
+	int iommu_set;                   ///< TYPE1: whether VFIO_SET_IOMMU was done
+	struct upcie_aspace_group groups[UPCIE_ASPACE_GROUPS_MAX]; ///< TYPE1
+	struct upcie_aspace_mem mem; ///< The memory of the open; none for nbytes 0
+	int mem_mapped;              ///< TYPE1: whether mem is mapped into the container
+};
+
+/**
+ * Release memory of upcie_aspace_mem_alloc(); also one that was zeroed or failed
+ */
+static inline void
+upcie_aspace_mem_free(struct upcie_aspace_mem *mem)
+{
+	dmamem_destroy(&mem->dmem);
+	if (mem->hp_alive) {
+		hostmem_hugepage_free(&mem->hp);
+		mem->hp_alive = 0;
+	}
+}
 
 /**
  * The kind of address space that opens on this system: the IOAS of an iommufd
@@ -70,7 +89,81 @@ upcie_aspace_kind_auto(void)
 }
 
 /**
- * Open an address space
+ * Close an address space whose devices and memory are closed
+ */
+static inline void
+upcie_aspace_close(struct upcie_aspace *aspace)
+{
+	// Unmapped and freed before the groups and the container go
+	upcie_aspace_mem_free(&aspace->mem);
+	aspace->mem_mapped = 0;
+	for (int i = 0; i < UPCIE_ASPACE_GROUPS_MAX; ++i) {
+		if (aspace->groups[i].refs) {
+			vfio_group_close(&aspace->groups[i].group);
+		}
+	}
+	switch (aspace->kind) {
+	case UPCIE_IPC_ASPACE_KIND_IOMMUFD:
+		iommufd_destroy(&aspace->iommufd, aspace->iommufd.ioas_id);
+		iommufd_close(&aspace->iommufd);
+		break;
+	case UPCIE_IPC_ASPACE_KIND_TYPE1:
+		vfio_container_close(&aspace->container);
+		break;
+	default:
+		break;
+	}
+	memset(aspace, 0, sizeof(*aspace));
+	aspace->iommufd.fd = -1;
+	aspace->container.fd = -1;
+	aspace->mem.dmem.fd = -1;
+}
+
+/**
+ * Allocate nbytes of hugepage memory, mapped into a type1 container when map
+ * is set
+ */
+static inline int
+upcie_aspace_mem_init(struct upcie_aspace *aspace, struct upcie_aspace_mem *mem, size_t nbytes,
+		      int map)
+{
+	int err;
+
+	memset(mem, 0, sizeof(*mem));
+	mem->dmem.fd = -1;
+	err = hostmem_config_init(&mem->config);
+	if (err) {
+		return err;
+	}
+	if (aspace->kind == UPCIE_IPC_ASPACE_KIND_IOMMUFD) {
+		return dmamem_from_memfd_at_va(&mem->dmem, &aspace->iommufd, nbytes,
+					       (size_t)mem->config.hugepgsz);
+	}
+
+	err = hostmem_hugepage_alloc(nbytes, &mem->hp, &mem->config);
+	if (err) {
+		return err;
+	}
+	mem->hp_alive = 1;
+	if (aspace->kind == UPCIE_IPC_ASPACE_KIND_NONE) {
+		err = dmamem_from_hostmem_registry(&mem->dmem, &mem->hp, 0);
+	} else if (map) {
+		err = dmamem_from_hostmem_type1(&mem->dmem, &aspace->container,
+						(uint64_t)(uintptr_t)mem->hp.virt, &mem->hp);
+	}
+	if (err) {
+		hostmem_hugepage_free(&mem->hp);
+		mem->hp_alive = 0;
+	}
+
+	return err;
+}
+
+/**
+ * Open an address space with nbytes of hugepage memory its devices reach
+ *
+ * nbytes is a multiple of the hugepage size, or 0 for no memory. Without an
+ * IOMMU the physical addresses come from pagemap, which needs CAP_SYS_ADMIN.
  *
  * @param kind UPCIE_IPC_ASPACE_KIND_IOMMUFD, _TYPE1 or _NONE; 0 for
  *             upcie_aspace_kind_auto()
@@ -79,7 +172,7 @@ upcie_aspace_kind_auto(void)
  *         without type1; negative errno otherwise, with nothing left open
  */
 static inline int
-upcie_aspace_open(struct upcie_aspace *aspace, uint8_t kind)
+upcie_aspace_open(struct upcie_aspace *aspace, uint8_t kind, size_t nbytes)
 {
 	int version = 0;
 	int err = 0;
@@ -87,6 +180,7 @@ upcie_aspace_open(struct upcie_aspace *aspace, uint8_t kind)
 	memset(aspace, 0, sizeof(*aspace));
 	aspace->iommufd.fd = -1;
 	aspace->container.fd = -1;
+	aspace->mem.dmem.fd = -1;
 	if (!kind) {
 		kind = upcie_aspace_kind_auto();
 	}
@@ -130,53 +224,43 @@ upcie_aspace_open(struct upcie_aspace *aspace, uint8_t kind)
 	}
 	aspace->kind = kind;
 
-	return 0;
-}
-
-/**
- * Close an address space whose devices and memory are closed
- */
-static inline void
-upcie_aspace_close(struct upcie_aspace *aspace)
-{
-	for (int i = 0; i < UPCIE_ASPACE_GROUPS_MAX; ++i) {
-		if (aspace->groups[i].refs) {
-			vfio_group_close(&aspace->groups[i].group);
+	if (nbytes) {
+		err = upcie_aspace_mem_init(aspace, &aspace->mem, nbytes, 0);
+		if (err) {
+			upcie_aspace_close(aspace);
+			return err;
 		}
 	}
-	switch (aspace->kind) {
-	case UPCIE_IPC_ASPACE_KIND_IOMMUFD:
-		iommufd_destroy(&aspace->iommufd, aspace->iommufd.ioas_id);
-		iommufd_close(&aspace->iommufd);
-		break;
-	case UPCIE_IPC_ASPACE_KIND_TYPE1:
-		vfio_container_close(&aspace->container);
-		break;
-	default:
-		break;
-	}
-	memset(aspace, 0, sizeof(*aspace));
-	aspace->iommufd.fd = -1;
-	aspace->container.fd = -1;
+
+	return 0;
 }
 
 static inline void
 upcie_aspace_group_put(struct upcie_aspace *aspace, int id)
 {
+	struct upcie_aspace_group *g = NULL;
 	int left = 0;
 
 	for (int i = 0; i < UPCIE_ASPACE_GROUPS_MAX; ++i) {
-		struct upcie_aspace_group *g = &aspace->groups[i];
-
-		if (g->refs && (g->id == id) && !--g->refs) {
-			vfio_group_close(&g->group);
+		if (aspace->groups[i].refs && (aspace->groups[i].id == id)) {
+			g = &aspace->groups[i];
 		}
-		left += g->refs ? 1 : 0;
 	}
-	// The kernel drops the container's IOMMU with its last group
+	if (!g || --g->refs) {
+		return;
+	}
+	for (int i = 0; i < UPCIE_ASPACE_GROUPS_MAX; ++i) {
+		left += aspace->groups[i].refs ? 1 : 0;
+	}
+	// The kernel drops the container's IOMMU, and its mappings, with its last group
 	if (!left) {
+		if (aspace->mem_mapped) {
+			dmamem_destroy(&aspace->mem.dmem);
+			aspace->mem_mapped = 0;
+		}
 		aspace->iommu_set = 0;
 	}
+	vfio_group_close(&g->group);
 }
 
 /**
@@ -214,9 +298,15 @@ upcie_aspace_group_get(struct upcie_aspace *aspace, int id, struct vfio_group **
 		err = -EBUSY;
 	} else if (vfio_group_set_container(&g->group, &aspace->container) < 0) {
 		err = -errno;
-	} else if (!aspace->iommu_set &&
-		   (vfio_set_iommu(&aspace->container, VFIO_TYPE1_IOMMU) < 0)) {
-		err = -errno;
+	} else if (!aspace->iommu_set) {
+		if (vfio_set_iommu(&aspace->container, VFIO_TYPE1_IOMMU) < 0) {
+			err = -errno;
+		} else if (aspace->mem.hp_alive) {
+			err = dmamem_from_hostmem_type1(&aspace->mem.dmem, &aspace->container,
+							(uint64_t)(uintptr_t)aspace->mem.hp.virt,
+							&aspace->mem.hp);
+			aspace->mem_mapped = !err;
+		}
 	}
 	if (err) {
 		vfio_group_close(&g->group);
@@ -307,19 +397,18 @@ upcie_aspace_device_close(struct upcie_aspace *aspace, struct upcie_device *dev)
 }
 
 /**
- * Allocate nbytes of hugepage memory that the address space's devices reach
+ * Allocate nbytes more of hugepage memory that the address space's devices
+ * reach, beside the memory of the open
  *
- * nbytes is a multiple of the hugepage size. Without an IOMMU the physical
- * addresses come from pagemap, which needs CAP_SYS_ADMIN.
+ * In a type1 container, unlike the memory of the open, the memory is mapped
+ * once and needs a device open: it is freed before the last device closes.
  *
- * @return 0 on success; -ENODEV for type1 before a device was opened; negative
+ * @return 0 on success; -ENODEV for type1 without a device open; negative
  *         errno otherwise
  */
 static inline int
 upcie_aspace_mem_alloc(struct upcie_aspace *aspace, struct upcie_aspace_mem *mem, size_t nbytes)
 {
-	int err;
-
 	memset(mem, 0, sizeof(*mem));
 	mem->dmem.fd = -1;
 	if (!aspace->kind || (aspace->kind > UPCIE_IPC_ASPACE_KIND_TYPE1)) {
@@ -328,45 +417,8 @@ upcie_aspace_mem_alloc(struct upcie_aspace *aspace, struct upcie_aspace_mem *mem
 	if ((aspace->kind == UPCIE_IPC_ASPACE_KIND_TYPE1) && !aspace->iommu_set) {
 		return -ENODEV;
 	}
-	err = hostmem_config_init(&mem->config);
-	if (err) {
-		return err;
-	}
-	if (aspace->kind == UPCIE_IPC_ASPACE_KIND_IOMMUFD) {
-		return dmamem_from_memfd_at_va(&mem->dmem, &aspace->iommufd, nbytes,
-					       (size_t)mem->config.hugepgsz);
-	}
 
-	err = hostmem_hugepage_alloc(nbytes, &mem->hp, &mem->config);
-	if (err) {
-		return err;
-	}
-	mem->hp_alive = 1;
-	if (aspace->kind == UPCIE_IPC_ASPACE_KIND_TYPE1) {
-		err = dmamem_from_hostmem_type1(&mem->dmem, &aspace->container,
-						(uint64_t)(uintptr_t)mem->hp.virt, &mem->hp);
-	} else {
-		err = dmamem_from_hostmem_registry(&mem->dmem, &mem->hp, 0);
-	}
-	if (err) {
-		hostmem_hugepage_free(&mem->hp);
-		mem->hp_alive = 0;
-	}
-
-	return err;
-}
-
-/**
- * Release memory of upcie_aspace_mem_alloc()
- */
-static inline void
-upcie_aspace_mem_free(struct upcie_aspace_mem *mem)
-{
-	dmamem_destroy(&mem->dmem);
-	if (mem->hp_alive) {
-		hostmem_hugepage_free(&mem->hp);
-		mem->hp_alive = 0;
-	}
+	return upcie_aspace_mem_init(aspace, mem, nbytes, 1);
 }
 
 #endif /* __UPCIE_ASPACE_H */

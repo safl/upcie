@@ -32,6 +32,7 @@
 
 struct ctrlr {
 	struct nvme nvme;
+	struct upcie_aspace_mem mem; ///< Under the controller's heap
 	uint32_t lbads;
 	uint64_t nlba;
 	uint64_t nuse;
@@ -115,11 +116,27 @@ random_slba(struct client *c, uint64_t *seed)
 	return (xorshift(seed) % (c->ctrlr->nlba / nlb)) * nlb;
 }
 
-// As nvme_open() of the example, in the IOAS all controllers share
+// As nvme_open() of the example, in the IOAS all controllers share, with a heap of its own
 static int
-ctrlr_open(struct nvme *nvme, const char *bdf)
+ctrlr_open(struct ctrlr *c, const char *bdf)
 {
-	return nvme_open(nvme, &g_aspace, bdf);
+	int err;
+
+	err = upcie_aspace_mem_alloc(&g_aspace, &c->mem, HEAP_NBYTES);
+	if (err) {
+		printf("FAILED: upcie_aspace_mem_alloc(); err(%d)\n", err);
+		return err;
+	}
+	return nvme_open(&c->nvme, &g_aspace, &c->mem.dmem, bdf);
+}
+
+static void
+ctrlr_close(struct ctrlr *c)
+{
+	nvme_term(&c->nvme);
+	if (!c->nvme.keep) {
+		upcie_aspace_mem_free(&c->mem);
+	}
 }
 
 // The composite temperature in degrees Celsius, from the SMART / Health Information log page
@@ -517,7 +534,7 @@ aspace_setup(void)
 {
 	int err;
 
-	err = upcie_aspace_open(&g_aspace, UPCIE_IPC_ASPACE_KIND_IOMMUFD);
+	err = upcie_aspace_open(&g_aspace, UPCIE_IPC_ASPACE_KIND_IOMMUFD, 0);
 	if (err) {
 		printf("FAILED: upcie_aspace_open(IOMMUFD); err(%d)\n", err);
 	}
@@ -541,7 +558,7 @@ do_format(int nbdfs, char **bdfs)
 	for (int i = 0; i < nbdfs; ++i) {
 		struct ctrlr *ctrlr = &g_ctrlrs[i];
 
-		err = ctrlr_open(&ctrlr->nvme, bdfs[i]);
+		err = ctrlr_open(ctrlr, bdfs[i]);
 		if (!err) {
 			err = ns_identify(ctrlr);
 		}
@@ -550,7 +567,7 @@ do_format(int nbdfs, char **bdfs)
 			printf("# %s: format, flbas 0x%x, dps 0x%x: err(%d)\n", bdfs[i],
 			       ctrlr->flbas, ctrlr->dps, err);
 		}
-		nvme_term(&ctrlr->nvme);
+		ctrlr_close(ctrlr);
 		if (err) {
 			break;
 		}
@@ -599,7 +616,7 @@ main(int argc, char **argv)
 		return 1;
 	}
 	for (int i = 0; i < nctrlrs && !err; ++i) {
-		err = ctrlr_open(&g_ctrlrs[i].nvme, argv[7 + i]);
+		err = ctrlr_open(&g_ctrlrs[i], argv[7 + i]);
 		if (!err) {
 			err = ns_identify(&g_ctrlrs[i]);
 			printf("# %s: nlba %lu, nuse %lu, lbads %u\n", argv[7 + i],
@@ -732,7 +749,7 @@ main(int argc, char **argv)
 		free(c->cpl);
 	}
 	for (int i = 0; i < nctrlrs; ++i) {
-		nvme_term(&g_ctrlrs[i].nvme);
+		ctrlr_close(&g_ctrlrs[i]);
 	}
 	aspace_teardown();
 	return (err || nerr) ? 1 : 0;

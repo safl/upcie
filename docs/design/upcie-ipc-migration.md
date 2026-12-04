@@ -52,10 +52,9 @@ the new one for one release, as section 3 of `device-servers.md` says. The
 order of xNVMe pull requests:
 
 1. Bump `subprojects/upcie.wrap` to the uPCIe release of section 1. The
-   NVMe backend opens each device into a `struct upcie_aspace` with
-   `upcie_aspace_device_open()`, into `ctrlr->dev`, takes the heap's memory
-   from it with `upcie_aspace_mem_alloc()`, and then opens the controller with
-   `nvme_controller_open_dmamem()`;
+   NVMe backend opens a `struct upcie_aspace` with the heap's memory, opens
+   each device into it with `upcie_aspace_device_open()`, into `ctrlr->dev`,
+   and then opens the controller with `nvme_controller_open_dmamem()`;
    the three `nvme_controller_open_dmamem_*()` functions and their context
    structs are gone, and `ctrlr->func` is `ctrlr->dev.func`. Nothing else
    changes, and the HOMI jobs still run `nvme_cplane`.

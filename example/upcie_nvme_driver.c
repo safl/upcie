@@ -5,10 +5,12 @@
  * Reference NVMe driver on uPCIe
  * ==============================
  *
- * Opens the controller in an address space that fits the kernel driver it is bound to: none, by
- * physical address, for uio_pci_generic; for vfio-pci the IOAS of an iommufd when /dev/iommu is
- * usable and a type1 container otherwise (UPCIE_VFIO_MODE=type1 or iommufd forces the choice).
- * From the address space onwards the code is the same for all three.
+ * Opens an address space, with the memory the controller reaches, of a kind that fits the kernel
+ * driver the controller is bound to: none, by physical address, for uio_pci_generic; for vfio-pci
+ * the IOAS of an iommufd when /dev/iommu is usable and a type1 container otherwise
+ * (UPCIE_VFIO_MODE=type1 or iommufd forces the choice). Then it opens the controller into it, with
+ * its queues in a heap on that memory. From the address space onwards the code is the same for
+ * all three.
  *
  * Usage:
  *   upcie_nvme_driver <PCI-BDF>
@@ -50,14 +52,14 @@ aspace_kind(const char *driver)
  */
 struct nvme {
 	struct upcie_aspace *aspace;
-	struct upcie_aspace_mem mem;
 	struct dmamem_heap heap;
 	struct nvme_controller ctrlr;
 
 	struct nvme_qpair ioq;
 	size_t ioq_sq, ioq_cq, ioq_prp;
 
-	int dev_alive, mem_alive, heap_alive, ctrlr_alive, ioq_alive;
+	int dev_alive, heap_alive, ctrlr_alive, ioq_alive;
+	int keep; ///< The memory under the heap stays to the end of the process
 };
 
 /**
@@ -71,7 +73,7 @@ nvme_keep_memory(struct nvme *nvme)
 {
 	printf("# the controller may still DMA into the admin queue; keeping its memory\n");
 	nvme->heap_alive = 0;
-	nvme->mem_alive = 0;
+	nvme->keep = 1;
 }
 
 static void
@@ -92,10 +94,6 @@ nvme_term(struct nvme *nvme)
 		dmamem_heap_term(&nvme->heap);
 		nvme->heap_alive = 0;
 	}
-	if (nvme->mem_alive) {
-		upcie_aspace_mem_free(&nvme->mem);
-		nvme->mem_alive = 0;
-	}
 	if (nvme->dev_alive) {
 		upcie_aspace_device_close(nvme->aspace, &nvme->ctrlr.dev);
 		nvme->dev_alive = 0;
@@ -103,11 +101,11 @@ nvme_term(struct nvme *nvme)
 }
 
 /**
- * Open the function into the address space, memory there for the heap, and the controller with
- * its admin queue in the heap
+ * Open the function into the address space, a heap on dmem, memory of the address space, and the
+ * controller with its admin queue in the heap
  */
 static int
-nvme_open(struct nvme *nvme, struct upcie_aspace *aspace, const char *bdf)
+nvme_open(struct nvme *nvme, struct upcie_aspace *aspace, struct dmamem *dmem, const char *bdf)
 {
 	int err;
 
@@ -119,15 +117,7 @@ nvme_open(struct nvme *nvme, struct upcie_aspace *aspace, const char *bdf)
 	}
 	nvme->dev_alive = 1;
 
-	err = upcie_aspace_mem_alloc(aspace, &nvme->mem, HEAP_NBYTES);
-	if (err) {
-		printf("FAILED: upcie_aspace_mem_alloc(); err(%d); are hugepages reserved?\n",
-		       err);
-		return err;
-	}
-	nvme->mem_alive = 1;
-
-	err = dmamem_heap_init(&nvme->heap, &nvme->mem.dmem, 4096);
+	err = dmamem_heap_init(&nvme->heap, dmem, 4096);
 	if (err) {
 		printf("FAILED: dmamem_heap_init(); err(%d)\n", err);
 		return err;
@@ -205,7 +195,7 @@ nvme_init(struct nvme *nvme, struct upcie_aspace *aspace, const char *bdf)
 {
 	int err;
 
-	err = nvme_open(nvme, aspace, bdf);
+	err = nvme_open(nvme, aspace, &aspace->mem.dmem, bdf);
 	if (err) {
 		return err;
 	}
@@ -244,9 +234,9 @@ main(int argc, char **argv)
 		printf("FAILED: pci_func_driver(%s); err(%d)\n", argv[1], err);
 		return 1;
 	}
-	err = upcie_aspace_open(&aspace, aspace_kind(driver));
+	err = upcie_aspace_open(&aspace, aspace_kind(driver), HEAP_NBYTES);
 	if (err) {
-		printf("FAILED: upcie_aspace_open(); err(%d)\n", err);
+		printf("FAILED: upcie_aspace_open(); err(%d); are hugepages reserved?\n", err);
 		return 1;
 	}
 
@@ -256,7 +246,9 @@ main(int argc, char **argv)
 	}
 
 	nvme_term(&nvme);
-	upcie_aspace_close(&aspace);
+	if (!nvme.keep) {
+		upcie_aspace_close(&aspace);
+	}
 
 	return err ? 1 : 0;
 }

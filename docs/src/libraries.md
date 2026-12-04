@@ -42,9 +42,10 @@ The descriptions below follow the bottom-up layering.
   and the device and region information as vfio-pci gives it.
 
 `upcie_aspace.h`
-: The address space a driver opens its devices into, and takes the memory
-  they reach from: the IOAS of an iommufd, a type1 container, or none, by
-  physical address. Devices of one IOMMU group go into one address space.
+: The address space a driver opens, with the memory its devices reach, and
+  then opens its devices into: the IOAS of an iommufd, a type1 container, or
+  none, by physical address. Devices of one IOMMU group go into one address
+  space.
 
 ## Host memory
 
