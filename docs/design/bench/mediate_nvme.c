@@ -119,15 +119,9 @@ random_slba(struct client *c, uint64_t *seed)
 static int
 ctrlr_open(struct nvme *nvme, const char *bdf)
 {
-	char cdev_path[PATH_MAX] = {0};
 	int err;
 
 	nvme->backend = NVME_BACKEND_VFIO_IOMMUFD;
-	err = resolve_vfio_cdev(bdf, cdev_path, sizeof(cdev_path));
-	if (err) {
-		printf("FAILED: resolve_vfio_cdev(%s); err(%d)\n", bdf, err);
-		return err;
-	}
 	err = dmamem_from_memfd(&nvme->dmem, &g_iommufd, HEAP_NBYTES, HUGEPGSZ);
 	if (err) {
 		printf("FAILED: dmamem_from_memfd(); err(%d)\n", err);
@@ -140,11 +134,15 @@ ctrlr_open(struct nvme *nvme, const char *bdf)
 		return err;
 	}
 	nvme->heap_alive = 1;
-	nvme_dmamem_vfio_ctx_init(&nvme->attach.iommufd);
-	err = nvme_controller_open_dmamem_vfio(&nvme->ctrlr, &nvme->attach.iommufd, &g_iommufd,
-					       &nvme->heap, cdev_path);
+	err = upcie_device_open_vfio_cdev(&nvme->ctrlr.dev, bdf, &g_iommufd);
 	if (err) {
-		printf("FAILED: nvme_controller_open_dmamem_vfio(%s); err(%d)\n", cdev_path, err);
+		printf("FAILED: upcie_device_open_vfio_cdev(%s); err(%d)\n", bdf, err);
+		return err;
+	}
+	nvme->dev_alive = 1;
+	err = nvme_controller_open_dmamem(&nvme->ctrlr, &nvme->heap);
+	if (err) {
+		printf("FAILED: nvme_controller_open_dmamem(%s); err(%d)\n", bdf, err);
 		return err;
 	}
 	nvme->ctrlr_alive = 1;

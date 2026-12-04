@@ -2,83 +2,16 @@
 // Copyright (c) Simon Andreas Frimann Lund <os@safl.dk>
 
 /**
- * NVMe controller bring-up helpers shared across the vfio-pci and uio backings
- * ============================================================================
+ * NVMe controller bring-up helpers on a mapped BAR0
+ * =================================================
  *
- * From a caller-supplied vfio device fd, acquire BAR0 and drive the
- * NVMe controller enable and shutdown sequence. nvme_controller_open_dmamem_vfio,
- * nvme_controller_open_dmamem_type1 and nvme_controller_open_dmamem_uio
- * share it once they have BAR0; how BAR0 was obtained and how DMA is
- * mapped stay with each caller.
+ * The NVMe controller reset, enable and shutdown sequences, as
+ * nvme_controller_open_dmamem() and nvme_controller_close_dmamem() drive them
+ * once BAR0 is mapped, whatever the backend.
  *
  * @file nvme_controller_vfio_pci.h
  * @version 0.13.0
  */
-
-/**
- * Enable PCI bus master on a vfio device via config-space write.
- *
- * The controller needs BM=1 to DMA into any host- or peer-mapped
- * memory, regardless of which DMA API installed the mapping.
- */
-static inline int
-nvme_vfio_pci_bus_master_enable(int device_fd)
-{
-	return vfio_device_bus_master(device_fd, 1);
-}
-
-/**
- * Acquire BAR0 for the given vfio device.
- *
- * Enables bus master, mmap's BAR0 through the vfio fd, and populates
- * ctrlr->func.bars[0] so the submit/reap primitives can find the
- * doorbell region.
- *
- * @param device_fd      Open vfio device fd (obtained from a group or
- *                       from an iommufd cdev bind).
- * @param ctrlr          Controller descriptor; func.bars[0] is filled in.
- * @param bar0_out       On success, the mmap'd BAR0 base.
- * @param bar0_size_out  On success, the mapping length.
- *
- * @return 0 on success, negative errno on error.
- */
-static inline int
-nvme_vfio_pci_acquire_bar0(int device_fd, struct nvme_controller *ctrlr, void **bar0_out,
-			   size_t *bar0_size_out)
-{
-	struct vfio_region_info region = {0};
-	void *bar0;
-	int err;
-
-	err = nvme_vfio_pci_bus_master_enable(device_fd);
-	if (err) {
-		UPCIE_DEBUG("FAILED: nvme_vfio_pci_bus_master_enable(); err(%d)", err);
-		return err;
-	}
-
-	region.index = VFIO_PCI_BAR0_REGION_INDEX;
-	err = vfio_device_get_region_info(device_fd, &region);
-	if (err < 0) {
-		UPCIE_DEBUG("FAILED: vfio_device_get_region_info(); errno(%d)", errno);
-		return -errno;
-	}
-
-	bar0 = vfio_map_region(device_fd, region.size, region.offset);
-	if (bar0 == MAP_FAILED) {
-		UPCIE_DEBUG("FAILED: vfio_map_region(); errno(%d)", errno);
-		return -errno;
-	}
-
-	ctrlr->func.bars[0].region = bar0;
-	ctrlr->func.bars[0].size = region.size;
-	ctrlr->func.bars[0].id = 0;
-	ctrlr->func.bars[0].fd = device_fd;
-
-	*bar0_out = bar0;
-	*bar0_size_out = region.size;
-
-	return 0;
-}
 
 /**
  * Read CAP, derive the controller's timeouts, disable the controller, wait

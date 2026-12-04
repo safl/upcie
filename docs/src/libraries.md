@@ -35,6 +35,12 @@ The descriptions below follow the bottom-up layering.
 : Wraps the Linux VFIO ioctls with helpers and structs for managing containers,
   IOMMU groups, and devices, including DMA mapping into the IOMMU.
 
+`upcie_device.h`
+: The handle of a PCIe function opened through a vfio cdev with iommufd, a
+  vfio type1 group, or `uio_pci_generic`, which a device server embeds in its
+  own: BAR mapping, the configuration space, Bus Master Enable, function reset,
+  and the device and region information as vfio-pci gives it.
+
 ## Host memory
 
 `hostmem.h`
@@ -174,23 +180,19 @@ basic NVMe over PCIe.
   CSTS, AQA, DB).
 
 `nvme_controller.h`
-: The `struct nvme_controller` the driver is built around: the PCIe function
-  and its mapped BAR0, the admin queue pair, the queue-identifier bitmap and
-  the register values read at open.
+: The `struct nvme_controller` the driver is built around: the device it is
+  on, as a `struct upcie_device` the caller opens, the admin queue pair, the
+  queue-identifier bitmap and the register values read at open.
 
-`nvme_controller_dmamem_vfio.h`, `nvme_controller_dmamem_uio.h`,
-`nvme_controller_dmamem_type1.h`
-: Opening and closing a controller with its queues on a `dmamem_heap`, one per
-  way of reaching the device: a vfio device file with iommufd, `resource0`
-  under `uio_pci_generic` with physical addresses, and a vfio type1 container.
-  The first also holds what all three share once BAR0 is mapped: the admin
-  queue, `nvme_admin_sync_dmamem()`, and creating and deleting I/O queue pairs.
+`nvme_controller_dmamem.h`
+: Opening and closing a controller with its queues on a `dmamem_heap`,
+  whatever the backend of its device: the admin queue,
+  `nvme_admin_sync_dmamem()`, and creating and deleting I/O queue pairs.
 
 `nvme_controller_vfio_pci.h`
-: The bring-up and shutdown the vfio and uio paths share once they have
-  BAR0: acquiring it from a vfio device descriptor, the CC.EN and CSTS.RDY
-  enable sequence, and the CC.SHN and CSTS.SHST shutdown sequence that
-  every path runs before it clears CC.EN.
+: The CC.EN and CSTS.RDY enable sequence, and the CC.SHN and CSTS.SHST
+  shutdown sequence that a close runs before it clears CC.EN, on a mapped
+  BAR0.
 
 `nvme_qpair.h`
 : A `struct nvme_qpair` for a submission and completion queue pair: enqueue,

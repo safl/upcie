@@ -51,8 +51,13 @@ xNVMe ships its client and server together, and serves the old socket beside
 the new one for one release, as section 3 of `device-servers.md` says. The
 order of xNVMe pull requests:
 
-1. Bump `subprojects/upcie.wrap` to the uPCIe release of section 1, with
-   compile fixes only. The HOMI jobs still run `nvme_cplane`.
+1. Bump `subprojects/upcie.wrap` to the uPCIe release of section 1. The
+   NVMe backend opens each device with `upcie_device_open_vfio_cdev()`,
+   `upcie_device_open_uio()` or `upcie_device_open_vfio_type1()` into
+   `ctrlr->dev`, then the controller with `nvme_controller_open_dmamem()`;
+   the three `nvme_controller_open_dmamem_*()` functions and their context
+   structs are gone, and `ctrlr->func` is `ctrlr->dev.func`. Nothing else
+   changes, and the HOMI jobs still run `nvme_cplane`.
 2. Split HOMI's NVMe operations out of the `nvme_cplane` dispatch into
    functions both transports call, and put the heap under one lock. No wire
    change; `test_homi.py` and `test_homi_cuse.py` cover it.
@@ -63,7 +68,8 @@ order of xNVMe pull requests:
    container, and dma-bufs are mapped per controller in `ops.dma_map` by
    `dev_index`. New cijoe tests speak upcie_ipc from Python, as `test_homi.py` does for
    `nvme_cplane` today.
-4. The NVMe domain in the server: the controller's base, admin commands,
+4. The NVMe domain in the server, from `include/upcie/nvme/nvme_server.h`
+   in uPCIe until the NVMe driver moves to xNVMe: the controller's base, admin commands,
    queue pairs in the heap and in client memory, release with the stop
    callback, the status blob, and dma-bufs through `iommu_map_pa`. The
    domain has one message path and two ways to complete it. Without
@@ -128,9 +134,9 @@ order of xNVMe pull requests:
    `nvme_cplane.h` can leave uPCIe after this step.
 
 Nothing in `include/upcie/nvme/` moves into xNVMe for the migration. The
-NVMe domain embeds `nvme_controller_base`, `nvme_ioqpair` and the command and
-completion structures, and uPCIe's own NVMe server test opens controllers
-with them.
+NVMe domain, `nvme_server.h`, serves controllers the application opened and
+handed to it, which is what HOMI does today. It moves to xNVMe with the NVMe
+driver, later.
 
 ## 3. oXIO
 

@@ -124,7 +124,7 @@ nvme_controller_cuda_create_io_qpair(struct nvme_controller *ctrlr,
 	qid = err;
 
 	{
-		uint8_t *bar0 = ctrlr->func.bars[0].region;
+		uint8_t *bar0 = ctrlr->dev.func.bars[0].region;
 		uint64_t cap = nvme_mmio_cap_read(bar0);
 		size_t nbytes = depth * 64;
 

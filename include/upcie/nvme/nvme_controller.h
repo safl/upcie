@@ -43,12 +43,22 @@ UPCIE_STATIC_ASSERT(sizeof(struct nvme_controller_base) == 24,
 		    "nvme_controller_base changed size; another process reads it as it is")
 
 /**
- * This is one way of combining the various components needed
+ * An NVMe controller on a device the caller opened
+ *
+ * The caller opens dev with one of upcie_device_open_uio(),
+ * upcie_device_open_vfio_cdev() and upcie_device_open_vfio_type1(), then
+ * nvme_controller_open_dmamem(); after nvme_controller_close_dmamem() it closes
+ * dev with upcie_device_close().
  */
 struct nvme_controller {
-	struct pci_func func;                 ///< The PCIe function and mapped bars
+	struct upcie_device dev;              ///< The PCIe function, opened by the caller
 	struct nvme_qpair aq;                 ///< Admin qpair
 	uint64_t qids[NVME_QID_BITMAP_WORDS]; ///< Allocation status of IO queues
+
+	size_t aq_sq_offset;  ///< Admin SQ offset in the heap given to open
+	size_t aq_cq_offset;  ///< Admin CQ offset in the heap given to open
+	size_t aq_prp_offset; ///< Admin PRP scratch offset in the heap given to open
+	int aq_alive;         ///< Whether the aq_*_offset hold live allocations
 
 	uint32_t csts; ///< Controller Status Register Value
 
@@ -58,6 +68,18 @@ struct nvme_controller {
 
 	struct nvme_controller_base base; ///< What another process using it needs to know
 };
+
+/**
+ * Zero the controller, but not the device it is on
+ */
+static inline void
+nvme_controller_zero(struct nvme_controller *ctrlr)
+{
+	struct upcie_device dev = ctrlr->dev;
+
+	memset(ctrlr, 0, sizeof(*ctrlr));
+	ctrlr->dev = dev;
+}
 
 /**
  * Sends a Delete I/O Completion Queue admin command for `qid`

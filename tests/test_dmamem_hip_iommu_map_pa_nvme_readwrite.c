@@ -65,7 +65,6 @@ struct rte {
 	struct dmamem gpu_dmem;
 	struct dmamem_iommu_map_pa imp;
 	struct nvme_controller ctrlr;
-	struct nvme_dmamem_vfio_ctx ctx;
 	struct nvme_qpair ioq;
 	size_t ioq_sq, ioq_cq, ioq_prp;
 	uint32_t lba_bytes; ///< LBA size of namespace TEST_NSID, from Identify Namespace
@@ -309,11 +308,15 @@ rte_init(struct rte *rte, const char *bdf, const char *cdev)
 	rte->hip_heap_alive = 1;
 
 	/* Opened before the window is reserved and the heap is mapped; see the file comment. */
-	nvme_dmamem_vfio_ctx_init(&rte->ctx);
-	err = nvme_controller_open_dmamem_vfio(&rte->ctrlr, &rte->ctx, &rte->iommufd,
-					       &rte->host_heap, cdev);
+	err = upcie_device_open_vfio_cdev(&rte->ctrlr.dev, cdev, &rte->iommufd);
 	if (err) {
-		printf("FAILED: nvme_controller_open_dmamem_vfio(%s); err(%d)\n", cdev, err);
+		printf("FAILED: upcie_device_open_vfio_cdev(%s); err(%d)\n", cdev, err);
+		return err;
+	}
+	err = nvme_controller_open_dmamem(&rte->ctrlr, &rte->host_heap);
+	if (err) {
+		printf("FAILED: nvme_controller_open_dmamem(%s); err(%d)\n", cdev, err);
+		upcie_device_close(&rte->ctrlr.dev);
 		return err;
 	}
 
@@ -378,8 +381,9 @@ rte_term(struct rte *rte)
 	if (rte->imp_alive) {
 		dmamem_iommu_map_pa_close(&rte->imp);
 	}
-	if (rte->ctx.dev.fd > 0) {
-		nvme_controller_close_dmamem_vfio(&rte->ctrlr, &rte->ctx, &rte->host_heap);
+	if (rte->ctrlr.dev.device_fd > 0) {
+		nvme_controller_close_dmamem(&rte->ctrlr, &rte->host_heap);
+		upcie_device_close(&rte->ctrlr.dev);
 	}
 
 	if (rte->hip_heap_alive) {

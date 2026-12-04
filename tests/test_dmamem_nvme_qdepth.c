@@ -82,7 +82,6 @@ main(int argc, char *argv[])
 	struct dmamem dmem = {0};
 	struct dmamem_heap heap = {0};
 	struct nvme_controller ctrlr = {0};
-	struct nvme_dmamem_vfio_ctx ctx = {0};
 	struct nvme_qpair ioq = {0};
 	size_t hugepgsz = 2ULL * 1024 * 1024;
 	size_t nhugepages = 8;
@@ -124,14 +123,21 @@ main(int argc, char *argv[])
 		goto out_dmamem;
 	}
 
-	err = nvme_controller_open_dmamem_vfio(&ctrlr, &ctx, &iommufd, &heap, cdev_path);
+	err = upcie_device_open_vfio_cdev(&ctrlr.dev, cdev_path, &iommufd);
 	if (err) {
-		fprintf(stderr, "FAIL: nvme_controller_open_dmamem_vfio() err(%d): %s\n", err,
+		fprintf(stderr, "FAIL: upcie_device_open_vfio_cdev() err(%d): %s\n", err,
 			strerror(-err));
 		goto out_heap;
 	}
 
-	mqes = nvme_reg_cap_get_mqes(nvme_mmio_cap_read(ctrlr.func.bars[0].region));
+	err = nvme_controller_open_dmamem(&ctrlr, &heap);
+	if (err) {
+		fprintf(stderr, "FAIL: nvme_controller_open_dmamem() err(%d): %s\n", err,
+			strerror(-err));
+		goto out_dev;
+	}
+
+	mqes = nvme_reg_cap_get_mqes(nvme_mmio_cap_read(ctrlr.dev.func.bars[0].region));
 	if (mqes < QDEPTH - 1) {
 		printf("SKIP: CAP.MQES(%u) is below depth(%d) - 1\n", mqes, QDEPTH);
 		err = 0;
@@ -168,7 +174,9 @@ main(int argc, char *argv[])
 	}
 
 out_close:
-	nvme_controller_close_dmamem_vfio(&ctrlr, &ctx, &heap);
+	nvme_controller_close_dmamem(&ctrlr, &heap);
+out_dev:
+	upcie_device_close(&ctrlr.dev);
 out_heap:
 	dmamem_heap_term(&heap);
 out_dmamem:

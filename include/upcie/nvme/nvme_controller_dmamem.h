@@ -2,86 +2,23 @@
 // Copyright (c) Simon Andreas Frimann Lund <os@safl.dk>
 
 /**
- * NVMe Controller Extension: dmamem over vfio-cdev + iommufd
- * ==========================================================
+ * NVMe Controller Extension: dmamem
+ * =================================
  *
- * Sibling of nvme_controller_vfio for the vfio-cdev + iommufd + dmamem
- * world. The caller owns the iommufd handle and the target IOAS; this
- * module owns the vfio device attached to that IOAS, the mmap'd BAR0,
- * and the admin queue buffers sub-allocated from a caller-provided
- * dmamem_heap.
+ * An NVMe controller on a device opened with upcie_device.h, whatever the
+ * backend, with its queues sub-allocated from a caller-provided dmamem_heap.
+ * The heap's IOVAs are what the device reaches: an IOAS the device is attached
+ * to through a vfio cdev, a type1 container through a vfio group, or physical
+ * addresses through uio_pci_generic with iommu=pt or iommu=off.
  *
  * The submit/reap path is the existing nvme_qpair primitives; only the
  * SQ/CQ backing (and the DMA-address arithmetic) is different, so the
  * dmamem-backed admin queue reuses nvme_qpair_enqueue,
  * nvme_qpair_sqdb_update, and nvme_qpair_reap_cpl unchanged.
  *
- * @file nvme_controller_dmamem_vfio.h
+ * @file nvme_controller_dmamem.h
  * @version 0.13.0
  */
-
-/**
- * Context for a single NVMe controller reached via vfio-cdev + iommufd.
- *
- * The iommufd handle and IOAS are caller-owned. The vfio_device_path
- * (e.g. /dev/vfio/devices/vfio3) identifies the cdev; the caller
- * resolves it from BDF via sysfs, then hands it in.
- */
-struct nvme_dmamem_vfio_ctx {
-	struct iommufd *iommufd;   ///< Not owned; caller lifetime; carries the IOAS id
-	struct vfio_cdev dev;      ///< Owned; vfio cdev bound + attached
-	void *bar0;                ///< mmap'd BAR0
-	size_t bar0_size;          ///< BAR0 mapping length
-	size_t aq_sq_offset;       ///< Admin SQ offset in the caller-provided heap
-	size_t aq_cq_offset;       ///< Admin CQ offset in the caller-provided heap
-	size_t aq_prp_offset;      ///< Admin PRP-scratch offset in the caller-provided heap
-	int attached;              ///< Whether dev is attached to the IOAS
-	int aq_alive;              ///< Whether aq_{sq,cq,prp}_offset hold live allocations
-};
-
-static inline void
-nvme_dmamem_vfio_ctx_init(struct nvme_dmamem_vfio_ctx *ctx)
-{
-	memset(ctx, 0, sizeof(*ctx));
-	ctx->dev.fd = -1;
-}
-
-/**
- * Release the vfio device + BAR0 mapping.
- *
- * The caller-owned iommufd handle and IOAS stay alive.
- */
-static inline int
-nvme_dmamem_vfio_ctx_close(struct nvme_dmamem_vfio_ctx *ctx)
-{
-	int first_err = 0;
-	int err;
-
-	if (ctx->bar0 && ctx->bar0_size) {
-		munmap(ctx->bar0, ctx->bar0_size);
-		ctx->bar0 = NULL;
-		ctx->bar0_size = 0;
-	}
-
-	if (ctx->attached) {
-		err = iommufd_detach(&ctx->dev);
-		if (err && !first_err) {
-			first_err = err;
-		}
-		ctx->attached = 0;
-	}
-
-	if (ctx->dev.fd >= 0) {
-		err = vfio_cdev_close(&ctx->dev);
-		if (err && !first_err) {
-			first_err = err;
-		}
-	}
-
-	nvme_dmamem_vfio_ctx_init(ctx);
-
-	return first_err;
-}
 
 /**
  * Allocate SQ, CQ, and a request pool with per-request PRP-list scratch
@@ -216,76 +153,68 @@ nvme_qpair_dmamem_term(struct nvme_qpair *qp, struct dmamem_heap *heap, size_t s
 }
 
 /**
- * Open an NVMe controller through vfio-cdev + iommufd.
+ * Open the NVMe controller on ctrlr->dev, a device the caller opened
  *
- * @param ctrlr           Controller descriptor to populate.
- * @param ctx             Controller context (owned by caller until close).
- * @param iommufd         Open iommufd handle (caller-owned).
- * @param heap            dmamem_heap holding admin queue backing storage.
- *                        The heap must outlive the controller; its SQ/CQ
- *                        offsets are stored in ctx and freed by
- *                        nvme_controller_close_dmamem_vfio.
- * @param vfio_device_path Path to the vfio cdev, e.g. /dev/vfio/devices/vfio3.
+ * Maps BAR0, disables the controller, and only then sets Bus Master: a
+ * controller found enabled still has ASQ and ACQ from whoever used it last,
+ * and must not DMA before CSTS.RDY=0 was seen. Then the admin queue is taken
+ * from heap, the controller is enabled and sent Set Features Number of Queues.
+ * When a step after the reset fails, Bus Master is cleared again before the
+ * admin queue goes back to heap, also if it was set before the open, since the
+ * controller may be left enabled.
  *
- * @return 0 on success, negative errno on error.
+ * @param ctrlr The controller; everything but dev is zeroed
+ * @param heap  dmamem_heap the admin queue is taken from; it must outlive the
+ *              controller, and is given again to nvme_controller_close_dmamem()
+ *
+ * @return 0 on success, negative errno on error, with the controller zeroed
+ *         and dev still open. -EBUSY when a step after the reset failed and Bus
+ *         Master could not be cleared: the admin queue's SQ, CQ and PRP scratch
+ *         stay allocated in heap, and the controller may still DMA into them,
+ *         so the memory under heap must not be released before the process
+ *         ends.
  */
 static inline int
-nvme_controller_open_dmamem_vfio(struct nvme_controller *ctrlr, struct nvme_dmamem_vfio_ctx *ctx,
-			    struct iommufd *iommufd, struct dmamem_heap *heap,
-			    const char *vfio_device_path)
+nvme_controller_open_dmamem(struct nvme_controller *ctrlr, struct dmamem_heap *heap)
 {
 	uint64_t sq_iova = 0, cq_iova = 0;
 	uint64_t cap;
-	void *bar0;
+	uint8_t *bar0;
 	int err;
 
-	if (!ctrlr || !ctx || !iommufd || !heap || !vfio_device_path) {
+	if (!ctrlr || !heap || !ctrlr->dev.backend) {
 		return -EINVAL;
 	}
 
-	memset(ctrlr, 0, sizeof(*ctrlr));
-	nvme_dmamem_vfio_ctx_init(ctx);
-	ctx->iommufd = iommufd;
-
+	nvme_controller_zero(ctrlr);
 	nvme_qid_bitmap_init(ctrlr->qids);
 
-	err = vfio_cdev_open(vfio_device_path, &ctx->dev);
+	err = upcie_device_bar_map(&ctrlr->dev, 0);
 	if (err) {
-		UPCIE_DEBUG("FAILED: vfio_cdev_open('%s'); err(%d)", vfio_device_path, err);
-		goto fail;
+		UPCIE_DEBUG("FAILED: upcie_device_bar_map(BAR0); err(%d)", err);
+		goto out;
 	}
-
-	err = iommufd_bind(iommufd, &ctx->dev);
-	if (err) {
-		UPCIE_DEBUG("FAILED: iommufd_bind(); err(%d)", err);
-		goto fail;
-	}
-
-	err = iommufd_attach(iommufd, &ctx->dev);
-	if (err) {
-		UPCIE_DEBUG("FAILED: iommufd_attach(); err(%d)", err);
-		goto fail;
-	}
-	ctx->attached = 1;
-
-	err = nvme_vfio_pci_acquire_bar0(ctx->dev.fd, ctrlr, &ctx->bar0, &ctx->bar0_size);
-	if (err) {
-		goto fail;
-	}
-	bar0 = ctx->bar0;
+	bar0 = ctrlr->dev.func.bars[0].region;
 
 	err = nvme_controller_reset_via_bar0(ctrlr, bar0, &cap);
 	if (err) {
-		goto fail;
+		goto out;
 	}
 
-	err = nvme_qpair_dmamem_init(&ctrlr->aq, 0, 256, bar0, heap, &ctx->aq_sq_offset,
-				     &ctx->aq_cq_offset, &ctx->aq_prp_offset, &sq_iova, &cq_iova);
+	err = upcie_device_bus_master_set(&ctrlr->dev, 1);
+	if (err) {
+		UPCIE_DEBUG("FAILED: upcie_device_bus_master_set(on); err(%d)", err);
+		goto out;
+	}
+
+	err = nvme_qpair_dmamem_init(&ctrlr->aq, 0, 256, bar0, heap, &ctrlr->aq_sq_offset,
+				     &ctrlr->aq_cq_offset, &ctrlr->aq_prp_offset, &sq_iova,
+				     &cq_iova);
 	if (err) {
 		UPCIE_DEBUG("FAILED: nvme_qpair_dmamem_init(aq); err(%d)", err);
 		goto fail;
 	}
-	ctx->aq_alive = 1;
+	ctrlr->aq_alive = 1;
 
 	nvme_mmio_aq_setup(bar0, sq_iova, cq_iova, ctrlr->aq.depth);
 
@@ -302,72 +231,74 @@ nvme_controller_open_dmamem_vfio(struct nvme_controller *ctrlr, struct nvme_dmam
 	return 0;
 
 fail:
-	if (ctx->aq_alive) {
-		nvme_qpair_dmamem_term(&ctrlr->aq, heap, ctx->aq_sq_offset, ctx->aq_cq_offset,
-				       ctx->aq_prp_offset);
-		ctx->aq_alive = 0;
+	// The controller may be left with CC.EN=1 and the admin queue's addresses; without Bus
+	// Master it cannot reach them. If that cannot be taken away the queue's memory is kept
+	if (upcie_device_bus_master_set(&ctrlr->dev, 0) && ctrlr->aq_alive) {
+		UPCIE_DEBUG("FAILED: upcie_device_bus_master_set(off) after err(%d); keeping the "
+			    "admin queue",
+			    err);
+		free(ctrlr->aq.rpool);
+		err = -EBUSY;
+	} else if (ctrlr->aq_alive) {
+		nvme_qpair_dmamem_term(&ctrlr->aq, heap, ctrlr->aq_sq_offset, ctrlr->aq_cq_offset,
+				       ctrlr->aq_prp_offset);
 	}
-	nvme_dmamem_vfio_ctx_close(ctx);
-	memset(ctrlr, 0, sizeof(*ctrlr));
+out:
+	nvme_controller_zero(ctrlr);
 	return err;
 }
 
 /**
- * Close a controller opened with nvme_controller_open_dmamem_vfio.
+ * Close a controller opened with nvme_controller_open_dmamem()
  *
- * Notifies the controller of shutdown, disables it, munmaps BAR0,
- * releases the vfio device attachment, and releases the admin queue's
- * SQ/CQ back to heap (using the offsets ctx recorded at open). The
- * dmamem_heap itself stays with the caller.
+ * Notifies the controller of shutdown and disables it. A controller whose
+ * CSTS.RDY does not drop may still DMA into the admin queue, so Bus Master is
+ * cleared before the queue goes back to heap. A removed controller, reading
+ * all ones, is released without that. With BAR0 not mapped only the queue is
+ * released. dev stays open, with BAR0 mapped; upcie_device_close() closes it.
  *
- * A controller whose CSTS.RDY does not drop may still DMA into the admin
- * queue, so the queue is released only after the device fd is closed:
- * vfio-pci clears Bus Master when the last fd on the device goes.
+ * @param ctrlr The controller; everything but dev is zeroed on return
+ * @param heap  The heap given to nvme_controller_open_dmamem()
  *
- * @param ctrlr  Controller populated by nvme_controller_open_dmamem_vfio;
- *               memset to zero on return.
- * @param ctx    Context populated by nvme_controller_open_dmamem_vfio;
- *               reset to a fresh state on return.
- * @param heap   The same heap that was passed to open; must still be
- *               valid.
- *
- * @return 0 on success; first negative errno encountered during
- * teardown otherwise.
+ * @return 0 on success; the first negative errno of the teardown otherwise.
+ *         -EBUSY when CSTS.RDY did not drop and Bus Master could not be
+ *         cleared: the admin queue stays allocated in heap, as described for
+ *         nvme_controller_open_dmamem().
  */
 static inline int
-nvme_controller_close_dmamem_vfio(struct nvme_controller *ctrlr, struct nvme_dmamem_vfio_ctx *ctx,
-			     struct dmamem_heap *heap)
+nvme_controller_close_dmamem(struct nvme_controller *ctrlr, struct dmamem_heap *heap)
 {
-	size_t sq_offset = ctx->aq_sq_offset;
-	size_t cq_offset = ctx->aq_cq_offset;
-	size_t prp_offset = ctx->aq_prp_offset;
+	uint8_t *bar0 = ctrlr->dev.func.bars[0].region;
 	int first_err = 0;
-	int aq_alive = ctx->aq_alive;
 	int shn_err = 0;
+	int bm_err = 0;
 	int err;
 
-	if (ctx->bar0) {
-		shn_err = nvme_controller_shutdown_via_bar0(ctrlr, ctx->bar0);
-		nvme_mmio_cc_disable(ctx->bar0);
+	if (bar0) {
+		shn_err = nvme_controller_shutdown_via_bar0(ctrlr, bar0);
+		nvme_mmio_cc_disable(bar0);
 		if (ctrlr->base.timeout_ms) {
-			err = nvme_mmio_csts_wait_until_not_ready(ctx->bar0,
-								  ctrlr->base.timeout_ms);
+			err = nvme_mmio_csts_wait_until_not_ready(bar0, ctrlr->base.timeout_ms);
 			if (err) {
 				first_err = err;
 			}
 		}
+		// Still enabled, it may DMA; -ENODEV is a removed controller, which cannot
+		if (first_err && first_err != -ENODEV) {
+			bm_err = upcie_device_bus_master_set(&ctrlr->dev, 0);
+		}
 	}
 
-	err = nvme_dmamem_vfio_ctx_close(ctx);
-	if (err && !first_err) {
-		first_err = err;
+	if (ctrlr->aq_alive && bm_err) {
+		UPCIE_DEBUG("FAILED: upcie_device_bus_master_set(off) after err(%d); err(%d), "
+			    "keeping the admin queue",
+			    first_err, bm_err);
+		free(ctrlr->aq.rpool);
+		first_err = -EBUSY;
+	} else if (ctrlr->aq_alive) {
+		nvme_qpair_dmamem_term(&ctrlr->aq, heap, ctrlr->aq_sq_offset, ctrlr->aq_cq_offset,
+				       ctrlr->aq_prp_offset);
 	}
-
-	if (aq_alive) {
-		nvme_qpair_dmamem_term(&ctrlr->aq, heap, sq_offset, cq_offset, prp_offset);
-	}
-
-	memset(ctrlr, 0, sizeof(*ctrlr));
 
 	// A shutdown timeout is reported only when the CC.EN=0 sequence and the release that
 	// follow it succeed, so a caller acting on a CSTS.RDY timeout is not shown this instead
@@ -375,6 +306,7 @@ nvme_controller_close_dmamem_vfio(struct nvme_controller *ctrlr, struct nvme_dma
 		first_err = shn_err;
 	}
 
+	nvme_controller_zero(ctrlr);
 	return first_err;
 }
 
@@ -455,7 +387,7 @@ nvme_controller_create_io_qpair_dmamem_at(struct nvme_controller *ctrlr, struct 
 	}
 	qid = err;
 
-	err = nvme_qpair_dmamem_init(qp, qid, depth, ctrlr->func.bars[0].region, heap,
+	err = nvme_qpair_dmamem_init(qp, qid, depth, ctrlr->dev.func.bars[0].region, heap,
 				     sq_offset_out, cq_offset_out, prp_offset_out, &sq_dmamem_iova,
 				     &cq_dmamem_iova);
 	if (err) {
@@ -585,8 +517,8 @@ nvme_controller_create_io_qpair_dmamem(struct nvme_controller *ctrlr, struct nvm
  */
 static inline int
 nvme_controller_delete_io_qpair_dmamem(struct nvme_controller *ctrlr, struct nvme_qpair *qp,
-				       struct dmamem_heap *heap, size_t sq_offset, size_t cq_offset,
-				       size_t prp_offset)
+				       struct dmamem_heap *heap, size_t sq_offset,
+				       size_t cq_offset, size_t prp_offset)
 {
 	struct nvme_command cmd = {0};
 	struct nvme_completion cpl = {0};
@@ -611,8 +543,8 @@ nvme_controller_delete_io_qpair_dmamem(struct nvme_controller *ctrlr, struct nvm
 	}
 
 	if (first_err) {
-		UPCIE_DEBUG("FAILED: delete(qid=%u); err(%d), keeping its memory and its id",
-			    qid, first_err);
+		UPCIE_DEBUG("FAILED: delete(qid=%u); err(%d), keeping its memory and its id", qid,
+			    first_err);
 
 		return first_err;
 	}

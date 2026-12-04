@@ -38,10 +38,6 @@ struct runtime {
 	struct dmamem dmem;
 	struct dmamem_heap heap;
 	struct nvme_controller ctrlr;
-	union {
-		struct nvme_dmamem_uio_ctx uio;
-		struct nvme_dmamem_vfio_ctx vfio;
-	} attach;
 	size_t desc_off;
 	int heap_fd;
 	int hp_alive, iommufd_alive, ioas_alive, dmem_alive, heap_alive, ctrlr_alive;
@@ -93,12 +89,9 @@ runtime_term(struct runtime *rt)
 		dmamem_heap_free(&rt->heap, rt->desc_off);
 	}
 	if (rt->ctrlr_alive) {
-		if (rt->use_vfio) {
-			nvme_controller_close_dmamem_vfio(&rt->ctrlr, &rt->attach.vfio, &rt->heap);
-		} else {
-			nvme_controller_close_dmamem_uio(&rt->ctrlr, &rt->attach.uio, &rt->heap);
-		}
+		nvme_controller_close_dmamem(&rt->ctrlr, &rt->heap);
 	}
+	upcie_device_close(&rt->ctrlr.dev);
 	if (rt->heap_alive) {
 		dmamem_heap_term(&rt->heap);
 	}
@@ -161,12 +154,14 @@ runtime_init(struct runtime *rt, const char *bdf, int use_vfio)
 		}
 		rt->heap_alive = 1;
 
-		nvme_dmamem_vfio_ctx_init(&rt->attach.vfio);
-		err = nvme_controller_open_dmamem_vfio(&rt->ctrlr, &rt->attach.vfio, &rt->iommufd,
-						       &rt->heap, cdev);
+		err = upcie_device_open_vfio_cdev(&rt->ctrlr.dev, cdev, &rt->iommufd);
 		if (err) {
-			printf("# FAILED: nvme_controller_open_dmamem_vfio(%s); err(%d)\n", cdev,
-			       err);
+			printf("# FAILED: upcie_device_open_vfio_cdev(%s); err(%d)\n", cdev, err);
+			return err;
+		}
+		err = nvme_controller_open_dmamem(&rt->ctrlr, &rt->heap);
+		if (err) {
+			printf("# FAILED: nvme_controller_open_dmamem(%s); err(%d)\n", cdev, err);
 			return err;
 		}
 		rt->ctrlr_alive = 1;
@@ -193,11 +188,14 @@ runtime_init(struct runtime *rt, const char *bdf, int use_vfio)
 		}
 		rt->heap_alive = 1;
 
-		nvme_dmamem_uio_ctx_init(&rt->attach.uio);
-		err = nvme_controller_open_dmamem_uio(&rt->ctrlr, &rt->attach.uio, &rt->heap, bdf);
+		err = upcie_device_open_uio(&rt->ctrlr.dev, bdf);
 		if (err) {
-			printf("# FAILED: nvme_controller_open_dmamem_uio(%s); err(%d)\n", bdf,
-			       err);
+			printf("# FAILED: upcie_device_open_uio(%s); err(%d)\n", bdf, err);
+			return err;
+		}
+		err = nvme_controller_open_dmamem(&rt->ctrlr, &rt->heap);
+		if (err) {
+			printf("# FAILED: nvme_controller_open_dmamem(%s); err(%d)\n", bdf, err);
 			return err;
 		}
 		rt->ctrlr_alive = 1;
@@ -286,9 +284,9 @@ view_init(struct view *v, int heap_fd, size_t heap_nbytes, int bar0_fd, size_t b
 
 	memset(&v->ctrlr, 0, sizeof(v->ctrlr));
 	v->ctrlr.base = *base;
-	v->ctrlr.func.bars[0].region = v->bar0;
-	v->ctrlr.func.bars[0].size = bar0_nbytes;
-	v->ctrlr.func.bars[0].fd = -1;
+	v->ctrlr.dev.func.bars[0].region = v->bar0;
+	v->ctrlr.dev.func.bars[0].size = bar0_nbytes;
+	v->ctrlr.dev.func.bars[0].fd = -1;
 
 	return 0;
 }
@@ -389,8 +387,9 @@ main(int argc, char *argv[])
 	printf("allocation: qid(%u) depth(%u) sq_offset(0x%" PRIx64 ") cq_offset(0x%" PRIx64 ")\n",
 	       allocation.qid, allocation.depth, allocation.sq_offset, allocation.cq_offset);
 
-	err = view_init(&view, rt.heap_fd, rt.dmem.size, rt.ctrlr.func.bars[0].fd,
-			rt.ctrlr.func.bars[0].size, &rt.ctrlr.base, rt.desc_off);
+	err = view_init(&view, rt.heap_fd, rt.dmem.size,
+			rt.use_vfio ? rt.ctrlr.dev.device_fd : rt.ctrlr.dev.func.bars[0].fd,
+			rt.ctrlr.dev.func.bars[0].size, &rt.ctrlr.base, rt.desc_off);
 	if (err) {
 		goto exit;
 	}
@@ -404,9 +403,9 @@ main(int argc, char *argv[])
 	}
 
 	if (((char *)rebuilt.sqdb - (char *)view.bar0) !=
-		    ((char *)qpair.sqdb - (char *)rt.ctrlr.func.bars[0].region) ||
+		    ((char *)qpair.sqdb - (char *)rt.ctrlr.dev.func.bars[0].region) ||
 	    ((char *)rebuilt.cqdb - (char *)view.bar0) !=
-		    ((char *)qpair.cqdb - (char *)rt.ctrlr.func.bars[0].region)) {
+		    ((char *)qpair.cqdb - (char *)rt.ctrlr.dev.func.bars[0].region)) {
 		printf("# FAILED: rebuilt queue rings a different doorbell\n");
 		err = -EIO;
 		goto exit;
