@@ -33,7 +33,7 @@
 #define SERVER_SQ_NSLOTS 64
 #define SERVER_CQ_NSLOTS 16
 #define SERVER_CREDITS SERVER_CQ_NSLOTS ///< A credit per entry of the completion ring
-#define DESCRIBED_PAGE_SIZE 12345           ///< Makes the mapper describe the mapping in the heap
+#define DESCRIBED_PAGE_SIZE (1U << 30)  ///< Makes the mapper describe the mapping in the heap
 #define TAKE_MAX 16
 #define PENDING_MAX 1024
 #define BUF_NBYTES (64 * 1024)
@@ -2326,6 +2326,75 @@ out:
 }
 
 /**
+ * The base refuses a DMA_MAP whose flags, argsz or page_size it does not
+ * define, before any mapper sees it, and zeroes the reply's reserved field
+ */
+static int
+test_dma_map_arguments_are_checked(void)
+{
+	static struct upcie_server srv;
+	const struct {
+		const char *name;
+		uint32_t flags, page_size, argsz;
+	} cases[] = {
+		{"an undefined flag", UPCIE_IPC_DMA_MAP_FLAG_READ | 0x80000000U, 4096, 0},
+		{"no access", UPCIE_IPC_DMA_MAP_FLAG_DMABUF, 4096, 0},
+		{"a granule not a power of two", UPCIE_IPC_DMA_MAP_FLAG_READ, 3 * 4096, 0},
+		{"argsz past the message", UPCIE_IPC_DMA_MAP_FLAG_READ, 4096, 1000000},
+	};
+	struct upcie_ipc_dma_map map;
+	int reply_fds[UPCIE_IPC_FDS_MAX];
+	uint32_t reply_nfds = 0;
+	int sv[2], fd, n, ret = -1;
+
+	fd = memfd_create("upcie-test-args", MFD_CLOEXEC);
+	if ((fd < 0) || ftruncate(fd, 4096) || upcie_server_init(&srv) ||
+	    socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) || upcie_server_adopt(&srv, sv[0])) {
+		return -1;
+	}
+	srv.ndevs = 1;
+	srv.aspaces[0].kind = UPCIE_IPC_ASPACE_KIND_IOMMUFD;
+	srv.aspaces[0].iova_policy = UPCIE_IPC_IOVA_POLICY_ALLOC;
+	srv.ops = (struct upcie_server_aspace_ops){.dma_map = test_dma_map,
+						   .dma_unmap = test_dma_unmap};
+	srv.conns[0].arranged = 1;
+	srv.conns[0].devs = 1;
+
+	g_dma_map_calls = 0;
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+		map = (struct upcie_ipc_dma_map){
+			.hdr = {.op = UPCIE_IPC_OP_DMA_MAP,
+				.nbytes = sizeof(map),
+				.flags = UPCIE_IPC_HDR_TYPE_COMMAND},
+			.argsz = cases[i].argsz ? cases[i].argsz : sizeof(map) - sizeof(map.hdr),
+			.flags = cases[i].flags,
+			.size = 4096,
+			.page_size = cases[i].page_size};
+		n = upcie_server_dispatch(&srv, &srv.conns[0], &map.hdr, &fd, 1, reply_fds,
+					  &reply_nfds);
+		if ((n != -EINVAL) || g_dma_map_calls) {
+			printf("# FAILED: %s; n(%d) calls(%u)\n", cases[i].name, n,
+			       g_dma_map_calls);
+			goto out;
+		}
+	}
+	map = (struct upcie_ipc_dma_map){
+		.flags = UPCIE_IPC_DMA_MAP_FLAG_READ, .size = 4096, ._rsvd = 0xdeadbeef};
+	n = dispatch_map(&srv, &map, fd);
+	if ((n < 0) || map._rsvd) {
+		printf("# FAILED: a good mapping; n(%d) _rsvd(0x%x)\n", n, map._rsvd);
+		goto out;
+	}
+	ret = 0;
+out:
+	upcie_server_release(&srv, &srv.conns[0]);
+	close(sv[1]);
+	upcie_server_term(&srv);
+	close(fd);
+	return ret;
+}
+
+/**
  * DMA_MAP names a device the client attached to, and ANY_IOVA changes no
  * policy but UPCIE_IPC_IOVA_POLICY_VA
  */
@@ -4312,6 +4381,7 @@ main(void)
 		{"a_peers_descriptors_go_to_fd_close", test_a_peers_descriptors_go_to_fd_close},
 		{"more_descriptors_than_agreed_end_the_connection",
 		 test_more_descriptors_than_agreed_end_the_connection},
+		{"dma_map_arguments_are_checked", test_dma_map_arguments_are_checked},
 		{"an_answer_given_later_acts_as_one_given_at_once",
 		 test_an_answer_given_later_acts_as_one_given_at_once},
 		{"a_channel_the_domain_did_not_close_stays",

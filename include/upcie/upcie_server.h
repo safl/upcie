@@ -2654,7 +2654,13 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 		if (!srv->ops.dma_map) {
 			return -EOPNOTSUPP;
 		}
-		if ((dma->argsz < sizeof(*dma) - sizeof(dma->hdr)) || (nfds != 1) || !dma->size ||
+		if ((dma->argsz < sizeof(*dma) - sizeof(dma->hdr)) ||
+		    (dma->argsz > cmd.nbytes - sizeof(dma->hdr)) || (nfds != 1) || !dma->size ||
+		    (dma->flags &
+		     ~(UPCIE_IPC_DMA_MAP_FLAG_READ | UPCIE_IPC_DMA_MAP_FLAG_WRITE |
+		       UPCIE_IPC_DMA_MAP_FLAG_DMABUF | UPCIE_IPC_DMA_MAP_FLAG_ANY_IOVA)) ||
+		    !(dma->flags & (UPCIE_IPC_DMA_MAP_FLAG_READ | UPCIE_IPC_DMA_MAP_FLAG_WRITE)) ||
+		    (dma->page_size & (dma->page_size - 1)) ||
 		    ((policy == UPCIE_IPC_IOVA_POLICY_VA) &&
 		     (dma->address + dma->size < dma->address))) {
 			return -EINVAL;
@@ -2741,6 +2747,7 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 		dma->address =
 			(conn->mediated && (as->kind != UPCIE_IPC_ASPACE_KIND_DEVICE)) ? 0 : iova;
 		dma->desc_offset = conn->mediated ? UPCIE_IPC_DMA_MAP_NO_DESC : desc_offset;
+		dma->_rsvd = 0;
 		return sizeof(*dma);
 	}
 
