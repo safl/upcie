@@ -225,8 +225,8 @@ upcie_server_notify(int sock, struct upcie_ipc_hdr *msg)
 #define UPCIE_SERVER_WAKES_MAX 64        ///< Wake-ups upcie_server_channel_drain() takes at once
 /** Descriptors a channel may not take: room to accept clients and receive one message */
 #define UPCIE_SERVER_FDS_RESERVE (UPCIE_SERVER_CONNS_MAX + UPCIE_IPC_RECV_FDS_MAX + 16)
-#define UPCIE_SERVER_RING_NENTRIES 256   ///< A ring's entries when the client leaves it to the server
-#define UPCIE_SERVER_RING_NENTRIES_MAX 4096 ///< A ring's entries at most
+#define UPCIE_SERVER_RING_NSLOTS 256   ///< A ring's entries when the client leaves it to the server
+#define UPCIE_SERVER_RING_NSLOTS_MAX 4096 ///< A ring's entries at most
 
 /**
  * A message the client's socket could not take yet, in a connection's outbox
@@ -376,12 +376,13 @@ struct upcie_server_channel {
 	uint64_t mem_nbytes;
 	struct upcie_ipc_ring *sq; ///< The submission ring, written by the client
 	struct upcie_ipc_ring *cq; ///< The completion ring, written by the server
-	uint8_t *sq_entries;
-	uint8_t *cq_entries;
-	uint32_t sq_nentries;
-	uint32_t cq_nentries;
-	uint32_t sq_entry_nbytes;
-	uint32_t cq_entry_nbytes;
+	uint8_t *sq_slots;
+	uint8_t *cq_slots;
+	uint32_t sq_nslots;
+	uint32_t cq_nslots;
+	uint32_t sq_slot_nbytes;
+	uint32_t cq_slot_nbytes;
+	uint32_t sq_entry_slots_max;
 	void *domain; ///< The domain's state for the channel; the base does not touch it
 	int wake_fd;   ///< The server's end of the channel's wake socket
 	int wake_peer; ///< The client's end until the reply passed it, then -1
@@ -554,11 +555,12 @@ struct upcie_server_domain {
 		      uint8_t arrangement);
 
 	/**
-	 * A channel's request, a power of two of at least
-	 * UPCIE_IPC_RING_ENTRY_NBYTES_MIN; 0 when the domain takes none
+	 * A slot of a channel's submission ring, a power of two of at least
+	 * UPCIE_IPC_RING_SLOT_NBYTES_MIN; 0 when the domain takes no requests
 	 */
-	uint32_t sq_entry_nbytes;
-	uint32_t cq_entry_nbytes; ///< A channel's completion, likewise
+	uint32_t sq_slot_nbytes;
+	uint32_t cq_slot_nbytes;     ///< A slot of the completion ring, and a completion, likewise
+	uint32_t sq_entry_slots_max; ///< The most slots a request may take; 0 for 1
 
 	/**
 	 * A channel was created; start taking from it. msg holds the reply's
@@ -2007,17 +2009,16 @@ upcie_server_fds_room(const struct upcie_server *srv)
 }
 
 static inline int
-upcie_server_ring_nentries(uint32_t proposed, uint32_t *nentries)
+upcie_server_ring_nslots(uint32_t proposed, uint32_t *nslots)
 {
 	if (!proposed) {
-		*nentries = UPCIE_SERVER_RING_NENTRIES;
+		*nslots = UPCIE_SERVER_RING_NSLOTS;
 		return 0;
 	}
 	if (proposed & (proposed - 1)) {
 		return -EINVAL;
 	}
-	*nentries = (proposed < UPCIE_SERVER_RING_NENTRIES_MAX) ? proposed
-								 : UPCIE_SERVER_RING_NENTRIES_MAX;
+	*nslots = (proposed < UPCIE_SERVER_RING_NSLOTS_MAX) ? proposed : UPCIE_SERVER_RING_NSLOTS_MAX;
 
 	return 0;
 }
@@ -2034,13 +2035,13 @@ upcie_server_channel_create(struct upcie_server *srv, struct upcie_server_conn *
 	const size_t nbytes_max =
 		(conn->msg_nbytes_max < buf_nbytes) ? conn->msg_nbytes_max : buf_nbytes;
 	const struct upcie_server_domain *dom = &srv->domain;
-	uint32_t esz[2] = {dom->sq_entry_nbytes, dom->cq_entry_nbytes};
+	uint32_t esz[2] = {dom->sq_slot_nbytes, dom->cq_slot_nbytes};
 	struct upcie_server_channel *ch;
 	uint64_t page;
 	int slot = -1, err;
 
 	// A client's channels outlive it until the domain's release
-	if (!dom->sq_entry_nbytes || !dom->channel_open || !dom->channel_close || !dom->release) {
+	if (!dom->sq_slot_nbytes || !dom->channel_open || !dom->channel_close || !dom->release) {
 		return -ENOSYS;
 	}
 	// The reply carries the memory and the wake socket
@@ -2048,7 +2049,7 @@ upcie_server_channel_create(struct upcie_server *srv, struct upcie_server_conn *
 		return -EMSGSIZE;
 	}
 	for (int i = 0; i < 2; ++i) {
-		if ((esz[i] < UPCIE_IPC_RING_ENTRY_NBYTES_MIN) || (esz[i] & (esz[i] - 1))) {
+		if ((esz[i] < UPCIE_IPC_RING_SLOT_NBYTES_MIN) || (esz[i] & (esz[i] - 1))) {
 			return -EINVAL;
 		}
 	}
@@ -2075,21 +2076,26 @@ upcie_server_channel_create(struct upcie_server *srv, struct upcie_server_conn *
 	ch->srv = srv;
 	ch->conn = conn;
 	ch->dev_index = cmd->hdr.dev_index;
-	ch->sq_entry_nbytes = dom->sq_entry_nbytes;
-	ch->cq_entry_nbytes = dom->cq_entry_nbytes;
-	err = upcie_server_ring_nentries(cmd->sq_nentries, &ch->sq_nentries);
+	ch->sq_slot_nbytes = dom->sq_slot_nbytes;
+	ch->cq_slot_nbytes = dom->cq_slot_nbytes;
+	err = upcie_server_ring_nslots(cmd->sq_nslots, &ch->sq_nslots);
 	if (!err) {
-		err = upcie_server_ring_nentries(cmd->cq_nentries, &ch->cq_nentries);
+		err = upcie_server_ring_nslots(cmd->cq_nslots, &ch->cq_nslots);
 	}
 	if (err) {
 		free(ch);
 		return err;
 	}
 	memset((uint8_t *)cmd + sizeof(cmd->hdr), 0, sizeof(*cmd) - sizeof(cmd->hdr));
-	cmd->sq_nentries = ch->sq_nentries;
-	cmd->cq_nentries = ch->cq_nentries;
-	cmd->sq_entry_nbytes = ch->sq_entry_nbytes;
-	cmd->cq_entry_nbytes = ch->cq_entry_nbytes;
+	cmd->sq_nslots = ch->sq_nslots;
+	cmd->cq_nslots = ch->cq_nslots;
+	cmd->sq_slot_nbytes = ch->sq_slot_nbytes;
+	cmd->cq_slot_nbytes = ch->cq_slot_nbytes;
+	ch->sq_entry_slots_max = dom->sq_entry_slots_max ? dom->sq_entry_slots_max : 1;
+	if (ch->sq_entry_slots_max > ch->sq_nslots) {
+		ch->sq_entry_slots_max = ch->sq_nslots;
+	}
+	cmd->sq_entry_slots_max = ch->sq_entry_slots_max;
 	cmd->channel_id = (uint32_t)slot + 1;
 
 	page = (uint64_t)sysconf(_SC_PAGESIZE);
@@ -2122,9 +2128,9 @@ upcie_server_channel_create(struct upcie_server *srv, struct upcie_server_conn *
 		ch->wake_peer = sv[1];
 	}
 	ch->sq = ch->mem;
-	ch->sq_entries = (uint8_t *)ch->mem + sizeof(struct upcie_ipc_ring);
+	ch->sq_slots = (uint8_t *)ch->mem + sizeof(struct upcie_ipc_ring);
 	ch->cq = (void *)((uint8_t *)ch->mem + upcie_ipc_channel_cq_offset(cmd));
-	ch->cq_entries = (uint8_t *)ch->cq + sizeof(struct upcie_ipc_ring);
+	ch->cq_slots = (uint8_t *)ch->cq + sizeof(struct upcie_ipc_ring);
 	ch->id = cmd->channel_id;
 	conn->channels[slot] = ch;
 
@@ -3065,14 +3071,26 @@ upcie_server_outbox(struct upcie_server *srv, struct upcie_server_conn *conn, ui
 }
 
 /**
+ * The room upcie_server_channel_take() gives each request: the slots of the
+ * longest request the channel takes
+ */
+static inline size_t
+upcie_server_channel_entry_nbytes(const struct upcie_server_channel *ch)
+{
+	return (size_t)ch->sq_entry_slots_max * ch->sq_slot_nbytes;
+}
+
+/**
  * Take requests from a channel's submission ring
  *
- * Copies up to max requests into entries, each sq_entry_nbytes long, as many
- * as the ring holds and the channel's free credits allow, and gives their
- * slots back to the client. A channel has a credit per entry of its
- * completion ring; a domain that lets the device hold fewer requests of a
- * channel passes a smaller max. Called by the domain's taker; the domain
- * checks each copy, and completes every request it took exactly once.
+ * Copies up to max requests into entries, one per
+ * upcie_server_channel_entry_nbytes(), each its nslots slots long, as many as
+ * the ring holds and the channel's free credits allow, and gives their slots
+ * back to the client. A channel has a credit per slot of its completion ring,
+ * and a request takes one whatever its slots; a domain that lets the device
+ * hold fewer requests of a channel passes a smaller max. Called by the
+ * domain's taker; the domain checks each copy, and completes every request it
+ * took exactly once.
  *
  * @return The requests taken, or -EPROTO when the client broke the rules of
  *         its rings, after which the domain stops taking from the channel and
@@ -3081,27 +3099,38 @@ upcie_server_outbox(struct upcie_server *srv, struct upcie_server_conn *conn, ui
 static inline int
 upcie_server_channel_take(struct upcie_server_channel *ch, void *entries, uint32_t max)
 {
+	const size_t stride = upcie_server_channel_entry_nbytes(ch), ssz = ch->sq_slot_nbytes;
+	const uint32_t mask = ch->sq_nslots - 1;
 	uint32_t tail = __atomic_load_n(&ch->sq->tail, __ATOMIC_ACQUIRE);
 	uint32_t cq_head = __atomic_load_n(&ch->cq->head, __ATOMIC_ACQUIRE);
 	uint32_t avail = tail - ch->sq_head;
 	uint32_t unconsumed = ch->cq_tail - cq_head;
-	uint32_t held, n;
+	uint32_t held, credits, n = 0, used = 0;
 
-	if ((avail > ch->sq_nentries) || (unconsumed > ch->cq_nentries)) {
+	if ((avail > ch->sq_nslots) || (unconsumed > ch->cq_nslots)) {
 		return -EPROTO;
 	}
 	held = ch->inflight + unconsumed;
-	n = (held < ch->cq_nentries) ? ch->cq_nentries - held : 0;
-	n = (avail < n) ? avail : n;
-	n = (max < n) ? max : n;
+	credits = (held < ch->cq_nslots) ? ch->cq_nslots - held : 0;
 
-	for (uint32_t i = 0; i < n; ++i) {
-		uint32_t index = (ch->sq_head + i) & (ch->sq_nentries - 1);
+	while ((n < max) && (n < credits) && (used < avail)) {
+		uint8_t *out = (uint8_t *)entries + (size_t)n * stride;
+		uint32_t nslots;
 
-		memcpy((uint8_t *)entries + (size_t)i * ch->sq_entry_nbytes,
-		       ch->sq_entries + (size_t)index * ch->sq_entry_nbytes, ch->sq_entry_nbytes);
+		// The length is read from the copy, which the client cannot change
+		memcpy(out, ch->sq_slots + (size_t)((ch->sq_head + used) & mask) * ssz, ssz);
+		memcpy(&nslots, out + offsetof(struct upcie_ipc_ring_req, nslots), sizeof(nslots));
+		if (!nslots || (nslots > ch->sq_entry_slots_max) || (nslots > avail - used)) {
+			return -EPROTO;
+		}
+		for (uint32_t j = 1; j < nslots; ++j) {
+			memcpy(out + j * ssz,
+			       ch->sq_slots + (size_t)((ch->sq_head + used + j) & mask) * ssz, ssz);
+		}
+		used += nslots;
+		n += 1;
 	}
-	ch->sq_head += n;
+	ch->sq_head += used;
 	ch->inflight += n;
 	if (n) {
 		__atomic_store_n(&ch->sq->head, ch->sq_head, __ATOMIC_RELEASE);
@@ -3113,16 +3142,16 @@ upcie_server_channel_take(struct upcie_server_channel *ch, void *entries, uint32
 /**
  * Place the completion of a request taken from a channel
  *
- * The completion, cq_entry_nbytes long and starting with struct
+ * The completion, cq_slot_nbytes long and starting with struct
  * upcie_ipc_ring_cpl, reaches the client with upcie_server_channel_publish().
  * The credits leave room for it, so this never waits for the client.
  */
 static inline void
 upcie_server_channel_complete(struct upcie_server_channel *ch, const void *cpl)
 {
-	uint32_t index = ch->cq_tail & (ch->cq_nentries - 1);
+	uint32_t index = ch->cq_tail & (ch->cq_nslots - 1);
 
-	memcpy(ch->cq_entries + (size_t)index * ch->cq_entry_nbytes, cpl, ch->cq_entry_nbytes);
+	memcpy(ch->cq_slots + (size_t)index * ch->cq_slot_nbytes, cpl, ch->cq_slot_nbytes);
 	ch->cq_tail += 1;
 	ch->inflight -= 1;
 }
@@ -3202,7 +3231,7 @@ upcie_server_channel_waits_for(const struct upcie_server_channel *ch)
 	if (tail == ch->sq_head) {
 		want |= UPCIE_IPC_RING_FLAG_NEED_WAKEUP;
 	}
-	if (ch->inflight + (uint32_t)(ch->cq_tail - cq_head) >= ch->cq_nentries) {
+	if (ch->inflight + (uint32_t)(ch->cq_tail - cq_head) >= ch->cq_nslots) {
 		want |= UPCIE_IPC_RING_FLAG_NEED_CREDIT;
 	}
 

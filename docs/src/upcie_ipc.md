@@ -728,10 +728,12 @@ Its own statuses:
 ### UPCIE_IPC_OP_CHANNEL_CREATE
 
 The client MUST be attached to the device that `dev_index` names, in either
-arrangement. The command proposes the entries of each ring, each a power of
-two, or zero for the server's choice. The server answers with the entries
-each ring has, at most those proposed and a power of two, and the length of
-each ring's entries, which the domain sets. The reply carries two
+arrangement. The command proposes the slots of each ring, each a power of
+two, or zero for the server's choice. The server answers with the slots each
+ring has, at most those proposed and a power of two, the length of each
+ring's slots, which the domain sets, and in `sq_entry_slots_max` the most
+slots a request may take, from 1 to the submission ring's slots. The reply
+carries two
 descriptors: a memfd holding the channel's memory, zeroed, which the client
 maps shared, for reading and writing, and the client's end of the channel's
 wake socket, as section 11 describes. The command carries no descriptor.
@@ -774,7 +776,7 @@ memfd with `F_SEAL_SHRINK` before it maps it, and SHOULD also seal it with
 Its own statuses:
 
 * `ENOSYS`: the server's domain defines no requests for channels.
-* `EINVAL`: a proposed number of entries is neither zero nor a power of two,
+* `EINVAL`: a proposed number of slots is neither zero nor a power of two,
   or the domain does not take the payload.
 * `ENOSPC`: the client holds as many channels as the server gives one client.
 * `EMSGSIZE`: the agreed limit of descriptors is below the reply's two.
@@ -840,7 +842,7 @@ there takes the notices that wait first.
 These rules leave no state in which the client and the server wait for each
 other.
 
-No order holds between the messages on the socket and the entries of a
+No order holds between the messages on the socket and the slots of a
 channel's rings. A domain that needs a notice to reach the client before a
 completion, as output a request wrote, MUST provide the order itself, as by a
 count in the completion that the client compares with the notices it has
@@ -1028,12 +1030,12 @@ tell.
 ```{literalinclude} ../../include/upcie/upcie_ipc_msg.h
 :language: c
 :start-at: "/** In flags: the consumer waits for the producer's tail"
-:end-at: "#define UPCIE_IPC_RING_ENTRY_NBYTES_MIN "
+:end-at: "#define UPCIE_IPC_RING_SLOT_NBYTES_MIN "
 ```
 
 The submission ring's `struct upcie_ipc_ring` is at offset zero of the
 channel's memory, and the completion ring's at the first multiple of 64 bytes
-after the submission ring's entries:
+after the submission ring's slots:
 
 ```{literalinclude} ../../include/upcie/upcie_ipc_msg.h
 :language: c
@@ -1041,22 +1043,28 @@ after the submission ring's entries:
 :end-at: "}"
 ```
 
-A ring's entries follow its `struct upcie_ipc_ring`. A ring has a power of two
-of entries, `nentries`, each of the same length, a power of two of at least
-`UPCIE_IPC_RING_ENTRY_NBYTES_MIN` bytes. `head` and `tail` count entries from
-zero and wrap at 2^32, and the entry counted `n` is at index
-`n & (nentries - 1)`. The ring holds `tail - head` entries, computed modulo
+A ring's slots follow its `struct upcie_ipc_ring`. A ring has a power of two
+of slots, `nslots`, each of the same length, a power of two of at least
+`UPCIE_IPC_RING_SLOT_NBYTES_MIN` bytes. `head` and `tail` count slots from
+zero and wrap at 2^32, and the slot counted `n` is at index
+`n & (nslots - 1)`. The ring holds `tail - head` slots, computed modulo
 2^32. Only the producer writes `tail`, and only the consumer writes `head` and
 `flags`. The client produces the submission ring and consumes the completion
 ring; the server consumes the submission ring and produces the completion
 ring.
 
-A producer MUST finish writing an entry before it writes, with release
-ordering, a `tail` that counts it. A consumer MUST read `tail` with acquire
-ordering before it reads the entries it counts. A consumer MUST finish
-reading an entry before it writes, with release ordering, a `head` past it,
-and a producer MUST read `head` with acquire ordering before it writes the
-entry again.
+A completion takes one slot. A request takes the consecutive slots its
+`nslots` gives, at least one and at most the channel's `sq_entry_slots_max`.
+Its slots follow the one where it starts by count, so a request that starts
+in the ring's last slot continues in its first. A producer MUST write
+`tail` only to count whole requests, never a part of one.
+
+A producer MUST finish writing a request or a completion before it writes,
+with release ordering, a `tail` that counts it. A consumer MUST read `tail`
+with acquire ordering before it reads the slots it counts. A consumer MUST
+finish reading a slot before it writes, with release ordering, a `head` past
+it, and a producer MUST read `head` with acquire ordering before it writes the
+slot again.
 
 A consumer that can take nothing from a ring MAY ask to be woken: it sets in
 the ring's `flags` what it waits for, then reads again what it depends on,
@@ -1126,10 +1134,10 @@ command of the same connection that waits for its answer.
 :end-at: "};"
 ```
 
-Every entry of a submission ring starts with `struct upcie_ipc_ring_req`, and
-every entry of a completion ring with `struct upcie_ipc_ring_cpl`; the domain
-defines the rest. The server MUST complete every request it takes exactly
-once, with the request's `tag`.
+Every request starts with `struct upcie_ipc_ring_req`, and every completion
+with `struct upcie_ipc_ring_cpl`; the domain defines the rest, for a request
+by its slots together. The server MUST complete every request it takes
+exactly once, with the request's `tag`.
 
 When the reply to `UPCIE_IPC_OP_CHANNEL_CREATE` does not set
 `UPCIE_IPC_CHANNEL_FLAG_IN_ORDER`, the server MAY complete the channel's
@@ -1164,7 +1172,7 @@ each of them but `ECANCELED` the request reached no device:
 * `EACCES`: the request would have the device write a region that does not
   allow writes, or read one that does not allow reads.
 * `EPERM`: the domain does not let the client make the request.
-* `EINVAL`: the entry is malformed for the domain.
+* `EINVAL`: the request is malformed for the domain.
 * `ECANCELED`: the server aborted the request, as "Aborted requests" below
   describes.
 
@@ -1247,8 +1255,8 @@ and have no completion.
 
 ### Credits
 
-A channel has a credit per entry of its completion ring. A request holds one
-from when the server takes it from the submission ring until the client has
+A channel has a credit per slot of its completion ring. A request holds one,
+whatever the slots it takes in the submission ring, from when the server takes it from the submission ring until the client has
 consumed its completion, that is, until the completion ring's `head` has
 passed it. The server counts the credits held from its own count of the
 completions it placed, published or not, and MUST NOT take a request while
@@ -1264,11 +1272,13 @@ The server trusts nothing the client writes in a channel's memory. It MUST
 keep the submission ring's `head` and the completion ring's `tail` in memory
 of its own and MUST NOT read either back from the channel. It MUST read each
 of the client's `tail` and `head` once per use and work from that copy, and
-MUST copy an entry out before it checks it, as section 2 says. A server MUST end the
-connection of a client whose submission ring holds more than `nentries`
-entries, or whose completion ring's `tail - head` is more than `nentries`. A
-server MAY take a bounded number of entries from one ring at a time, and
-SHOULD, so that one client does not occupy it.
+MUST copy a request out before it checks it, as section 2 says, taking its
+length from the copy. A server MUST end the connection of a client whose
+submission ring holds more than `nslots` slots, whose completion ring's
+`tail - head` is more than `nslots`, or whose request gives an `nslots` of 0,
+above `sq_entry_slots_max`, or past the slots that `tail` counts. A server MAY
+take a bounded number of requests from one ring at a time, and SHOULD, so
+that one client does not occupy it.
 
 ## 12. Versions and operation numbers
 
