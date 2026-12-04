@@ -908,7 +908,7 @@ UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_ring_buf, region) == 0, "upcie_ipc
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_ring_buf, offset) == 8, "upcie_ipc_ring_buf.offset")
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_ring_buf, nbytes) == 16, "upcie_ipc_ring_buf.nbytes")
 
-/** The shortest each length in struct upcie_ipc_status may be, its size in 1.0 */
+/** The shortest each length in struct upcie_ipc_status may be, its size in 0.1 */
 #define UPCIE_IPC_STATUS_HDR_NBYTES_MIN 40
 #define UPCIE_IPC_STATUS_DEV_NBYTES_MIN 128
 #define UPCIE_IPC_STATUS_ASPACE_NBYTES_MIN 24

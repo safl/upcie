@@ -860,6 +860,7 @@ upcie_ipc_conn_open_sock_as(struct upcie_ipc_conn *conn, int sock, uint32_t flag
 	}
 	if ((version.major != UPCIE_IPC_VERSION_MAJOR) ||
 	    (version.minor > UPCIE_IPC_VERSION_MINOR) ||
+	    (!UPCIE_IPC_VERSION_MAJOR && (version.minor != UPCIE_IPC_VERSION_MINOR)) ||
 	    ((flags & UPCIE_IPC_VERSION_FLAG_OBSERVER) &&
 	     !(version.flags & UPCIE_IPC_VERSION_FLAG_OBSERVER)) ||
 	    (version.msg_nbytes_max < UPCIE_IPC_MSG_NBYTES_BASE) ||

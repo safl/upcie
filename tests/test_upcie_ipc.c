@@ -37,6 +37,7 @@ enum serve_mode {
 	SERVE_OTHER_VERSION = 2,
 	SERVE_LONG_DOMAIN = 3,
 	SERVE_REFUSED = 4,
+	SERVE_OTHER_MINOR = 5,
 };
 
 static int
@@ -270,6 +271,9 @@ serve(int sock, enum serve_mode mode)
 			if (mode == SERVE_OTHER_VERSION) {
 				version->major = UPCIE_IPC_VERSION_MAJOR + 1;
 			}
+			if (mode == SERVE_OTHER_MINOR) {
+				version->minor = UPCIE_IPC_VERSION_MINOR - 1;
+			}
 			if (mode == SERVE_LONG_DOMAIN) {
 				memset(version->domain_name, 'd', sizeof(version->domain_name));
 			}
@@ -476,6 +480,31 @@ test_version_agrees_on_the_smaller_limits(void)
 		       ") domain(%s) flags(0x%x)\n",
 		       conn.msg_nbytes_max, conn.fds_max, conn.major, conn.minor, conn.pgsizes,
 		       conn.domain_name, conn.flags);
+		return -1;
+	}
+
+	return session_end(&s);
+}
+
+/**
+ * While the major version is 0 a server that answers with another minor
+ * version speaks another protocol
+ */
+static int
+test_another_minor_of_major_0_is_refused(void)
+{
+	struct upcie_ipc_conn conn = {0};
+	struct session s;
+	int err;
+
+	if (UPCIE_IPC_VERSION_MAJOR) {
+		return 0;
+	}
+	session_start(&s, SERVE_OTHER_MINOR);
+
+	err = upcie_ipc_conn_open_sock(&conn, s.sock);
+	if (err != -EPROTO) {
+		printf("# FAILED: a server of another minor was accepted; err(%d)\n", err);
 		return -1;
 	}
 
@@ -1081,7 +1110,7 @@ test_strings_end_within_their_array(void)
 }
 
 /**
- * A status of version 1.0 read by a side whose mapping entry has a field
+ * A status of version 0.1 read by a side whose mapping entry has a field
  * appended: the field reads as zero, and the next entry is not read into it
  */
 static int
@@ -1119,7 +1148,7 @@ test_short_status_entries_read_as_zero(void)
 	}
 	status->map_nbytes = UPCIE_IPC_STATUS_MAP_NBYTES_MIN - 8;
 	if (!upcie_ipc_status_check(status, status->nbytes)) {
-		printf("# FAILED: an entry shorter than in 1.0 was accepted\n");
+		printf("# FAILED: an entry shorter than in 0.1 was accepted\n");
 		return -1;
 	}
 
@@ -1233,13 +1262,13 @@ test_a_client_trusts_root_and_itself(void)
 }
 
 /**
- * The shortest length of each status entry is its size in version 1.0, so
- * while the minor version is 0 it is the size
+ * The shortest length of each status entry is its size in version 0.1, so
+ * while the version is 0.1 it is the size
  */
 static int
 test_status_minimums_are_the_sizes(void)
 {
-	if (UPCIE_IPC_VERSION_MINOR) {
+	if (UPCIE_IPC_VERSION_MAJOR || (UPCIE_IPC_VERSION_MINOR != 1)) {
 		return 0;
 	}
 	if ((UPCIE_IPC_STATUS_HDR_NBYTES_MIN != sizeof(struct upcie_ipc_status)) ||
@@ -1247,7 +1276,7 @@ test_status_minimums_are_the_sizes(void)
 	    (UPCIE_IPC_STATUS_ASPACE_NBYTES_MIN != sizeof(struct upcie_ipc_status_aspace)) ||
 	    (UPCIE_IPC_STATUS_MAP_NBYTES_MIN != sizeof(struct upcie_ipc_status_map)) ||
 	    (UPCIE_IPC_STATUS_CLIENT_NBYTES_MIN != sizeof(struct upcie_ipc_status_client))) {
-		printf("# FAILED: a status minimum differs from its size in 1.0\n");
+		printf("# FAILED: a status minimum differs from its size in 0.1\n");
 		return -1;
 	}
 
@@ -1307,6 +1336,7 @@ main(void)
 		{"version_agrees_on_the_smaller_limits",
 		 test_version_agrees_on_the_smaller_limits},
 		{"another_major_version_is_refused", test_another_major_version_is_refused},
+		{"another_minor_of_major_0_is_refused", test_another_minor_of_major_0_is_refused},
 		{"a_refused_peer_learns_why", test_a_refused_peer_learns_why},
 		{"an_observer_must_be_made_one", test_an_observer_must_be_made_one},
 		{"unterminated_domain_name_is_refused", test_unterminated_domain_name_is_refused},

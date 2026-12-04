@@ -160,8 +160,10 @@ upcie_server_version_reply(const struct upcie_ipc_version *cmd, uint32_t msg_nby
 	*agreed_nbytes = UPCIE_IPC_MSG_NBYTES_BASE;
 	*agreed_fds = UPCIE_IPC_FDS_BASE;
 
-	if (major != UPCIE_IPC_VERSION_MAJOR) {
+	if ((major != UPCIE_IPC_VERSION_MAJOR) ||
+	    (!UPCIE_IPC_VERSION_MAJOR && (minor != UPCIE_IPC_VERSION_MINOR))) {
 		err = -EPROTONOSUPPORT;
+		minor = UPCIE_IPC_VERSION_MINOR;
 	} else if ((their_nbytes < UPCIE_IPC_MSG_NBYTES_BASE) ||
 		   (msg_nbytes_max < UPCIE_IPC_MSG_NBYTES_BASE) ||
 		   (their_fds < UPCIE_IPC_FDS_BASE) || (fds_max < UPCIE_IPC_FDS_BASE)) {
