@@ -26,12 +26,12 @@ test_open_and_close(void)
 	struct upcie_aspace aspace;
 	int err;
 
-	err = upcie_aspace_open(&aspace, 99);
+	err = upcie_aspace_open(&aspace, 99, 0);
 	if ((err != -EINVAL) || aspace.kind) {
 		printf("# FAILED: an unknown kind; err(%d)\n", err);
 		return -1;
 	}
-	err = upcie_aspace_open(&aspace, UPCIE_IPC_ASPACE_KIND_NONE);
+	err = upcie_aspace_open(&aspace, UPCIE_IPC_ASPACE_KIND_NONE, 0);
 	if (err || (aspace.kind != UPCIE_IPC_ASPACE_KIND_NONE)) {
 		printf("# FAILED: kind NONE; err(%d)\n", err);
 		return -1;
@@ -92,7 +92,8 @@ test_an_absent_function_opens_in_no_kind(void)
 
 /**
  * Devices of one IOMMU group share its type1 group, which closes with the last
- * of them, and the container's IOMMU goes with its last group
+ * of them, and the container's IOMMU goes with its last group, the memory of
+ * the open unmapped before it
  */
 static int
 test_type1_groups_are_shared(void)
@@ -102,10 +103,16 @@ test_type1_groups_are_shared(void)
 	struct vfio_group *group = NULL;
 	int fd7 = memfd_create("group7", MFD_CLOEXEC);
 	int fd9 = memfd_create("group9", MFD_CLOEXEC);
+	int container = memfd_create("container", MFD_CLOEXEC);
 
 	memset(&aspace, 0, sizeof(aspace));
 	aspace.kind = UPCIE_IPC_ASPACE_KIND_TYPE1;
 	aspace.iommu_set = 1;
+	// As mapped at the first group; the unmap fails on a memfd, as the kernel's would not
+	aspace.container.fd = container;
+	aspace.mem.dmem.vfio_container = &aspace.container;
+	aspace.mem.dmem.size = 2 << 20;
+	aspace.mem_mapped = 1;
 	aspace.groups[0] = (struct upcie_aspace_group){.group.fd = fd7, .id = 7, .refs = 1};
 	aspace.groups[2] = (struct upcie_aspace_group){.group.fd = fd9, .id = 9, .refs = 1};
 
@@ -126,15 +133,17 @@ test_type1_groups_are_shared(void)
 		return -1;
 	}
 	upcie_aspace_group_put(&aspace, 7);
-	if (aspace.groups[0].refs || is_open(fd7) || !aspace.iommu_set) {
+	if (aspace.groups[0].refs || is_open(fd7) || !aspace.iommu_set || !aspace.mem_mapped ||
+	    !aspace.mem.dmem.size) {
 		printf("# FAILED: close of the last device of group 7\n");
 		return -1;
 	}
 	upcie_aspace_group_put(&aspace, 9);
-	if (is_open(fd9) || aspace.iommu_set) {
+	if (is_open(fd9) || aspace.iommu_set || aspace.mem_mapped || aspace.mem.dmem.size) {
 		printf("# FAILED: close of the last group\n");
 		return -1;
 	}
+	close(container);
 
 	return 0;
 }
