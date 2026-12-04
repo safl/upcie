@@ -36,7 +36,8 @@
  * A reply has UPCIE_IPC_HDR_TYPE_REPLY and the msg_id of its command, and a
  * server answers a connection's commands in the order they came. A failed
  * command is answered with UPCIE_IPC_HDR_FLAG_ERROR and a positive errno in
- * error, and carries a payload only where its operation says so.
+ * error, and carries a payload only where its operation says so, followed by
+ * an optional reason text for a person to read.
  *
  * A server sends a client a command of its own, a notice, only with
  * UPCIE_IPC_HDR_FLAG_NO_REPLY, so a client waiting for a reply can handle it
@@ -512,6 +513,8 @@ struct upcie_ipc_conn {
 	uint64_t pgsizes;        ///< The IOMMU page sizes, from VERSION
 	uint16_t msg_id_next;    ///< The msg_id of the next command
 	char domain_name[UPCIE_IPC_DOMAIN_NAME_NBYTES]; ///< The server's domain, from VERSION
+	/** The reason text of the last failed reply, empty when it gave none */
+	char error_text[UPCIE_IPC_ERROR_TEXT_NBYTES];
 
 	/**
 	 * Called with each notice that arrives while waiting for a reply, or
@@ -640,6 +643,33 @@ upcie_ipc_conn_post(struct upcie_ipc_conn *conn, struct upcie_ipc_hdr *msg, cons
 }
 
 /**
+ * Keep the reason text of a failed reply in conn->error_text
+ *
+ * The text follows the operation's failure payload, which only
+ * UPCIE_IPC_OP_VERSION has. A text without its NUL is cut.
+ */
+static inline void
+upcie_ipc_error_text(struct upcie_ipc_conn *conn, const struct upcie_ipc_hdr *reply,
+		     size_t buf_nbytes)
+{
+	size_t at = (reply->op == UPCIE_IPC_OP_VERSION) ? sizeof(struct upcie_ipc_version)
+							: sizeof(*reply);
+	size_t end = (reply->nbytes < buf_nbytes) ? reply->nbytes : buf_nbytes;
+	size_t n;
+
+	conn->error_text[0] = '\0';
+	if (end <= at) {
+		return;
+	}
+	n = end - at;
+	if (n > sizeof(conn->error_text) - 1) {
+		n = sizeof(conn->error_text) - 1;
+	}
+	memcpy(conn->error_text, (const uint8_t *)reply + at, n);
+	conn->error_text[n] = '\0';
+}
+
+/**
  * Send a command to the server and wait for its reply
  *
  * The header's msg_id, flags, error and nfds are set here, and nbytes is taken
@@ -654,7 +684,8 @@ upcie_ipc_conn_post(struct upcie_ipc_conn *conn, struct upcie_ipc_hdr *msg, cons
  * @param recv_nfds Set to how many descriptors arrived with the reply, or NULL
  *
  * @return 0 on success, the negated errno of a reply with
- *         UPCIE_IPC_HDR_FLAG_ERROR, -EMSGSIZE when the command is longer or
+ *         UPCIE_IPC_HDR_FLAG_ERROR, whose reason text is then in
+ *         conn->error_text, -EMSGSIZE when the command is longer or
  *         carries more descriptors than agreed, -EPROTO when the reply does not
  *         answer the command, negative errno on error; unless it is 0, any
  *         descriptors that arrived are closed. After -EAGAIN from a receive
@@ -680,6 +711,7 @@ upcie_ipc_conn_request(struct upcie_ipc_conn *conn, struct upcie_ipc_hdr *msg, s
 
 	op = msg->op;
 	msg_id = conn->msg_id_next++;
+	conn->error_text[0] = '\0';
 	msg->msg_id = msg_id;
 	msg->flags = UPCIE_IPC_HDR_TYPE_COMMAND;
 	msg->error = 0;
@@ -703,9 +735,10 @@ upcie_ipc_conn_request(struct upcie_ipc_conn *conn, struct upcie_ipc_hdr *msg, s
 		if (npeek < 0) {
 			return (errno == ECONNRESET) ? -ENOTCONN : -errno;
 		}
+		// So may a failed reply with its reason text
 		if ((npeek == (ssize_t)sizeof(peek)) &&
-		    (peek.flags & UPCIE_IPC_HDR_FLAG_NO_REPLY) && (peek.nbytes > buf_nbytes) &&
-		    (peek.nbytes <= conn->msg_nbytes_max)) {
+		    (peek.flags & (UPCIE_IPC_HDR_FLAG_NO_REPLY | UPCIE_IPC_HDR_FLAG_ERROR)) &&
+		    (peek.nbytes > buf_nbytes) && (peek.nbytes <= conn->msg_nbytes_max)) {
 			into = malloc(peek.nbytes);
 			if (!into) {
 				return -ENOMEM;
@@ -717,8 +750,19 @@ upcie_ipc_conn_request(struct upcie_ipc_conn *conn, struct upcie_ipc_hdr *msg, s
 		if (recv_nfds) {
 			*recv_nfds = nfds;
 		}
-		if (!err && (into == msg) &&
-		    ((msg->flags & UPCIE_IPC_HDR_TYPE_MASK) == UPCIE_IPC_HDR_TYPE_REPLY)) {
+		if (!err && ((into->flags & UPCIE_IPC_HDR_TYPE_MASK) == UPCIE_IPC_HDR_TYPE_REPLY)) {
+			if (into != msg) {
+				if (!(into->flags & UPCIE_IPC_HDR_FLAG_ERROR)) {
+					free(into);
+					upcie_ipc_fds_close(recv_fds, &nfds);
+					return -EPROTO;
+				}
+				upcie_ipc_error_text(conn, into, into_nbytes);
+				memcpy(msg, into, buf_nbytes);
+				free(into);
+			} else if (msg->flags & UPCIE_IPC_HDR_FLAG_ERROR) {
+				upcie_ipc_error_text(conn, msg, buf_nbytes);
+			}
 			break;
 		}
 		if (!err && !(into->flags & UPCIE_IPC_HDR_FLAG_NO_REPLY)) {

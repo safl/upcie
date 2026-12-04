@@ -62,6 +62,8 @@ enum upcie_ipc_op {
 #define UPCIE_IPC_FDS_MAX 8
 /** A domain's name and version, terminated */
 #define UPCIE_IPC_DOMAIN_NAME_NBYTES 64
+/** The longest reason text a failed reply carries, with its NUL */
+#define UPCIE_IPC_ERROR_TEXT_NBYTES 256
 
 /** Bits 0 to 3 of flags: the message's type */
 #define UPCIE_IPC_HDR_TYPE_MASK 0xFU
