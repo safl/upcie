@@ -31,6 +31,9 @@ maintainer.
 | 11 | The heap's descriptor is -1 for a heap without an IOMMU | HOMI | The hostmem heap keeps its memfd, so that ATTACH can pass it |
 | 12 | The name of the NVMe domain, and where its header lives | HOMI | Decided: "nvme", with `include/upcie/nvme/nvme_ipc_msg.h` in uPCIe beside the NVMe structures it embeds. It moves with the NVMe driver, under the same name, if the driver moves to xNVMe |
 
+Items 2, 3, 6, 8, 9, 10, 11 and 12 are done on `wip`. Items 1, 4, 5 and 7
+are open.
+
 Items 5 to 8 concern channels only, which HOMI does not use, since its
 clients drive their NVMe queues themselves. They go into 0.1, as decided, so
 that oXIO's step 5 needs no new version.
