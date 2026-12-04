@@ -2594,6 +2594,7 @@ test_the_domain_holds_and_enters_regions(void)
 		goto out;
 	}
 	srv.conns[0].arranged = 1;
+	srv.conns[0].devs = 1;
 	if (upcie_server_dispatch(&srv, conn, &alloc.hdr, NULL, 0, reply_fds, &reply_nfds) < 0) {
 		printf("# FAILED: the heap after the release\n");
 		close(sv2[1]);
@@ -2913,6 +2914,14 @@ conn_report(struct upcie_server *srv, struct upcie_server_conn *conn, uint16_t d
 }
 
 static int
+conn_heap_alloc(struct upcie_server *srv, struct upcie_server_conn *conn)
+{
+	struct upcie_ipc_heap_alloc alloc = {.nbytes = 4096};
+
+	return conn_cmd(srv, conn, &alloc.hdr, UPCIE_IPC_OP_HEAP_ALLOC, sizeof(alloc), 0, -1);
+}
+
+static int
 conn_attach(struct upcie_server *srv, struct upcie_server_conn *conn, uint16_t dev_index,
 	    struct upcie_ipc_attach *attach)
 {
@@ -3018,6 +3027,10 @@ test_address_spaces_of_attachments_and_devices(void)
 	}
 	if (conn_report(&srv, b, 1) != -EPERM) {
 		printf("# FAILED: a report for a device the client is not attached to\n");
+		goto out;
+	}
+	if (conn_heap_alloc(&srv, b) != -EOPNOTSUPP) {
+		printf("# FAILED: heap memory for a client without the heap\n");
 		goto out;
 	}
 	if ((conn_map(&srv, a, 0, fd, 0x40000000, NULL) < 0) || (g_va_aspace != 3) ||
@@ -3157,6 +3170,41 @@ test_address_spaces_of_attachments_and_devices(void)
 	if (conn_map(&srv, a, 1, fd, 0, NULL) < 0) {
 		printf("# FAILED: a mediated memfd with a pin\n");
 		goto out;
+	}
+
+	// The heap keeps a mapping off its range whether or not the server passes
+	// the address space's descriptor
+	{
+		const int aspace_fd = srv.aspace_fd;
+		struct upcie_server_conn *c = NULL;
+
+		if (upcie_server_adopt(&srv, sv2[0])) {
+			goto out;
+		}
+		for (int i = 0; i < UPCIE_SERVER_CONNS_MAX; ++i) {
+			c = (srv.conns[i].sock == sv2[0]) ? &srv.conns[i] : c;
+		}
+		sv2[0] = -1;
+		c->fds_max = UPCIE_IPC_FDS_MAX;
+		attach.arrangement = UPCIE_IPC_ARRANGEMENT_DELEGATED;
+		srv.aspace_fd = -1;
+		n = conn_attach(&srv, c, 0, &attach);
+		if (n >= 0) {
+			n = conn_map(&srv, c, 0, fd, heap.dmem->base_iova, NULL);
+		}
+		srv.aspace_fd = aspace_fd;
+		if (n != -EEXIST) {
+			printf("# FAILED: a mapping over the heap without a descriptor; n(%d)\n",
+			       n);
+			goto out;
+		}
+		n = conn_heap_alloc(&srv, c);
+		if (n < 0) {
+			printf("# FAILED: heap memory for a client in the heap's address space; "
+			       "n(%d)\n",
+			       n);
+			goto out;
+		}
 	}
 	ret = 0;
 out:

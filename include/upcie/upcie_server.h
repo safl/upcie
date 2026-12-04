@@ -1117,7 +1117,7 @@ upcie_server_map_overlaps(const struct upcie_server *srv, uint8_t aspace, uint64
 			  uint64_t nbytes)
 {
 	if ((srv->aspace_flags[aspace] & UPCIE_SERVER_ASPACE_HEAP) && srv->heap &&
-	    (srv->aspace_fd >= 0) && (srv->heap->dmem->translator == DMAMEM_XLATE_ARITHMETIC) &&
+	    (srv->heap->dmem->translator == DMAMEM_XLATE_ARITHMETIC) &&
 	    (iova < srv->heap->dmem->base_iova + srv->heap->dmem->size) &&
 	    (srv->heap->dmem->base_iova < iova + nbytes)) {
 		return 1;
@@ -2601,8 +2601,17 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 		}
 		{
 			uint64_t offset = 0, nbytes = 0;
-			int err;
+			int err, heaped = 0;
 
+			// Only a client the heap was passed to can use it
+			for (uint32_t d = 0; d < srv->ndevs; ++d) {
+				heaped |= (conn->devs & (1ULL << d)) &&
+					  (srv->aspace_flags[conn->aspaces[d]] &
+					   UPCIE_SERVER_ASPACE_HEAP);
+			}
+			if (!heaped) {
+				return -EOPNOTSUPP;
+			}
 			if (!alloc->nbytes || (alloc->align & (alloc->align - 1))) {
 				return -EINVAL;
 			}
