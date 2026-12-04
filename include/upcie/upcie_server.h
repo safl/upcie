@@ -500,10 +500,15 @@ struct upcie_server_domain {
 	uint32_t cq_entry_nbytes; ///< A channel's completion, likewise
 
 	/**
-	 * A channel was created; start taking from it, or return a negative
-	 * errno, and the base frees it
+	 * A channel was created; start taking from it. msg holds the reply's
+	 * structure, and after it the domain's payload of the command,
+	 * msg->hdr.nbytes - sizeof(*msg) bytes long; write the reply's payload
+	 * there, at most room bytes, and return its length, or a negative
+	 * errno, and the base frees the channel. A domain that takes no payload
+	 * returns -EINVAL for one
 	 */
-	int (*channel_open)(void *arg, struct upcie_server_channel *ch);
+	int (*channel_open)(void *arg, struct upcie_server_channel *ch,
+			    struct upcie_ipc_channel *msg, size_t room);
 
 	/**
 	 * The client destroys a channel: stop taking from it and finish what
@@ -1703,8 +1708,11 @@ upcie_server_ring_nentries(uint32_t proposed, uint32_t *nentries)
  */
 static inline int
 upcie_server_channel_create(struct upcie_server *srv, struct upcie_server_conn *conn,
-			    struct upcie_ipc_channel *cmd, int *reply_fds, uint32_t *reply_nfds)
+			    struct upcie_ipc_channel *cmd, size_t buf_nbytes, int *reply_fds,
+			    uint32_t *reply_nfds)
 {
+	const size_t nbytes_max =
+		(conn->msg_nbytes_max < buf_nbytes) ? conn->msg_nbytes_max : buf_nbytes;
 	const struct upcie_server_domain *dom = &srv->domain;
 	uint32_t esz[2] = {dom->sq_entry_nbytes, dom->cq_entry_nbytes};
 	struct upcie_server_channel *ch;
@@ -1780,14 +1788,17 @@ upcie_server_channel_create(struct upcie_server *srv, struct upcie_server_conn *
 	ch->id = cmd->channel_id;
 	conn->channels[slot] = ch;
 
-	err = dom->channel_open(dom->arg, ch);
-	if (err) {
+	err = dom->channel_open(dom->arg, ch, cmd, nbytes_max - sizeof(*cmd));
+	if ((err > 0) && ((size_t)err > nbytes_max - sizeof(*cmd))) {
+		err = -EMSGSIZE;
+	}
+	if (err < 0) {
 		upcie_server_channel_free(ch);
 		return err;
 	}
 	reply_fds[(*reply_nfds)++] = ch->memfd;
 
-	return sizeof(*cmd);
+	return (int)sizeof(*cmd) + err;
 }
 
 static inline struct upcie_server_channel *
@@ -2188,7 +2199,8 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 					  reply_fds, reply_nfds);
 
 	case UPCIE_IPC_OP_CHANNEL_CREATE:
-		return upcie_server_channel_create(srv, conn, (void *)msg, reply_fds, reply_nfds);
+		return upcie_server_channel_create(srv, conn, (void *)msg, buf_nbytes, reply_fds,
+						   reply_nfds);
 
 	case UPCIE_IPC_OP_CHANNEL_DESTROY: {
 		struct upcie_ipc_channel *chan = (void *)msg;

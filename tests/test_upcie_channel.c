@@ -43,6 +43,7 @@
 #define DOMAIN_UNHOLD 'U'
 #define DOMAIN_COUNTS 'C'
 #define DOMAIN_ADMIT_DIRECT 'D'
+#define CHANNEL_REFUSE 0xee ///< A CHANNEL_CREATE payload the test domain refuses
 
 #define OP_FILL 1  ///< The device writes pattern into the range
 #define OP_SUM 2   ///< The device reads the range, and completes with the sum of its bytes
@@ -266,10 +267,22 @@ test_handle(void *UPCIE_UNUSED(arg), struct upcie_server_conn *UPCIE_UNUSED(conn
 }
 
 static int
-test_channel_open(void *UPCIE_UNUSED(arg), struct upcie_server_channel *ch)
+test_channel_open(void *UPCIE_UNUSED(arg), struct upcie_server_channel *ch,
+		  struct upcie_ipc_channel *msg, size_t room)
 {
-	struct tchan *t = calloc(1, sizeof(*t));
+	const uint32_t n = msg->hdr.nbytes - (uint32_t)sizeof(*msg);
+	uint8_t *payload = (uint8_t *)(msg + 1);
+	struct tchan *t;
 
+	// The test domain's payload: bytes it answers with each incremented, or
+	// CHANNEL_REFUSE alone, which it refuses
+	if ((n == 1) && (payload[0] == CHANNEL_REFUSE)) {
+		return -EINVAL;
+	}
+	if (n > room) {
+		return -EMSGSIZE;
+	}
+	t = calloc(1, sizeof(*t));
 	if (!t) {
 		return -ENOMEM;
 	}
@@ -279,8 +292,11 @@ test_channel_open(void *UPCIE_UNUSED(arg), struct upcie_server_channel *ch)
 	g_dom.chans[g_dom.nchans++] = t;
 	signal_taker();
 	pthread_mutex_unlock(&g_dom.lock);
+	for (uint32_t i = 0; i < n; ++i) {
+		payload[i] += 1;
+	}
 
-	return 0;
+	return (int)n;
 }
 
 static int
@@ -917,6 +933,49 @@ test_a_direct_client_is_told_so(void)
 	}
 	client_close(&c);
 
+	return ret;
+}
+
+/**
+ * The domain takes a payload with CHANNEL_CREATE, answers with one, and its
+ * refusal leaves no channel
+ */
+static int
+test_a_channel_carries_the_domains_payload(void)
+{
+	const uint8_t sent[3] = {1, 2, 3}, refuse = CHANNEL_REFUSE;
+	uint8_t got[3] = {0}, small[2];
+	uint32_t got_nbytes = sizeof(got), small_nbytes = sizeof(small);
+	struct upcie_ipc_chan chan;
+	struct client c;
+	int err, ret = -1;
+
+	if (client_open(&c, 0)) {
+		return -1;
+	}
+	err = upcie_ipc_conn_channel_create_with(&c.conn, 0, 0, 0, sent, sizeof(sent), got,
+						 &got_nbytes, &chan);
+	if (err || (got_nbytes != 3) || (got[0] != 2) || (got[1] != 3) || (got[2] != 4)) {
+		printf("# FAILED: the payloads; err(%d) nbytes(%u)\n", err, got_nbytes);
+		goto out;
+	}
+	if (upcie_ipc_conn_channel_destroy(&c.conn, &chan)) {
+		goto out;
+	}
+	err = upcie_ipc_conn_channel_create_with(&c.conn, 0, 0, 0, &refuse, 1, NULL, NULL, &chan);
+	if ((err != -EINVAL) || (chan.fd != -1)) {
+		printf("# FAILED: a refused payload; err(%d)\n", err);
+		goto out;
+	}
+	err = upcie_ipc_conn_channel_create_with(&c.conn, 0, 0, 0, sent, sizeof(sent), small,
+						 &small_nbytes, &chan);
+	if ((err != -EMSGSIZE) || (chan.fd != -1)) {
+		printf("# FAILED: a reply payload longer than the room; err(%d)\n", err);
+		goto out;
+	}
+	ret = 0;
+out:
+	client_close(&c);
 	return ret;
 }
 
@@ -2297,7 +2356,8 @@ out:
 }
 
 static int
-early_open(void *UPCIE_UNUSED(arg), struct upcie_server_channel *UPCIE_UNUSED(ch))
+early_open(void *UPCIE_UNUSED(arg), struct upcie_server_channel *UPCIE_UNUSED(ch),
+	   struct upcie_ipc_channel *UPCIE_UNUSED(msg), size_t UPCIE_UNUSED(room))
 {
 	return 0;
 }
@@ -2351,7 +2411,8 @@ test_a_late_put_outlives_the_client(void)
 		.channel_close = early_close,
 	};
 	conn = &srv.conns[0];
-	if (upcie_server_channel_create(&srv, conn, &cmd, reply_fds, &reply_nfds) < 0) {
+	if (upcie_server_channel_create(&srv, conn, &cmd, sizeof(cmd), reply_fds, &reply_nfds) <
+	    0) {
 		goto out;
 	}
 	ch = conn->channels[0];
@@ -2687,7 +2748,8 @@ test_a_channel_the_domain_did_not_close_stays(void)
 		.channel_close = failing_close,
 	};
 	conn = &srv.conns[0];
-	if (upcie_server_channel_create(&srv, conn, &cmd, reply_fds, &reply_nfds) < 0) {
+	if (upcie_server_channel_create(&srv, conn, &cmd, sizeof(cmd), reply_fds, &reply_nfds) <
+	    0) {
 		goto out;
 	}
 	for (uint32_t i = 0; i < reply_nfds; ++i) {
@@ -2723,6 +2785,7 @@ main(void)
 		{"dma_map_needs_the_device_and_its_policy",
 		 test_dma_map_needs_the_device_and_its_policy},
 		{"the_status_hides_other_users", test_the_status_hides_other_users},
+		{"a_channel_carries_the_domains_payload", test_a_channel_carries_the_domains_payload},
 		{"channels_need_attach_and_powers_of_two",
 		 test_channels_need_attach_and_powers_of_two},
 		{"channel_memory_is_sealed", test_channel_memory_is_sealed},
