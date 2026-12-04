@@ -1,7 +1,8 @@
 # upcie_ipc: the device-server protocol
 
-Status: version 1.0, a draft. The protocol is in no uPCIe release, and its
-operations and layouts may change before one.
+Status: version 0.1, a draft. The protocol is in no uPCIe release. While the
+major version is 0, each minor version may change operations and layouts, as
+section 12 says.
 
 ## Abstract
 
@@ -282,7 +283,8 @@ its limits. The layout of the message is the same in every version. Neither
 the command nor the reply carries a descriptor.
 
 The server MUST answer with the same major version, a minor version no higher
-than the proposed one, its own limits, its IOMMU's page sizes, and the name
+than the proposed one, the proposed minor version itself while the major
+version is 0, its own limits, its IOMMU's page sizes, and the name
 and version of its domain in `domain_name`, terminated. Both ends then use the
 smaller of each limit. A failed `VERSION` is the only reply with an error that
 carries a payload: the whole `struct upcie_ipc_version`, with the server's
@@ -312,8 +314,9 @@ Its own statuses:
 * `EINVAL`: the command is shorter than `struct upcie_ipc_version`, or
   proposes limits below `UPCIE_IPC_MSG_NBYTES_BASE` or `UPCIE_IPC_FDS_BASE`;
   the server closes the connection.
-* `EPROTONOSUPPORT`: the server does not speak the proposed major version; the
-  reply carries the version it speaks, and the server closes the connection.
+* `EPROTONOSUPPORT`: the server does not speak the proposed major version, or,
+  while the major version is 0, the proposed minor version; the reply carries
+  the version it speaks, and the server closes the connection.
 * `EACCES`: the server does not admit the peer, as section 3 says; the server
   closes the connection.
 
@@ -832,7 +835,7 @@ address spaces, `nmaps` mappings and `nclients` clients, in that order, each
 of the length the structure gives. A later version appends fields to an entry
 and to the structure, so a reader MUST step by the lengths given and not by
 the sizes it was built with. Each length MUST be at least the size its
-structure had in version 1.0, which `UPCIE_IPC_STATUS_*_NBYTES_MIN` gives, and
+structure had in version 0.1, which `UPCIE_IPC_STATUS_*_NBYTES_MIN` gives, and
 a reader MUST reject a status with a shorter one. A reader of an entry
 shorter than its structure MUST take the fields the entry does not give as
 zero, and a version that appends a field MUST give zero the meaning "not
@@ -1150,9 +1153,15 @@ SHOULD, so that one client does not occupy it.
 
 ## 12. Versions and operation numbers
 
-A minor version adds to the protocol and changes nothing a lower one defined,
-so an end that speaks minor N speaks every minor below it. A change to a
-layout or to the meaning of a field takes a new major version. An operation
+Version 0.1 is the first. While the major version is 0 the protocol is not
+stable: each minor version may change any operation, layout or meaning, and
+two ends speak each other's protocol only when both their major and minor
+versions are equal. A client MUST treat a reply to `UPCIE_IPC_OP_VERSION`
+with another minor version as malformed. Version 1.0 marks the protocol
+stable, and from then on a minor version adds to the protocol and changes
+nothing a lower one defined, so an end that speaks minor N speaks every minor
+below it, and a change to a layout or to the meaning of a field takes a new
+major version. An operation
 number, once released, MUST NOT be given to another operation.
 
 ## 13. Security considerations

@@ -1752,12 +1752,12 @@ conn_raw(void)
  * Send VERSION proposing msg_nbytes_max; return 0 or the errno of the reply
  */
 static int
-version_raw(int sock, uint32_t msg_nbytes_max)
+version_raw_minor(int sock, uint32_t msg_nbytes_max, uint16_t minor, uint16_t *their_minor)
 {
 	struct upcie_ipc_version version = {
 		.hdr = {.op = UPCIE_IPC_OP_VERSION, .nbytes = sizeof(version)},
 		.major = UPCIE_IPC_VERSION_MAJOR,
-		.minor = UPCIE_IPC_VERSION_MINOR,
+		.minor = minor,
 		.msg_nbytes_max = msg_nbytes_max,
 		.fds_max = UPCIE_IPC_FDS_MAX,
 	};
@@ -1770,8 +1770,17 @@ version_raw(int sock, uint32_t msg_nbytes_max)
 	if (err) {
 		return err;
 	}
+	if (their_minor) {
+		*their_minor = version.minor;
+	}
 
 	return (version.hdr.flags & UPCIE_IPC_HDR_FLAG_ERROR) ? -(int)version.hdr.error : 0;
+}
+
+static int
+version_raw(int sock, uint32_t msg_nbytes_max)
+{
+	return version_raw_minor(sock, msg_nbytes_max, UPCIE_IPC_VERSION_MINOR, NULL);
 }
 
 static int
@@ -1798,6 +1807,26 @@ test_failed_version_closes(void)
 		return -1;
 	}
 	close(sock);
+
+	// While the major version is 0, a minor version is a version of its own
+	for (int other = -1; other <= 1; other += 2) {
+		uint16_t their_minor = 0;
+
+		sock = conn_raw();
+		err = version_raw_minor(sock, UPCIE_IPC_MSG_NBYTES_MAX,
+					(uint16_t)(UPCIE_IPC_VERSION_MINOR + other), &their_minor);
+		if (UPCIE_IPC_VERSION_MAJOR) {
+			close(sock);
+			break;
+		}
+		if ((err != -EPROTONOSUPPORT) || (their_minor != UPCIE_IPC_VERSION_MINOR) ||
+		    !closed_by_server(sock)) {
+			printf("# FAILED: VERSION of minor %+d; err(%d) minor(%u)\n", other, err,
+			       their_minor);
+			return -1;
+		}
+		close(sock);
+	}
 
 	sock = conn_raw();
 	err = version_raw(sock, SERVER_MSG_NBYTES_MAX);
