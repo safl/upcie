@@ -1752,25 +1752,39 @@ upcie_ipc_chan_reap(struct upcie_ipc_chan *chan, void *cpls, uint32_t max)
 }
 
 /**
- * Wait until a channel's completion ring holds a completion
+ * Wait until the server has placed count completions in a channel, counted
+ * as the completion ring's tail, from 0 and wrapping at 2^32
  *
- * Asks the server to wake the client, and waits on the channel's wake socket.
+ * Asks the server to wake the client once the tail reaches count, and waits
+ * on the channel's wake socket. A client with requests in flight waits so for
+ * the last one it needs and is woken once, not at every completion.
  *
- * @return 0 when a completion waits, -ETIMEDOUT after timeout_ms, -ENOTCONN
- *         when the server closed its end, negative errno of poll()
+ * @return 0 when the tail reached count, as for a count at or behind the
+ *         completions taken, -EINVAL when count lies more than the ring's
+ *         slots past the completions taken, -ETIMEDOUT after
+ *         timeout_ms, -ENOTCONN when the server closed its end, negative errno
+ *         of poll()
  */
 static inline int
-upcie_ipc_chan_wait(struct upcie_ipc_chan *chan, int timeout_ms)
+upcie_ipc_chan_wait_for(struct upcie_ipc_chan *chan, uint32_t count, int timeout_ms)
 {
+	const uint32_t want = UPCIE_IPC_RING_FLAG_NEED_WAKEUP | UPCIE_IPC_RING_FLAG_WAKE_AT;
 	int err = 0;
 
-	__atomic_fetch_or(&chan->cq->flags, UPCIE_IPC_RING_FLAG_NEED_WAKEUP, __ATOMIC_SEQ_CST);
+	if ((int32_t)(count - chan->cq_head) <= 0) {
+		return 0;
+	}
+	if ((count - chan->cq_head) > chan->info.cq_nslots) {
+		return -EINVAL;
+	}
+	__atomic_store_n(&chan->cq->wake_at, count, __ATOMIC_RELEASE);
+	__atomic_fetch_or(&chan->cq->flags, want, __ATOMIC_SEQ_CST);
 	for (;;) {
 		struct pollfd pfd = {.fd = chan->wake_fd, .events = POLLIN};
 		char drain[64];
 		int rc;
 
-		if (__atomic_load_n(&chan->cq->tail, __ATOMIC_SEQ_CST) != chan->cq_head) {
+		if ((int32_t)(__atomic_load_n(&chan->cq->tail, __ATOMIC_SEQ_CST) - count) >= 0) {
 			break;
 		}
 		rc = poll(&pfd, 1, timeout_ms);
@@ -1792,9 +1806,20 @@ upcie_ipc_chan_wait(struct upcie_ipc_chan *chan, int timeout_ms)
 		while (recv(chan->wake_fd, drain, sizeof(drain), MSG_DONTWAIT) > 0) {
 		}
 	}
-	__atomic_fetch_and(&chan->cq->flags, ~UPCIE_IPC_RING_FLAG_NEED_WAKEUP, __ATOMIC_RELAXED);
+	__atomic_fetch_and(&chan->cq->flags, ~want, __ATOMIC_RELAXED);
 
 	return err;
+}
+
+/**
+ * Wait until a channel's completion ring holds a completion
+ *
+ * @return As upcie_ipc_chan_wait_for()
+ */
+static inline int
+upcie_ipc_chan_wait(struct upcie_ipc_chan *chan, int timeout_ms)
+{
+	return upcie_ipc_chan_wait_for(chan, chan->cq_head + 1, timeout_ms);
 }
 
 #endif /* __UPCIE_IPC_H */
