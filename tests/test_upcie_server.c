@@ -3116,6 +3116,111 @@ test_posting_reads_notices_meanwhile(void)
 	return 0;
 }
 
+static uid_t g_closed_owner; ///< The owner recorded_close() was given
+
+static void
+recorded_close(void *UPCIE_UNUSED(arg), int fd, uid_t owner)
+{
+	g_closed_owner = owner;
+	close(fd);
+}
+
+/**
+ * Receive a socket of a child that set its uid to `uid` before it created
+ * the socket, so SO_PEERCRED reports that uid
+ */
+static int
+foreign_socket(uid_t uid)
+{
+	char data = 0, cbuf[CMSG_SPACE(sizeof(int))] = {0};
+	struct iovec iov = {.iov_base = &data, .iov_len = 1};
+	struct msghdr msg = {.msg_iov = &iov,
+			     .msg_iovlen = 1,
+			     .msg_control = cbuf,
+			     .msg_controllen = sizeof(cbuf)};
+	struct cmsghdr *cmsg;
+	int ctl[2], sock = -1, status;
+	pid_t pid;
+
+	if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, ctl)) {
+		return -1;
+	}
+	pid = fork();
+	if (pid < 0) {
+		return -1;
+	}
+	if (!pid) {
+		int sv[2];
+
+		close(ctl[0]);
+		if (setgid(uid) || setuid(uid) || socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv)) {
+			_exit(1);
+		}
+		cmsg = CMSG_FIRSTHDR(&msg);
+		cmsg->cmsg_level = SOL_SOCKET;
+		cmsg->cmsg_type = SCM_RIGHTS;
+		cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+		memcpy(CMSG_DATA(cmsg), &sv[0], sizeof(int));
+		_exit(sendmsg(ctl[1], &msg, 0) == 1 ? 0 : 1);
+	}
+	close(ctl[1]);
+	if (recvmsg(ctl[0], &msg, 0) == 1) {
+		cmsg = CMSG_FIRSTHDR(&msg);
+		if (cmsg && (cmsg->cmsg_type == SCM_RIGHTS)) {
+			memcpy(&sock, CMSG_DATA(cmsg), sizeof(int));
+		}
+	}
+	close(ctl[0]);
+	if ((waitpid(pid, &status, 0) != pid) || !WIFEXITED(status) || WEXITSTATUS(status)) {
+		if (sock >= 0) {
+			close(sock);
+		}
+		return -1;
+	}
+
+	return sock;
+}
+
+/**
+ * Without an admit callback, the server refuses a peer of another uid, as
+ * the kernel reports it, and hands its socket to fd_close as that uid's
+ */
+static int
+test_another_user_is_refused_by_default(void)
+{
+	static struct upcie_server srv;
+	const uid_t nobody = 65534;
+	int sock, err, ret = -1;
+
+	if (geteuid()) {
+		printf("# SKIP: needs root to create a peer of another uid\n");
+		return 0;
+	}
+	if (upcie_server_init(&srv)) {
+		return -1;
+	}
+	srv.fd_close = recorded_close;
+	g_closed_owner = 0;
+	sock = foreign_socket(nobody);
+	if (sock < 0) {
+		goto out;
+	}
+	err = upcie_server_adopt(&srv, sock);
+	if ((err != -EPERM) || (g_closed_owner != nobody) || (srv.conns[0].sock >= 0)) {
+		printf("# FAILED: adopt(%d) owner(%u)\n", err, (unsigned)g_closed_owner);
+		goto out;
+	}
+	sock = foreign_socket(geteuid());
+	if ((sock < 0) || upcie_server_adopt(&srv, sock)) {
+		printf("# FAILED: the server's own uid was refused\n");
+		goto out;
+	}
+	ret = 0;
+out:
+	upcie_server_term(&srv);
+	return ret;
+}
+
 int
 main(void)
 {
@@ -3143,10 +3248,13 @@ main(void)
 		{"the_end_waits_behind_notices", test_the_end_waits_behind_notices},
 		{"reset_waits_for_the_only_user", test_reset_waits_for_the_only_user},
 		{"dma_maps_go_with_their_client", test_dma_maps_go_with_their_client},
-		{"reported_mappings_are_removed_by_report", test_reported_mappings_are_removed_by_report},
-		{"a_stale_report_unmaps_no_later_mapping", test_a_stale_report_unmaps_no_later_mapping},
+		{"reported_mappings_are_removed_by_report",
+		 test_reported_mappings_are_removed_by_report},
+		{"a_stale_report_unmaps_no_later_mapping",
+		 test_a_stale_report_unmaps_no_later_mapping},
 		{"dma_map_reads_what_its_policy_needs", test_dma_map_reads_what_its_policy_needs},
 		{"observer_reads_only", test_observer_reads_only},
+		{"another_user_is_refused_by_default", test_another_user_is_refused_by_default},
 		{"a_failure_says_why", test_a_failure_says_why},
 		{"deferred_answer_does_not_stall_others",
 		 test_deferred_answer_does_not_stall_others},
