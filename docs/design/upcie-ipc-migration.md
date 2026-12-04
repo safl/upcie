@@ -65,7 +65,11 @@ order of xNVMe pull requests:
    `nvme_cplane` today.
 4. The NVMe domain in the server: the controller's base, admin commands,
    queue pairs in the heap and in client memory, release with the stop
-   callback, the status blob, and dma-bufs through `iommu_map_pa`. HOMI's
+   callback, the status blob, and dma-bufs through `iommu_map_pa`. The
+   domain answers its admin and queue commands in `handle`, on the thread
+   that steps: it submits the admin command and polls its completion there.
+   Served HOMI may run controller threads where it needs them, but no answer
+   depends on one, and the library starts none. HOMI's
    stop returns 0 only when both deletes of the client's queues succeeded or
    an abort was confirmed, and `UPCIE_SERVER_STOPPED` or an errno when a
    delete timed out, which fails the controller for every client. A reset of
@@ -77,7 +81,9 @@ order of xNVMe pull requests:
    `xnvme_buf_register()`, and a fallback to `nvme_cplane` for an old
    server. Without a server, xNVMe runs the server in its own process and
    connects with `upcie_server_connect_local()`, so that it takes the same
-   path; the non-served path of `xnvme_buf_register()` goes with it. One
+   path; the non-served path of `xnvme_buf_register()` goes with it. Since
+   the NVMe domain answers on the thread that steps, the process starts no
+   thread for it. One
    connection carries one request at a time, so xNVMe keeps one connection
    per process and takes a lock around each request on it, since
    `xnvme_buf_register()` and `xnvme_buf_alloc()` run on any thread. One
@@ -136,7 +142,8 @@ step switches all of them at once. The order:
 ## 4. Decisions taken
 
 The protocol is named the uPCIe device server protocol; its C definitions
-keep the prefix `upcie_ipc`. No message is longer than the agreed length, at
+keep the prefix `upcie_ipc`. The library starts no thread; a domain answers
+on the thread that steps, and a server starts threads where it needs them. No message is longer than the agreed length, at
 most 64 KiB (item 1). The NVMe domain is "nvme", with its header in
 uPCIe (item 12). The mediated
 arrangement may run without an IOMMU (item 4). The channel items 5 to 8 go
