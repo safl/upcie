@@ -136,7 +136,7 @@ upcie_server_version_refuse(const struct upcie_ipc_version *cmd, uint32_t msg_nb
  * @param msg_nbytes_max The longest message the server accepts
  * @param fds_max The most descriptors the server accepts in a message
  * @param pgsizes The IOMMU page sizes, a bit per size, 0 without one
- * @param domain_name The domain's name and version, as in "xnvme-homi 1"
+ * @param domain_name The domain's name and version, as in "nvme 1"
  * @param flags UPCIE_IPC_VERSION_FLAG_*
  * @param reply The reply to fill; it may be cmd
  * @param agreed_nbytes Set to the longest message either end may send from
@@ -437,7 +437,7 @@ struct upcie_server_aspace_ops {
 #define UPCIE_SERVER_STOPPED 1
 
 struct upcie_server_domain {
-	const char *name; ///< As in "xnvme-homi 1", sent in reply to UPCIE_IPC_OP_VERSION
+	const char *name; ///< As in "nvme 1", sent in reply to UPCIE_IPC_OP_VERSION
 	void *arg;        ///< Passed to every callback
 
 	/**
