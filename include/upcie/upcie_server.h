@@ -341,7 +341,8 @@ struct upcie_server_map {
 	int used;                           ///< 0 when the slot is free
 	uint64_t region_state;
 	uint32_t region_access; ///< Its UPCIE_IPC_DMA_MAP_FLAG_READ and UPCIE_IPC_DMA_MAP_FLAG_WRITE
-	uint32_t _rsvd;
+	uint32_t dev_index;     ///< A mapping: the device its command named
+	uint64_t cookie;        ///< A mapping made by dma_map: what dma_map set, for dma_unmap
 };
 
 /**
@@ -402,13 +403,22 @@ struct upcie_server_aspace_ops {
 	 * choosing the IOVA by policy, which is the address space's, or
 	 * UPCIE_IPC_IOVA_POLICY_ALLOC for a mediated client and with
 	 * UPCIE_IPC_DMA_MAP_FLAG_ANY_IOVA; set *iova unless policy is
-	 * UPCIE_IPC_IOVA_POLICY_VA, and *desc_offset; return 0 or a negative
+	 * UPCIE_IPC_IOVA_POLICY_VA, and *desc_offset, and *cookie to what
+	 * dma_unmap needs to tell this mapping from another of the same range,
+	 * as for one dma-buf mapped for two devices; return 0 or a negative
 	 * errno, -ERANGE for an IOVA the address space does not allow
 	 */
 	int (*dma_map)(void *arg, int fd, const struct upcie_ipc_dma_map *cmd,
-		       enum upcie_ipc_iova_policy policy, uint64_t *iova, uint64_t *desc_offset);
-	int (*dma_unmap)(void *arg, uint64_t iova, uint64_t size); ///< Remove what dma_map made
-	void *arg;                                                 ///< Passed to both
+		       enum upcie_ipc_iova_policy policy, uint64_t *iova, uint64_t *desc_offset,
+		       uint64_t *cookie);
+	/**
+	 * Remove a mapping: one dma_map made, with its cookie, or one the client
+	 * made itself through the passed address space and reported, which
+	 * map->reported tells and which has no cookie; return 0 or a negative
+	 * errno
+	 */
+	int (*dma_unmap)(void *arg, const struct upcie_server_map *map);
+	void *arg; ///< Passed to both
 };
 
 /**
@@ -859,9 +869,20 @@ upcie_server_map_add(struct upcie_server_conn *conn, uint8_t kind, uint64_t iova
 	return NULL;
 }
 
+/**
+ * Whether a range overlaps a mapping the server knows of: its heap in the
+ * address space, and the mappings, allocations and domain memory of every
+ * client
+ */
 static inline int
 upcie_server_map_overlaps(const struct upcie_server *srv, uint64_t iova, uint64_t nbytes)
 {
+	if (srv->heap && (srv->aspace_fd >= 0) &&
+	    (srv->heap->dmem->translator == DMAMEM_XLATE_ARITHMETIC) &&
+	    (iova < srv->heap->dmem->base_iova + srv->heap->dmem->size) &&
+	    (srv->heap->dmem->base_iova < iova + nbytes)) {
+		return 1;
+	}
 	for (int c = 0; c < UPCIE_SERVER_CONNS_MAX; ++c) {
 		const struct upcie_server_map *maps = srv->conns[c].maps;
 
@@ -912,7 +933,10 @@ upcie_server_region_set(struct upcie_server_conn *conn, struct upcie_server_map 
  *             mapping is contiguous there; when (*held)->desc_offset is not
  *             UPCIE_IPC_DMA_MAP_NO_DESC, or a heap allocation lies in a heap
  *             without an IOMMU, the domain translates the range itself
- * @param held Set to the region held, for upcie_server_region_put()
+ * @param held Set to the region held, for upcie_server_region_put(); for a
+ *             mapping, (*held)->dev_index names the device it was made for,
+ *             which a domain whose devices do not share the address space
+ *             checks
  *
  * @return 0 on success, with the region held; -ESTALE when the handle names no
  *         current mapping of the client, -EFAULT when the range is empty,
@@ -964,7 +988,15 @@ upcie_server_region_get(struct upcie_server_conn *conn, const struct upcie_ipc_r
 static inline void
 upcie_server_region_put(struct upcie_server_map *held)
 {
-	__atomic_fetch_sub(&held->region_state, 1, __ATOMIC_RELEASE);
+	uint64_t state = __atomic_load_n(&held->region_state, __ATOMIC_ACQUIRE);
+
+	do {
+		if (!(state & UPCIE_SERVER_REGION_HELD_MASK)) {
+			UPCIE_DEBUG("FAILED: put of a region that is not held");
+			return;
+		}
+	} while (!__atomic_compare_exchange_n(&held->region_state, &state, state - 1, 0,
+					      __ATOMIC_RELEASE, __ATOMIC_ACQUIRE));
 }
 
 /**
@@ -1128,8 +1160,9 @@ upcie_server_release_finish(struct upcie_server *srv, struct upcie_server_conn *
 	// client's memory broke its contract. The mappings, their table, the
 	// channels and the slot are kept: unmapping would hand their IOVAs to the
 	// next client, and the taker still puts the regions and completes the
-	// requests through ch->conn, which must not name another client. No
-	// region is valid any more, so later requests of the channels fail
+	// requests through ch->conn, which must not name another client, until
+	// upcie_server_reclaim(). No region is valid any more, so later requests
+	// of the channels fail
 	if (held) {
 		UPCIE_DEBUG("FAILED: client(%u) released with regions held; its mappings are kept",
 			    conn->id);
@@ -1162,8 +1195,7 @@ upcie_server_release_finish(struct upcie_server *srv, struct upcie_server_conn *
 				break;
 			}
 			if (srv->ops.dma_unmap) {
-				srv->ops.dma_unmap(srv->ops.arg, map->status.iova,
-						   map->status.nbytes);
+				srv->ops.dma_unmap(srv->ops.arg, map);
 			}
 			break;
 		case UPCIE_IPC_MAP_KIND_HEAP:
@@ -1180,11 +1212,43 @@ upcie_server_release_finish(struct upcie_server *srv, struct upcie_server_conn *
 	}
 
 	upcie_server_out_free(conn);
-	upcie_server_fd_close(srv, conn->sock);
+	if (conn->sock >= 0) {
+		upcie_server_fd_close(srv, conn->sock);
+	}
 	conn->sock = -1;
 	conn->domain = NULL;
 	conn->owed = 0;
 	conn->closing = 0;
+}
+
+/**
+ * Finish the release of the clients whose regions were held when they went
+ *
+ * Their mappings, channels and slots were kept. The domain calls this after it
+ * puts the last hold on such a client's memory and no longer uses its
+ * channels, as after deleting a queue that held the memory. Takes the base's
+ * lock.
+ *
+ * @return The number of clients whose release was finished
+ */
+static inline int
+upcie_server_reclaim(struct upcie_server *srv)
+{
+	int n = 0;
+
+	pthread_mutex_lock(&srv->lock);
+	for (int i = 0; i < UPCIE_SERVER_CONNS_MAX; ++i) {
+		struct upcie_server_conn *conn = &srv->conns[i];
+
+		if (conn->kept && !upcie_server_regions_held(conn)) {
+			conn->kept = 0;
+			upcie_server_release_finish(srv, conn);
+			n += 1;
+		}
+	}
+	pthread_mutex_unlock(&srv->lock);
+
+	return n;
 }
 
 /**
@@ -1750,7 +1814,6 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 			return -ENODEV;
 		}
 		if ((cmd.op != UPCIE_IPC_OP_DEVICE_GET_INFO) && (cmd.op != UPCIE_IPC_OP_ATTACH) &&
-		    (cmd.op != UPCIE_IPC_OP_DMA_MAP) &&
 		    !(conn->devs & (1ULL << cmd.dev_index))) {
 			return -EPERM;
 		}
@@ -1938,7 +2001,8 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 	case UPCIE_IPC_OP_DMA_MAP: {
 		struct upcie_ipc_dma_map *dma = (void *)msg;
 		enum upcie_ipc_iova_policy policy =
-			(conn->mediated || (dma->flags & UPCIE_IPC_DMA_MAP_FLAG_ANY_IOVA))
+			(conn->mediated || ((srv->aspace.iova_policy == UPCIE_IPC_IOVA_POLICY_VA) &&
+					    (dma->flags & UPCIE_IPC_DMA_MAP_FLAG_ANY_IOVA)))
 				? UPCIE_IPC_IOVA_POLICY_ALLOC
 				: srv->aspace.iova_policy;
 		struct upcie_server_map *map;
@@ -2000,22 +2064,24 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 		if (!map) {
 			return -ENOSPC;
 		}
-		err = srv->ops.dma_map(srv->ops.arg, fds[0], dma, policy, &iova, &desc_offset);
+		map->dev_index = dma->hdr.dev_index;
+		err = srv->ops.dma_map(srv->ops.arg, fds[0], dma, policy, &iova, &desc_offset,
+				       &map->cookie);
 		if (err) {
 			map->used = 0;
 			return err;
 		}
+		map->status.iova = iova;
 		// The mapper took the descriptor as memory or a dma-buf, so fstat()
 		// reaches no file system of the client's
 		if ((dma->flags & UPCIE_IPC_DMA_MAP_FLAG_DMABUF) && fstat(fds[0], &st)) {
 			err = -errno;
 			if (srv->ops.dma_unmap) {
-				srv->ops.dma_unmap(srv->ops.arg, iova, dma->size);
+				srv->ops.dma_unmap(srv->ops.arg, map);
 			}
 			map->used = 0;
 			return err;
 		}
-		map->status.iova = iova;
 		map->status.st_dev = (uint64_t)st.st_dev;
 		map->status.st_ino = (uint64_t)st.st_ino;
 		map->desc_offset = desc_offset;
@@ -2041,9 +2107,7 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 		if (upcie_server_region_retire(map)) {
 			return -EBUSY;
 		}
-		err = srv->ops.dma_unmap ? srv->ops.dma_unmap(srv->ops.arg, map->status.iova,
-							      map->status.nbytes)
-					 : 0;
+		err = srv->ops.dma_unmap ? srv->ops.dma_unmap(srv->ops.arg, map) : 0;
 		if (err) {
 			__atomic_fetch_or(&map->region_state, UPCIE_SERVER_REGION_VALID,
 					  __ATOMIC_RELEASE);
@@ -2083,9 +2147,7 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 						return -EBUSY;
 					}
 					err = srv->ops.dma_unmap
-							  ? srv->ops.dma_unmap(srv->ops.arg,
-									       rep->iova,
-									       rep->nbytes)
+							  ? srv->ops.dma_unmap(srv->ops.arg, map)
 							  : 0;
 					if (err) {
 						return err;
@@ -2104,6 +2166,7 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 		if (!map) {
 			return -ENOSPC;
 		}
+		map->dev_index = rep->hdr.dev_index;
 		map->status.st_dev = rep->st_dev;
 		map->status.st_ino = rep->st_ino;
 		map->reported = 1;
@@ -2787,7 +2850,8 @@ upcie_server_channel_broken(struct upcie_server_channel *ch)
  */
 static inline int
 upcie_server_iommufd_dma_map(void *arg, int fd, const struct upcie_ipc_dma_map *cmd,
-			     enum upcie_ipc_iova_policy policy, uint64_t *iova, uint64_t *desc_offset)
+			     enum upcie_ipc_iova_policy policy, uint64_t *iova, uint64_t *desc_offset,
+			     uint64_t *UPCIE_UNUSED(cookie))
 {
 #ifdef UPCIE_HAVE_IOMMUFD
 	struct upcie_server *srv = arg;
@@ -2825,14 +2889,15 @@ upcie_server_iommufd_dma_map(void *arg, int fd, const struct upcie_ipc_dma_map *
 }
 
 /**
- * Remove a mapping made by upcie_server_iommufd_dma_map()
+ * Remove a mapping made by upcie_server_iommufd_dma_map(), or one a client made
+ * in the IOAS itself and reported
  */
 static inline int
-upcie_server_iommufd_dma_unmap(void *arg, uint64_t iova, uint64_t size)
+upcie_server_iommufd_dma_unmap(void *arg, const struct upcie_server_map *map)
 {
 	struct upcie_server *srv = arg;
 
-	return iommufd_ioas_unmap(srv->iommufd, iova, size);
+	return iommufd_ioas_unmap(srv->iommufd, map->status.iova, map->status.nbytes);
 }
 
 /**

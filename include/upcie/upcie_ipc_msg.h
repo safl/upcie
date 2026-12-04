@@ -907,7 +907,7 @@ UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_ring_buf, nbytes) == 16, "upcie_ip
 #define UPCIE_IPC_STATUS_DEV_NBYTES_MIN 128
 #define UPCIE_IPC_STATUS_ASPACE_NBYTES_MIN 24
 #define UPCIE_IPC_STATUS_MAP_NBYTES_MIN 40
-#define UPCIE_IPC_STATUS_CLIENT_NBYTES_MIN 120
+#define UPCIE_IPC_STATUS_CLIENT_NBYTES_MIN 136
 
 /**
  * The parts of a status, for upcie_ipc_status_entry()

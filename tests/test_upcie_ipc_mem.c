@@ -36,6 +36,8 @@
 struct counts {
 	int maps;
 	int unmaps;
+	uint32_t last_dev;   ///< The dev_index of the last DMA_MAP
+	uint32_t last_flags; ///< The flags of the last DMA_MAP
 };
 
 static struct upcie_server g_srv;
@@ -69,11 +71,15 @@ dmabuf_phys(uint64_t npages, uint64_t offset)
  */
 static int
 test_dma_map(void *UPCIE_UNUSED(arg), int UPCIE_UNUSED(fd), const struct upcie_ipc_dma_map *cmd,
-	     enum upcie_ipc_iova_policy UPCIE_UNUSED(policy), uint64_t *iova, uint64_t *desc_offset)
+	     enum upcie_ipc_iova_policy UPCIE_UNUSED(policy), uint64_t *iova, uint64_t *desc_offset,
+	     uint64_t *UPCIE_UNUSED(cookie))
 {
 	const uint64_t npages = cmd->size / PAGE_NBYTES;
 	struct hostmem_shared_desc *desc;
 	size_t offset;
+
+	g_counts.last_dev = cmd->hdr.dev_index;
+	g_counts.last_flags = cmd->flags;
 
 	if (cmd->size > SERVER_REFUSE_NBYTES) {
 		return -ENOMEM;
@@ -108,7 +114,7 @@ test_dma_map(void *UPCIE_UNUSED(arg), int UPCIE_UNUSED(fd), const struct upcie_i
 }
 
 static int
-test_dma_unmap(void *UPCIE_UNUSED(arg), uint64_t UPCIE_UNUSED(iova), uint64_t UPCIE_UNUSED(size))
+test_dma_unmap(void *UPCIE_UNUSED(arg), const struct upcie_server_map *UPCIE_UNUSED(map))
 {
 	g_counts.unmaps += 1;
 
@@ -183,7 +189,8 @@ serve(const char *path, enum upcie_ipc_iova_policy policy)
 	srv->aspace.kind = UPCIE_IPC_ASPACE_KIND_NONE;
 	srv->aspace.iova_policy = policy;
 	snprintf(srv->devs[0].status.bdf, sizeof(srv->devs[0].status.bdf), "0000:00:00.0");
-	srv->ndevs = 1;
+	snprintf(srv->devs[1].status.bdf, sizeof(srv->devs[1].status.bdf), "0000:00:01.0");
+	srv->ndevs = 2;
 
 	srv->ops = (struct upcie_server_aspace_ops){.dma_map = test_dma_map,
 						    .dma_unmap = test_dma_unmap};
@@ -260,7 +267,8 @@ counts_moved(struct upcie_ipc_conn *conn, int maps, int unmaps)
 }
 
 static int
-mem_open_at(const char *path, struct upcie_ipc_conn *conn, struct upcie_ipc_mem *mem)
+mem_open_dev(const char *path, uint32_t dev_index, struct upcie_ipc_conn *conn,
+	     struct upcie_ipc_mem *mem)
 {
 	int err;
 
@@ -269,7 +277,7 @@ mem_open_at(const char *path, struct upcie_ipc_conn *conn, struct upcie_ipc_mem 
 		printf("# FAILED: upcie_ipc_conn_open(); err(%d)\n", err);
 		return err;
 	}
-	err = upcie_ipc_mem_init(mem, conn, 0, PAGE_NBYTES, 0);
+	err = upcie_ipc_mem_init(mem, conn, dev_index, PAGE_NBYTES, 0);
 	if (err) {
 		printf("# FAILED: upcie_ipc_mem_init(); err(%d)\n", err);
 		upcie_ipc_conn_close(conn);
@@ -277,6 +285,12 @@ mem_open_at(const char *path, struct upcie_ipc_conn *conn, struct upcie_ipc_mem 
 	}
 
 	return counts_read(conn);
+}
+
+static int
+mem_open_at(const char *path, struct upcie_ipc_conn *conn, struct upcie_ipc_mem *mem)
+{
+	return mem_open_dev(path, 0, conn, mem);
 }
 
 static int
@@ -346,7 +360,7 @@ test_heap_translates_through_its_description(void)
 		}
 	}
 
-	buf = upcie_ipc_mem_heap_alloc(&mem, PAGE_NBYTES, PAGE_NBYTES);
+	buf = upcie_ipc_mem_heap_alloc(&mem, PAGE_NBYTES, PAGE_NBYTES, NULL);
 	if (!buf) {
 		printf("# FAILED: upcie_ipc_mem_heap_alloc(); errno(%d)\n", errno);
 		goto failed;
@@ -732,6 +746,101 @@ test_heap_is_mapped_at_the_servers_address(void)
 	return rc;
 }
 
+/**
+ * A registration maps for the device the memory was set up for, and requests
+ * name it, and heap memory, by region handle
+ */
+static int
+test_registrations_name_their_device_and_region(void)
+{
+	const uint32_t rw = UPCIE_IPC_DMA_MAP_FLAG_READ | UPCIE_IPC_DMA_MAP_FLAG_WRITE;
+	const size_t nbytes = 4 * PAGE_NBYTES;
+	struct upcie_ipc_ring_buf named = {0};
+	struct upcie_ipc_conn conn;
+	struct upcie_ipc_mem mem;
+	uint64_t heap_region = 0;
+	uint8_t *buf;
+	void *heap_buf;
+	int err, fd, rc = -1;
+
+	if (mem_open_dev(g_path, 1, &conn, &mem)) {
+		return -1;
+	}
+	buf = memfd_map(nbytes, &fd);
+	if (!buf) {
+		mem_close(&conn, &mem);
+		return -1;
+	}
+	err = upcie_ipc_mem_register(&mem, buf, nbytes, fd, 0, rw | UPCIE_IPC_MEM_FLAG_REGION);
+	if (err || !counts_moved(&conn, 1, 0) || (g_seen.last_dev != 1) ||
+	    (g_seen.last_flags & UPCIE_IPC_MEM_FLAG_REGION)) {
+		printf("# FAILED: register for device 1; err(%d) dev(%u) flags(0x%x)\n", err,
+		       g_seen.last_dev, g_seen.last_flags);
+		goto out;
+	}
+	err = upcie_ipc_mem_region(&mem, buf + PAGE_NBYTES, PAGE_NBYTES, &named);
+	if (err || !named.region || (named.offset != PAGE_NBYTES) ||
+	    (named.nbytes != PAGE_NBYTES) ||
+	    (upcie_ipc_mem_region(&mem, buf + PAGE_NBYTES, nbytes, &named) != -ENOENT)) {
+		printf("# FAILED: the region of a registration; err(%d)\n", err);
+		goto out;
+	}
+	heap_buf = upcie_ipc_mem_heap_alloc(&mem, PAGE_NBYTES, 0, &heap_region);
+	if (!heap_buf || !heap_region || upcie_ipc_mem_heap_free(&mem, heap_buf)) {
+		printf("# FAILED: the region of a heap allocation; errno(%d)\n", errno);
+		goto out;
+	}
+	if (upcie_ipc_mem_unregister(&mem, buf)) {
+		goto out;
+	}
+	rc = 0;
+out:
+	munmap(buf, nbytes);
+	close(fd);
+	mem_close(&conn, &mem);
+	return rc;
+}
+
+/**
+ * Under UPCIE_IPC_IOVA_POLICY_VA a dma-buf goes at an IOVA of the server's
+ * choosing, so that the server can map it for more than one device
+ */
+static int
+test_a_dmabuf_goes_where_the_server_puts_it(void)
+{
+	const uint32_t flags = UPCIE_IPC_DMA_MAP_FLAG_READ | UPCIE_IPC_DMA_MAP_FLAG_WRITE |
+			       UPCIE_IPC_DMA_MAP_FLAG_DMABUF;
+	const size_t nbytes = 4 * PAGE_NBYTES;
+	struct upcie_ipc_conn conn;
+	struct upcie_ipc_mem mem;
+	uint8_t *buf;
+	int err, fd, rc = 0;
+
+	if (mem_open_at(g_va_path, &conn, &mem)) {
+		return -1;
+	}
+	buf = memfd_map(nbytes, &fd);
+	if (!buf) {
+		mem_close(&conn, &mem);
+		return -1;
+	}
+	err = upcie_ipc_mem_register(&mem, buf, nbytes, fd, 0, flags);
+	if (err || !counts_moved(&conn, 1, 0) ||
+	    !(g_seen.last_flags & UPCIE_IPC_DMA_MAP_FLAG_ANY_IOVA) ||
+	    (dmamem_va_to_iova(&mem.dmem, buf) != dmabuf_phys(4, 0))) {
+		printf("# FAILED: a dma-buf under VA; err(%d) flags(0x%x)\n", err,
+		       g_seen.last_flags);
+		rc = -1;
+	}
+	if (!err && upcie_ipc_mem_unregister(&mem, buf)) {
+		rc = -1;
+	}
+	munmap(buf, nbytes);
+	close(fd);
+	mem_close(&conn, &mem);
+	return rc;
+}
+
 static int
 test_heap_stays_when_the_address_is_taken(void)
 {
@@ -833,6 +942,9 @@ main(void)
 		 test_heap_is_mapped_at_the_servers_address},
 		{"heap_stays_when_the_address_is_taken",
 		 test_heap_stays_when_the_address_is_taken},
+		{"registrations_name_their_device_and_region",
+		 test_registrations_name_their_device_and_region},
+		{"a_dmabuf_goes_where_the_server_puts_it", test_a_dmabuf_goes_where_the_server_puts_it},
 	};
 	char dir[] = "/tmp/upcie-test-ipc-mem-XXXXXX";
 	int nfailed = 0;

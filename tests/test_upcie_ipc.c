@@ -1232,6 +1232,28 @@ test_a_client_trusts_root_and_itself(void)
 	return 0;
 }
 
+/**
+ * The shortest length of each status entry is its size in version 1.0, so
+ * while the minor version is 0 it is the size
+ */
+static int
+test_status_minimums_are_the_sizes(void)
+{
+	if (UPCIE_IPC_VERSION_MINOR) {
+		return 0;
+	}
+	if ((UPCIE_IPC_STATUS_HDR_NBYTES_MIN != sizeof(struct upcie_ipc_status)) ||
+	    (UPCIE_IPC_STATUS_DEV_NBYTES_MIN != sizeof(struct upcie_ipc_status_dev)) ||
+	    (UPCIE_IPC_STATUS_ASPACE_NBYTES_MIN != sizeof(struct upcie_ipc_status_aspace)) ||
+	    (UPCIE_IPC_STATUS_MAP_NBYTES_MIN != sizeof(struct upcie_ipc_status_map)) ||
+	    (UPCIE_IPC_STATUS_CLIENT_NBYTES_MIN != sizeof(struct upcie_ipc_status_client))) {
+		printf("# FAILED: a status minimum differs from its size in 1.0\n");
+		return -1;
+	}
+
+	return 0;
+}
+
 static int
 test_info_cap_chain_is_checked(void)
 {
@@ -1305,6 +1327,7 @@ main(void)
 		{"status_of_another_version", test_status_of_another_version},
 		{"info_cap_chain_is_checked", test_info_cap_chain_is_checked},
 		{"a_client_trusts_root_and_itself", test_a_client_trusts_root_and_itself},
+		{"status_minimums_are_the_sizes", test_status_minimums_are_the_sizes},
 	};
 	int nfailed = 0;
 
