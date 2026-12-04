@@ -402,7 +402,9 @@ Its own statuses:
 ### UPCIE_IPC_OP_DEVICE_RESET
 
 The command and the reply are the header alone. The client MUST be attached
-to the device that `dev_index` names. A server MUST NOT reset a device that
+to the device that `dev_index` names, unless the device is marked
+`UPCIE_IPC_DEV_FLAG_FAILED`, which no client can attach to; a client in
+`UPCIE_IPC_ARRANGEMENT_MEDIATED` MUST NOT reset a device either way. A server MUST NOT reset a device that
 another client is attached to, unless the device is marked
 `UPCIE_IPC_DEV_FLAG_FAILED` and so serves no client. A reset that succeeds
 clears the flag.
@@ -950,7 +952,8 @@ Master Enable in the command register or by a function reset, marks the
 device with `UPCIE_IPC_DEV_FLAG_FAILED` in the status, and answers
 `UPCIE_IPC_OP_DEVICE_GET_REGION_INFO`, `UPCIE_IPC_OP_ATTACH`,
 `UPCIE_IPC_OP_DMA_MAP` and `UPCIE_IPC_OP_CHANNEL_CREATE` for the device with
-`EIO` until a reset succeeds. A domain answers its own commands for a failed
+`EIO` until a reset succeeds, or until the server sets the device up again
+itself and clears the flag. A domain answers its own commands for a failed
 device as it defines. Either way the server then unmaps and frees the
 client's memory as for any release. No device reaches the old IOVAs, so a
 later mapping MAY be given them. Memory the domain entered stays the

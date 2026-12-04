@@ -2846,6 +2846,20 @@ early_reset(void *UPCIE_UNUSED(arg), uint32_t UPCIE_UNUSED(dev_index))
 	return 0;
 }
 
+struct recover_later {
+	struct upcie_server *srv;
+	int err;
+};
+
+static void *
+recover_main(void *arg)
+{
+	struct recover_later *r = arg;
+
+	r->err = upcie_server_dev_recovered(r->srv, 0);
+	return NULL;
+}
+
 /**
  * A client that goes while the device holds its memory has the device
  * stopped and marked failed, and its memory freed; the device takes no
@@ -2908,8 +2922,8 @@ test_a_stopped_device_frees_the_memory(void)
 		printf("# FAILED: attached to a failed device\n");
 		goto out;
 	}
-	// A failed device resets though another client is attached
-	other->devs = 1;
+	// A failed device resets though another client is attached, by a client
+	// that could not attach to it
 	srv.conns[2].sock = sv2[1];
 	srv.conns[2].devs = 1;
 	reset.nbytes = sizeof(reset);
@@ -2917,6 +2931,51 @@ test_a_stopped_device_frees_the_memory(void)
 	    (srv.devs[0].status.flags & UPCIE_IPC_DEV_FLAG_FAILED)) {
 		printf("# FAILED: the reset left the device failed\n");
 		goto out;
+	}
+	if ((upcie_server_dispatch(&srv, other, &attach.hdr, NULL, 0, reply_fds, &reply_nfds) <
+	     0) ||
+	    !(other->devs & 1)) {
+		printf("# FAILED: attach after the reset\n");
+		goto out;
+	}
+	for (uint32_t i = 0; i < reply_nfds; ++i) {
+		close(reply_fds[i]);
+	}
+	reply_nfds = 0;
+	// A domain that set the device up again itself
+	srv.devs[0].status.flags |= UPCIE_IPC_DEV_FLAG_FAILED;
+	if (upcie_server_dev_recovered(&srv, 0) ||
+	    (srv.devs[0].status.flags & UPCIE_IPC_DEV_FLAG_FAILED) ||
+	    (upcie_server_dev_recovered(&srv, 1) != -ENODEV)) {
+		printf("# FAILED: the domain's recovery\n");
+		goto out;
+	}
+	// From a callback, under the base's lock, and from a thread of the
+	// domain's, which waits for it
+	{
+		struct recover_later r = {.srv = &srv};
+		pthread_t thread;
+		int still_failed;
+
+		srv.devs[0].status.flags |= UPCIE_IPC_DEV_FLAG_FAILED;
+		pthread_mutex_lock(&srv.lock);
+		r.err = upcie_server_dev_recovered(&srv, 0);
+		still_failed = srv.devs[0].status.flags & UPCIE_IPC_DEV_FLAG_FAILED;
+		srv.devs[0].status.flags |= UPCIE_IPC_DEV_FLAG_FAILED;
+		if (r.err || still_failed || pthread_create(&thread, NULL, recover_main, &r)) {
+			pthread_mutex_unlock(&srv.lock);
+			printf("# FAILED: recovery under the lock; err(%d)\n", r.err);
+			goto out;
+		}
+		usleep(50000);
+		still_failed = srv.devs[0].status.flags & UPCIE_IPC_DEV_FLAG_FAILED;
+		pthread_mutex_unlock(&srv.lock);
+		pthread_join(thread, NULL);
+		if (!still_failed || r.err ||
+		    (srv.devs[0].status.flags & UPCIE_IPC_DEV_FLAG_FAILED)) {
+			printf("# FAILED: recovery from another thread; err(%d)\n", r.err);
+			goto out;
+		}
 	}
 	srv.conns[2].sock = -1;
 	srv.conns[2].devs = 0;
