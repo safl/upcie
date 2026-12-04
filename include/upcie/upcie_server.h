@@ -2103,6 +2103,23 @@ upcie_server_dev_check(const struct upcie_server *srv, const struct upcie_server
 	return 0;
 }
 
+/**
+ * Clear UPCIE_IPC_DEV_FLAG_FAILED of a device the domain set up again itself,
+ * as after a reset of its own; call it from a callback, under the base's lock
+ *
+ * @return 0, or -ENODEV for a device the server does not have
+ */
+static inline int
+upcie_server_dev_recovered(struct upcie_server *srv, uint32_t dev_index)
+{
+	if (dev_index >= srv->ndevs) {
+		return -ENODEV;
+	}
+	srv->devs[dev_index].status.flags &= ~UPCIE_IPC_DEV_FLAG_FAILED;
+
+	return 0;
+}
+
 static inline struct upcie_server_channel *
 upcie_server_channel_find(struct upcie_server_conn *conn, uint32_t id)
 {
@@ -2126,8 +2143,11 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 		if (cmd.dev_index >= srv->ndevs) {
 			return -ENODEV;
 		}
+		// ATTACH of a failed device fails, so its reset needs no attachment
 		if ((cmd.op != UPCIE_IPC_OP_DEVICE_GET_INFO) && (cmd.op != UPCIE_IPC_OP_ATTACH) &&
-		    !(conn->devs & (1ULL << cmd.dev_index))) {
+		    !(conn->devs & (1ULL << cmd.dev_index)) &&
+		    !((cmd.op == UPCIE_IPC_OP_DEVICE_RESET) &&
+		      (srv->devs[cmd.dev_index].status.flags & UPCIE_IPC_DEV_FLAG_FAILED))) {
 			return -EPERM;
 		}
 		if ((srv->devs[cmd.dev_index].status.flags & UPCIE_IPC_DEV_FLAG_FAILED) &&
