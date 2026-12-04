@@ -340,7 +340,7 @@ serve(int sock, enum serve_mode mode)
 				attach->arrangement = UPCIE_IPC_ARRANGEMENT_DELEGATED;
 				snprintf(attach->bdf, sizeof(attach->bdf), "0000:01:00.0");
 				if (nattach == 1) {
-					attach->aspace_kind = UPCIE_IPC_ASPACE_KIND_TYPE1 + 1;
+					attach->aspace_kind = UPCIE_IPC_ASPACE_KIND_DEVICE + 1;
 				} else if (nattach == 2) {
 					attach->iova_policy = 0;
 				} else if (nattach == 3) {

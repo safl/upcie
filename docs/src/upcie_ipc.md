@@ -44,7 +44,7 @@ document are to be interpreted as described in BCP 14 (RFC 2119, RFC 8174)
 when, and only when, they appear in all capitals, as shown here.
 
 Server
-: The process that holds the devices and the address space, and listens on a
+: The process that holds the devices and their address spaces, and listens on a
   unix socket.
 
 Client
@@ -62,12 +62,14 @@ Command, reply, notice
   `msg_id`. A notice is a command from the server that wants no reply.
 
 Address space
-: An iommufd IOAS, a vfio type1 container, or, without an IOMMU, physical
-  memory, into which the server's devices are attached.
+: The addresses a device reaches memory at: an iommufd IOAS, a vfio type1
+  container, physical memory without an IOMMU, or a device's own addresses,
+  as a GPU's virtual addresses of a context. A server holds one or more, and
+  each of its devices is in one.
 
 Heap
-: DMA memory the server allocated in the address space and shares with its
-  clients, as one descriptor.
+: DMA memory the server allocated and shares with its clients, as one
+  descriptor, in the address spaces that hold it.
 
 Channel
 : A pair of rings in memory the server shares with one client, which carry
@@ -431,11 +433,12 @@ the IOVA there. A server ignores `UPCIE_IPC_DMA_MAP_FLAG_ANY_IOVA` under the
 other policies. A client SHOULD set it for a dma-buf, which has no address in
 the client, and which the server may map for more than one device or client.
 `dev_index` names the device the client maps the memory for, which MUST be
-one the client is attached to. The mapping belongs to the client. The reply
+one the client is attached to. The mapping is in that device's address
+space, and belongs to the client. The reply
 carries no descriptor.
 
 A server MUST refuse an IOVA the client chose that overlaps a mapping or the
-heap, and one the address space does not allow. A client that chooses IOVAs learns the
+heap in the same address space, and one the address space does not allow. A client that chooses IOVAs learns the
 allowed ranges only from that refusal. The reply names the mapping's description in the
 heap, which without an IOMMU is a table of physical addresses, one per
 granule, or `UPCIE_IPC_DMA_MAP_NO_DESC` when the IOVA is all a client needs.
@@ -542,17 +545,20 @@ that errno, and the mapping and its region stay as they were.
 ### UPCIE_IPC_OP_ATTACH
 
 The server records the client as a user of the device that `dev_index` names
-and answers with the address space and the heap. The command carries no
-descriptor. The reply carries up to two descriptors, in this order: the heap,
-when `heap_nbytes` is not zero, and the iommufd or type1 container of the
-address space, when `aspace_fd` is 1. A server SHOULD pass the address
+and answers with the device's address space, and the heap when that address
+space holds it. The command carries no descriptor. The reply carries up to
+two descriptors, in this order: the heap, when `heap_nbytes` is not zero, and
+the iommufd or type1 container of the address space, when `aspace_fd` is 1. A server SHOULD pass the address
 space's descriptor only to a client it trusts to map memory into it. In the
 command, `arrangement` is the arrangement the client asks for, or zero for the
 server's choice; in the reply, the one it has, as section 11 describes.
 
-A server has at most one heap, which all its devices share. The reply to
-`UPCIE_IPC_OP_ATTACH` of any device passes the same heap, and a client that
-attaches to several devices maps it once.
+A server has at most one heap. An address space holds it when the server has
+mapped the heap into it at the addresses the heap's description gives, and a
+server MUST NOT pass the heap for a device whose address space does not hold
+it. The reply to `UPCIE_IPC_OP_ATTACH` of each device whose address space
+holds the heap passes the same heap, and a client that attaches to several
+such devices maps it once.
 
 The heap's description is at `heap_desc_offset` in the heap; its layout is
 that of `struct hostmem_shared_desc` in uPCIe, which this version does not yet
@@ -655,10 +661,12 @@ as the client's and gives it no region handle. A client MUST NOT unmap a
 mapping it reported; it reports the removal instead, and the server unmaps
 the mapping and forgets it. When the client goes, the server unmaps what the
 client reported and did not remove, since the client cannot any more. A
-server MUST refuse a report that overlaps a mapping or its heap, and MUST NOT
-unmap a reported mapping, at a removal or at the client's release, when its
+server MUST refuse a report that overlaps a mapping or its heap in the same
+address space, and MUST NOT unmap a reported mapping, at a removal or at the client's release, when its
 range overlaps a mapping made after the report, so that the unmap reaches no
-other mapping the server knows of. Neither the command nor the reply carries a descriptor.
+other mapping the server knows of. `dev_index` names a device in the address
+space whose descriptor the server passed. Neither the command nor the reply
+carries a descriptor.
 
 ```{literalinclude} ../../include/upcie/upcie_ipc_msg.h
 :language: c
@@ -675,8 +683,8 @@ other mapping the server knows of. Neither the command nor the reply carries a d
 Its own statuses:
 
 * `EOPNOTSUPP`: the client is in `UPCIE_IPC_ARRANGEMENT_MEDIATED`, or the
-  server passes no address space, so a client maps nothing
-  itself.
+  server passes no descriptor of the device's address space, so a client maps
+  nothing in it itself.
 * `EINVAL`: it reports zero bytes, a range that wraps around, or a kind other
   than `UPCIE_IPC_MAP_KIND_HOST` and `UPCIE_IPC_MAP_KIND_DMABUF`.
 * `ENOENT`: a removal names a mapping the client did not report.
@@ -874,6 +882,13 @@ of them and sets `UPCIE_IPC_STATUS_FLAG_MAPS_CUT`.
 
 The mappings include the regions of memory of the server's own that its domain
 gave a client, as `UPCIE_IPC_MAP_KIND_DOMAIN`.
+
+Each device and each mapping names its address space in `aspace`, by its
+index among the address-space entries. An address space lists `heap_nbytes`
+and `heap_used` only when it holds the heap. The server's domain enters
+memory into an address space of `UPCIE_IPC_ASPACE_KIND_DEVICE`, as a GPU's
+addresses of a context; the server passes no descriptor of such an address
+space, so its clients neither map into it themselves nor report mappings.
 
 ```{literalinclude} ../../include/upcie/upcie_ipc_msg.h
 :language: c
