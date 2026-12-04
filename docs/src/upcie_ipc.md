@@ -1,4 +1,4 @@
-# upcie_ipc: the device-server protocol
+# uPCIe device server protocol
 
 Status: version 0.1, a draft. The protocol is in no uPCIe release. While the
 major version is 0, each minor version may change operations and layouts, as
@@ -6,8 +6,9 @@ section 12 says.
 
 ## Abstract
 
-This document specifies `upcie_ipc`, the protocol between a device server and
-its clients. A device server is a process that holds PCIe devices, bound to
+This document specifies the uPCIe device server protocol, the protocol
+between a device server and its clients. Its C definitions carry the prefix
+`upcie_ipc`. A device server is a process that holds PCIe devices, bound to
 `vfio-pci` or `uio_pci_generic`, and the IOMMU's address space they are in,
 and lets client processes on the same host use them. The protocol covers what
 every such server does around its device: version negotiation, admission,

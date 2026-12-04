@@ -2,7 +2,7 @@
 // Copyright (c) Simon Andreas Frimann Lund <os@safl.dk>
 
 /**
- * The server's end of the protocol of upcie_ipc.h
+ * The server of the uPCIe device server protocol
  *
  * Helpers for answering clients: who is connected, the reply to
  * UPCIE_IPC_OP_VERSION, replies and failures, and notices. On them, the

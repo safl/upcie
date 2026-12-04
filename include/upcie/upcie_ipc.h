@@ -2,7 +2,7 @@
 // Copyright (c) Simon Andreas Frimann Lund <os@safl.dk>
 
 /**
- * The protocol between a client and a device server
+ * The client of the uPCIe device server protocol
  *
  * Messages travel on a SOCK_SEQPACKET unix socket, one message per packet, so
  * a message and the descriptors it carries arrive together or not at all.
