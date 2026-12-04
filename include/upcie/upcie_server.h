@@ -240,7 +240,8 @@ enum upcie_server_admit {
 	UPCIE_SERVER_ADMIT_OBSERVER = 2, ///< An observer; see upcie_ipc_op_observable()
 	/**
 	 * A client in UPCIE_IPC_ARRANGEMENT_MEDIATED; refused unless the server
-	 * has an IOMMU and sets pin_max_nbytes
+	 * sets pin_max_nbytes. Without an IOMMU the domain checks every address
+	 * a request names against the client's regions
 	 */
 	UPCIE_SERVER_ADMIT_MEDIATED = 3,
 };
@@ -421,6 +422,17 @@ struct upcie_server_aspace_ops {
 	 */
 	int (*dma_unmap)(void *arg, const struct upcie_server_map *map);
 	void *arg; ///< Passed to both
+	/**
+	 * 1 when the device cannot lose a page of a client's memfd before
+	 * dma_unmap: dma_map holds a long-term pin on every page it gives the
+	 * device, as pin_user_pages() with FOLL_LONGTERM, or the device reaches
+	 * the memory only through the server's own mapping, as a device emulated
+	 * in software does. Without an IOMMU the base maps a mediated client's
+	 * memfd only then, since the client can free an unpinned page by
+	 * punching a hole in the memfd, and the kernel can move one, while the
+	 * device keeps its physical address
+	 */
+	int holds_pages;
 };
 
 /**
@@ -1473,11 +1485,9 @@ upcie_server_adopt(struct upcie_server *srv, int sock)
 		admit = (cred.uid == geteuid()) ? UPCIE_SERVER_ADMIT_FULL
 						: UPCIE_SERVER_ADMIT_REFUSE;
 	}
-	// Without an IOMMU the device reaches all memory, and nothing is mediated;
-	// without a pin limit one client could pin all memory
+	// Without a pin limit one client could pin all memory
 	if ((admit == UPCIE_SERVER_ADMIT_REFUSE) ||
-	    ((admit == UPCIE_SERVER_ADMIT_MEDIATED) &&
-	     ((srv->aspace.kind == UPCIE_IPC_ASPACE_KIND_NONE) || !srv->pin_max_nbytes))) {
+	    ((admit == UPCIE_SERVER_ADMIT_MEDIATED) && !srv->pin_max_nbytes)) {
 		upcie_server_fd_close(srv, sock, cred.uid);
 		return -EPERM;
 	}
@@ -2084,7 +2094,7 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 		}
 		// As upcie_server_adopt() refuses to admit one
 		if (!conn->mediated && (want == UPCIE_IPC_ARRANGEMENT_MEDIATED) &&
-		    ((srv->aspace.kind == UPCIE_IPC_ASPACE_KIND_NONE) || !srv->pin_max_nbytes)) {
+		    !srv->pin_max_nbytes) {
 			return -EOPNOTSUPP;
 		}
 		mediated = conn->mediated || (want == UPCIE_IPC_ARRANGEMENT_MEDIATED);
@@ -2223,6 +2233,12 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 					    (((fl & O_ACCMODE) != O_RDWR) || (seals & write_seals))))) {
 				return -EACCES;
 			}
+			// Where no IOMMU translates, a mediated client's memory needs a pin,
+			// told by F_GET_SEALS and not by the client's flag
+			if (conn->mediated && (seals >= 0) && !srv->ops.holds_pages &&
+			    (srv->aspace.kind == UPCIE_IPC_ASPACE_KIND_NONE)) {
+				return -EOPNOTSUPP;
+			}
 		}
 		iova = dma->address;
 		if ((policy == UPCIE_IPC_IOVA_POLICY_VA) &&
@@ -2274,8 +2290,10 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 		map->status.st_ino = (uint64_t)st.st_ino;
 		map->desc_offset = desc_offset;
 		dma->region = upcie_server_region_set(conn, map, dma->flags);
-		dma->address = iova;
-		dma->desc_offset = desc_offset;
+		// A mediated client names memory by region; without an IOMMU the
+		// address and the description are physical addresses
+		dma->address = conn->mediated ? 0 : iova;
+		dma->desc_offset = conn->mediated ? UPCIE_IPC_DMA_MAP_NO_DESC : desc_offset;
 		return sizeof(*dma);
 	}
 
