@@ -731,9 +731,10 @@ The client MUST be attached to the device that `dev_index` names, in either
 arrangement. The command proposes the entries of each ring, each a power of
 two, or zero for the server's choice. The server answers with the entries
 each ring has, at most those proposed and a power of two, and the length of
-each ring's entries, which the domain sets. The reply carries one descriptor,
-a memfd holding the channel's memory, zeroed, which the client maps shared,
-for reading and writing. The command carries no descriptor.
+each ring's entries, which the domain sets. The reply carries two
+descriptors: a memfd holding the channel's memory, zeroed, which the client
+maps shared, for reading and writing, and the client's end of the channel's
+wake socket, as section 11 describes. The command carries no descriptor.
 
 The command MAY carry a payload of the domain's after the structure, as what
 the channel is for, and the reply MAY carry one, as the domain's name for the
@@ -750,7 +751,8 @@ not define.
 
 The rings lie in the channel's memory as section 11 describes, and the memfd
 is at least as long as they are. A client MUST refuse a reply whose rings do
-not fit the memfd.
+not fit the memfd, or whose second descriptor is not a `SOCK_SEQPACKET`
+socket, and MUST destroy the channel before it closes the descriptors.
 
 The server maps the channel's memory itself, and a client that shrank the
 memfd would make the server's next access to it fault. A server MUST seal the
@@ -775,6 +777,15 @@ Its own statuses:
 * `EINVAL`: a proposed number of entries is neither zero nor a power of two,
   or the domain does not take the payload.
 * `ENOSPC`: the client holds as many channels as the server gives one client.
+* `EMSGSIZE`: the agreed limit of descriptors is below the reply's two.
+* `EMFILE`: the server's descriptors are near its limit.
+
+Each channel holds a descriptor of the server's for as long as it exists, its
+end of the wake socket. A server MUST answer `EMFILE` rather than create a
+channel that would leave it too few descriptors to accept a client, to
+receive a message carrying the 253 descriptors that Linux lets one message
+carry, and to hold every descriptor whose close it may yet let wait, so that
+one user's channels cannot keep the server from serving the others.
 
 ### UPCIE_IPC_OP_CHANNEL_DESTROY
 
@@ -797,46 +808,24 @@ Its own statuses:
 
 * `ENOENT`: `channel_id` names no channel of the client.
 
-### UPCIE_IPC_OP_CHANNEL_WAKE
-
-The message has the layout of `struct upcie_ipc_channel` and names the
-channel by `channel_id`; the other fields are zero, and the server ignores
-`dev_index`. A client posts it, and the server sends it as a notice, after
-placing entries in a ring whose consumer asked to be woken, as section 11
-describes. It carries no descriptor.
-
-A server MUST ignore a `CHANNEL_WAKE` that names no channel of the client. A
-server MUST answer a `CHANNEL_WAKE` that wants a reply with `EINVAL`. A server
-SHOULD keep at most one `CHANNEL_WAKE` notice per channel that the client's
-socket has not taken, and send no other until the socket takes it, so that a
-client that does not read its socket holds no memory of the server's.
-
 ## 7. Notices
 
 A server MAY send a client a notice, a command with
 `UPCIE_IPC_HDR_FLAG_NO_REPLY`, at any time. A client MUST handle a notice
 that arrives while it waits for a reply, and wait on. A server MUST NOT send
 a command that wants a reply, and MUST NOT wait for a client on the
-connection. This version defines one notice, `UPCIE_IPC_OP_CHANNEL_WAKE`; a
-domain MAY define its own.
-A client MUST ignore a notice it does not know.
+connection. This version defines no notice of its own; a domain MAY define
+notices. A client MUST ignore a notice it does not know.
 
-A client's commands MUST want a reply, with two exceptions: a client MUST post
-`UPCIE_IPC_OP_CHANNEL_WAKE` with `UPCIE_IPC_HDR_FLAG_NO_REPLY`, and MAY post a
-`UPCIE_IPC_OP_DOMAIN` command so where the domain defines it. A server MUST
-handle a posted command in order with the connection's other commands and
-MUST NOT reply to it. A `UPCIE_IPC_OP_CHANNEL_WAKE` therefore waits while a
-command of the same connection waits for its answer; a client that waits for
-such an answer while it uses a channel uses a second connection for one of
-them. When a posted command
+A client's commands MUST want a reply, with one exception: a client MAY post a
+`UPCIE_IPC_OP_DOMAIN` command, with `UPCIE_IPC_HDR_FLAG_NO_REPLY`, where the
+domain defines it. A server MUST handle a posted command in order with the
+connection's other commands and MUST NOT reply to it. When a posted command
 fails, the domain MAY report the failure in a notice; otherwise the server
 MUST end the connection. A domain whose posted command carries several
 requests defines whether the refusal of one fails the command, or is
 reported in that request's completion. A server MUST end the connection of a client that
 posts a command of another operation, or posts before `UPCIE_IPC_OP_VERSION`.
-A posted `UPCIE_IPC_OP_CHANNEL_WAKE` of the full length of
-`struct upcie_ipc_channel` never fails and is never answered; a shorter one
-fails, and ends the connection.
 
 A server MUST deliver its replies and notices to a client in the order it
 sends them, and MUST NOT drop a reply. What the client's socket cannot take
@@ -974,8 +963,8 @@ A channel carries a domain's requests and their completions in memory the
 server shares with one client, without a message on the socket per request.
 The client places requests in the channel's submission ring, and the server
 takes them, checks them, has the device carry them out, and places their
-completions in the completion ring. The socket carries only the set-up of
-channels and the wake-ups. The domain defines its requests and their checks,
+completions in the completion ring. The connection carries only the set-up
+of channels, and each channel's wake socket the wake-ups. The domain defines its requests and their checks,
 and the protocol the rings, the regions by which requests name memory, and
 the credits. A client in either arrangement MAY use channels.
 
@@ -1081,18 +1070,47 @@ resumes. The client waits while the completion ring is empty, sets
 the submission ring's `tail` and the completion ring's `head`.
 
 The server writes the completion ring's `tail`, then reads its `flags`, and
-sends `UPCIE_IPC_OP_CHANNEL_WAKE` as a notice when
-`UPCIE_IPC_RING_FLAG_NEED_WAKEUP` is set. The client writes the submission
-ring's `tail`, then reads the submission ring's `flags`, and posts
-`UPCIE_IPC_OP_CHANNEL_WAKE` when `UPCIE_IPC_RING_FLAG_NEED_WAKEUP` is set; it
-writes the completion ring's `head`, then reads the submission ring's
-`flags`, and posts `UPCIE_IPC_OP_CHANNEL_WAKE` when
-`UPCIE_IPC_RING_FLAG_NEED_CREDIT` is set. That write and that read MUST be
-sequentially consistent too, so that either the producer sees the flag or
-the consumer sees the write. Wake-ups travel on the socket, not on an eventfd shared
-with the client, because a client that shares an eventfd's file description
-can clear its `O_NONBLOCK` and fill its counter, so that the server's next
-write to it blocks.
+wakes the client when `UPCIE_IPC_RING_FLAG_NEED_WAKEUP` is set. The client
+writes the submission ring's `tail`, then reads the submission ring's
+`flags`, and wakes the server when `UPCIE_IPC_RING_FLAG_NEED_WAKEUP` is set;
+it writes the completion ring's `head`, then reads the submission ring's
+`flags`, and wakes the server when `UPCIE_IPC_RING_FLAG_NEED_CREDIT` is set.
+That write and that read MUST be sequentially consistent too, so that either
+the producer sees the flag or the consumer sees the write.
+
+### Wake-ups
+
+Each channel has a wake socket: a `SOCK_SEQPACKET` socket pair of which the
+server keeps one end and passes the other in the reply to
+`UPCIE_IPC_OP_CHANNEL_CREATE`. A wake-up is a message of one byte on it, in
+either direction; the byte's value means nothing. A wake-up stays on the
+socket until its receiver reads it, so a consumer that sets a ring's `flags`,
+finds it can take nothing, and then waits for its end of the wake socket to
+become readable, loses no wake-up sent in between. A consumer reads every
+wake-up that waits before it looks at the ring again.
+
+The two ends are separate open file descriptions, so nothing the client does
+to its end, such as clearing `O_NONBLOCK` or leaving wake-ups unread, makes
+the server's end block. A server MUST send a wake-up without waiting, as with
+`MSG_DONTWAIT`, and treats a socket that takes no more as one on which a
+wake-up waits already. A server MUST read its end without waiting, and MAY
+read a bounded number of wake-ups at a time. A server sends with
+`MSG_NOSIGNAL`, so that a client that shut its end down does not stop the
+server.
+
+A read of zero bytes means either that the client closed or shut down its
+end, or that it sent an empty message, and the server cannot tell the two
+apart. A client MUST keep its end open, and send no empty message, until the
+reply to the channel's `UPCIE_IPC_OP_CHANNEL_DESTROY`; a server MUST end the
+connection of a client that does not. A client MAY wait on several channels'
+wake sockets at once, and MAY use a channel on one thread while another uses
+the connection, since no wake-up travels on the connection.
+
+Wake-ups do not travel on an eventfd shared with the client, because a
+client that shares an eventfd's file description can clear its `O_NONBLOCK`
+and fill its counter, so that the server's next write to it blocks. They do
+not travel on the connection either, where a wake-up would wait behind a
+command of the same connection that waits for its answer.
 
 ### Requests and completions
 
