@@ -2871,14 +2871,32 @@ test_a_stopped_device_frees_the_memory(void)
 		printf("# FAILED: attached to a failed device\n");
 		goto out;
 	}
-	// A failed device resets though another client is attached
-	other->devs = 1;
+	// A failed device resets though another client is attached, by a client
+	// that could not attach to it
 	srv.conns[2].sock = sv2[1];
 	srv.conns[2].devs = 1;
 	reset.nbytes = sizeof(reset);
 	if ((upcie_server_dispatch(&srv, other, &reset, NULL, 0, reply_fds, &reply_nfds) < 0) ||
 	    (srv.devs[0].status.flags & UPCIE_IPC_DEV_FLAG_FAILED)) {
 		printf("# FAILED: the reset left the device failed\n");
+		goto out;
+	}
+	if ((upcie_server_dispatch(&srv, other, &attach.hdr, NULL, 0, reply_fds, &reply_nfds) <
+	     0) ||
+	    !(other->devs & 1)) {
+		printf("# FAILED: attach after the reset\n");
+		goto out;
+	}
+	for (uint32_t i = 0; i < reply_nfds; ++i) {
+		close(reply_fds[i]);
+	}
+	reply_nfds = 0;
+	// A domain that set the device up again itself
+	srv.devs[0].status.flags |= UPCIE_IPC_DEV_FLAG_FAILED;
+	if (upcie_server_dev_recovered(&srv, 0) ||
+	    (srv.devs[0].status.flags & UPCIE_IPC_DEV_FLAG_FAILED) ||
+	    (upcie_server_dev_recovered(&srv, 1) != -ENODEV)) {
+		printf("# FAILED: the domain's recovery\n");
 		goto out;
 	}
 	srv.conns[2].sock = -1;
