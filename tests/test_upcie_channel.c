@@ -4425,6 +4425,74 @@ out:
 	return ret;
 }
 
+#define BLOB_NBYTES 64
+
+static int
+blob_status(void *UPCIE_UNUSED(arg), void *buf, size_t nbytes)
+{
+	if (nbytes < BLOB_NBYTES) {
+		return -EMSGSIZE;
+	}
+	memset(buf, 0xb1, BLOB_NBYTES);
+	return BLOB_NBYTES;
+}
+
+/**
+ * The map entries give way to the room the domain's blob needs, so that a
+ * status with more mappings than fit still carries the blob whole
+ */
+static int
+test_maps_give_way_to_the_domains_blob(void)
+{
+	static struct upcie_server srv;
+	static uint8_t buf[UPCIE_IPC_MSG_NBYTES_MAX], scratch[UPCIE_IPC_MSG_NBYTES_MAX];
+	struct upcie_ipc_status *status = (void *)(buf + sizeof(struct upcie_ipc_hdr));
+	const uint32_t nmaps = 8;
+	struct upcie_server_conn *conn;
+	size_t need;
+	int sv[2], n, ret = -1;
+
+	if (upcie_server_init(&srv) || socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) ||
+	    upcie_server_adopt(&srv, sv[0])) {
+		return -1;
+	}
+	srv.ndevs = 1;
+	srv.domain.status = blob_status;
+	srv.domain.status_nbytes = BLOB_NBYTES;
+	conn = &srv.conns[0];
+	for (uint32_t i = 0; i < nmaps; ++i) {
+		if (!upcie_server_map_add(conn, UPCIE_IPC_MAP_KIND_HOST, 0x100000 + i * 4096,
+					  4096)) {
+			goto out;
+		}
+	}
+	if (upcie_ipc_status_init((void *)scratch, sizeof(scratch), 1, srv.naspaces, nmaps, 1)) {
+		goto out;
+	}
+	need = ((struct upcie_ipc_status *)scratch)->nbytes;
+
+	n = upcie_server_status_fill(&srv, conn, (void *)buf,
+				     sizeof(struct upcie_ipc_hdr) + need + BLOB_NBYTES - 1);
+	if ((n < 0) || (status->domain_nbytes != BLOB_NBYTES) || (status->nmaps >= nmaps) ||
+	    !(status->flags & UPCIE_IPC_STATUS_FLAG_MAPS_CUT)) {
+		printf("# FAILED: maps and the blob; n(%d) blob(%u) nmaps(%u)\n", n,
+		       (n < 0) ? 0 : status->domain_nbytes, (n < 0) ? 0 : status->nmaps);
+		goto out;
+	}
+	n = upcie_server_status_fill(&srv, conn, (void *)buf,
+				     sizeof(struct upcie_ipc_hdr) + need + BLOB_NBYTES);
+	if ((n < 0) || (status->nmaps != nmaps) || (status->domain_nbytes != BLOB_NBYTES)) {
+		printf("# FAILED: room for both; n(%d)\n", n);
+		goto out;
+	}
+	ret = 0;
+out:
+	upcie_server_release(&srv, conn);
+	close(sv[1]);
+	upcie_server_term(&srv);
+	return ret;
+}
+
 int
 main(void)
 {
@@ -4497,6 +4565,7 @@ main(void)
 		 test_more_descriptors_than_agreed_end_the_connection},
 		{"a_failed_version_carries_the_servers_limits",
 		 test_a_failed_version_carries_the_servers_limits},
+		{"maps_give_way_to_the_domains_blob", test_maps_give_way_to_the_domains_blob},
 		{"dma_map_arguments_are_checked", test_dma_map_arguments_are_checked},
 		{"an_answer_given_later_acts_as_one_given_at_once",
 		 test_an_answer_given_later_acts_as_one_given_at_once},
