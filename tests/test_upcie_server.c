@@ -1792,6 +1792,58 @@ closed_by_server(int sock)
 }
 
 /**
+ * A heap on hugepages without an IOMMU keeps the hugepages' descriptor, which
+ * ATTACH passes, and leaves it open, as the hugepages own it
+ */
+static int
+test_a_hostmem_heap_keeps_its_descriptor(void)
+{
+	const size_t pgsz = 2 * 1024 * 1024;
+	struct hostmem_config config = {.hugepgsz = 2 * 1024 * 1024};
+	uint64_t phys_lut[1] = {0x100000000ULL};
+	struct hostmem_hugepage hp = {.size = pgsz, .config = &config, .phys_lut = phys_lut,
+				      .nphys = 1};
+	struct dmamem dmem;
+	uint8_t *reserve;
+	int ret = -1;
+
+	hp.fd = memfd_create("upcie-test-hostmem", MFD_CLOEXEC);
+	if ((hp.fd < 0) || ftruncate(hp.fd, (off_t)pgsz)) {
+		return -1;
+	}
+	reserve = mmap(NULL, 2 * pgsz, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (reserve == MAP_FAILED) {
+		close(hp.fd);
+		return -1;
+	}
+	hp.virt = mmap((void *)(((uintptr_t)reserve + pgsz - 1) & ~(uintptr_t)(pgsz - 1)), pgsz,
+		       PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, hp.fd, 0);
+	if ((hp.virt == MAP_FAILED) || dmamem_from_hostmem_registry(&dmem, &hp, 0)) {
+		printf("# FAILED: dmamem_from_hostmem_registry()\n");
+		goto out;
+	}
+	if (dmem.fd != hp.fd) {
+		printf("# FAILED: the heap's descriptor is %d, not the hugepages' %d\n", dmem.fd,
+		       hp.fd);
+		dmamem_destroy(&dmem);
+		goto out;
+	}
+	dmamem_destroy(&dmem);
+	if (fcntl(hp.fd, F_GETFD) < 0) {
+		printf("# FAILED: dmamem_destroy() closed the hugepages' descriptor\n");
+		hp.fd = -1;
+		goto out;
+	}
+	ret = 0;
+out:
+	munmap(reserve, 2 * pgsz);
+	if (hp.fd >= 0) {
+		close(hp.fd);
+	}
+	return ret;
+}
+
+/**
  * The server's maps_max bounds a client's regions, from the next client on
  */
 static int
@@ -2768,6 +2820,7 @@ main(void)
 		{"send_refuses_an_oversized_reply", test_send_refuses_an_oversized_reply},
 		{"failed_version_closes", test_failed_version_closes},
 		{"the_server_sets_the_region_limit", test_the_server_sets_the_region_limit},
+		{"a_hostmem_heap_keeps_its_descriptor", test_a_hostmem_heap_keeps_its_descriptor},
 		{"short_commands_are_refused", test_short_commands_are_refused},
 		{"status_says_when_maps_are_cut", test_status_says_when_maps_are_cut},
 	};
