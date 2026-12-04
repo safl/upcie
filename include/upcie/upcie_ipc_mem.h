@@ -53,7 +53,14 @@ struct upcie_ipc_mem {
 	struct iommufd aspace;          ///< The address space; fd is -1 when it was not passed
 	struct dmamem_registry_registration *heap_reg; ///< The heap's own registration
 	struct upcie_ipc_mem_map *maps;                ///< Mappings made by this client
+	uint32_t dev_index;                            ///< The device of upcie_ipc_mem_init()
 };
+
+/**
+ * upcie_ipc_mem_register(): map through the server, so that the registration
+ * has a region handle, also where this process could map the memory itself
+ */
+#define UPCIE_IPC_MEM_FLAG_REGION 0x80000000U
 
 /**
  * The description at an offset in the heap, if it lies in the heap and covers
@@ -323,6 +330,7 @@ upcie_ipc_mem_init(struct upcie_ipc_mem *mem, struct upcie_ipc_conn *conn, uint3
 
 	memset(mem, 0, sizeof(*mem));
 	mem->conn = conn;
+	mem->dev_index = dev_index;
 	mem->heap_fd = -1;
 	mem->aspace.fd = -1;
 
@@ -398,8 +406,10 @@ failed:
  * @param fd The memfd or dma-buf that vaddr maps, or -1 for memory that only
  *           this process can map
  * @param fd_offset Where in fd the memory at vaddr starts
- * @param flags UPCIE_IPC_DMA_MAP_FLAG_READ and _WRITE, and _DMABUF when fd is
- *              a dma-buf
+ * @param flags UPCIE_IPC_DMA_MAP_FLAG_READ and _WRITE, _DMABUF when fd is a
+ *              dma-buf, and UPCIE_IPC_MEM_FLAG_REGION; a dma-buf goes at an
+ *              IOVA of the server's choosing, as the server may map it for
+ *              other devices and clients
  *
  * @return 0 on success, -EEXIST when the range partly overlaps a
  *         registration, -EOPNOTSUPP when memory without fd cannot be mapped by
@@ -437,14 +447,18 @@ upcie_ipc_mem_register(struct upcie_ipc_mem *mem, void *vaddr, uint64_t nbytes, 
 	map->nbytes = nbytes;
 
 	if ((mem->aspace.fd >= 0) && (mem->attach.aspace_kind == UPCIE_IPC_ASPACE_KIND_IOMMUFD) &&
-	    !(flags & UPCIE_IPC_DMA_MAP_FLAG_DMABUF)) {
+	    !(flags & (UPCIE_IPC_DMA_MAP_FLAG_DMABUF | UPCIE_IPC_MEM_FLAG_REGION))) {
 		map->reported = 1;
 		err = upcie_ipc_mem_map_self(mem, vaddr, nbytes, flags, &map->iova);
 	} else if (fd >= 0) {
+		const int va_policy = mem->attach.iova_policy == UPCIE_IPC_IOVA_POLICY_VA;
+		const int dmabuf = !!(flags & UPCIE_IPC_DMA_MAP_FLAG_DMABUF);
 		struct upcie_ipc_dma_map cmd = {
-			.flags = flags,
+			.hdr = {.dev_index = mem->dev_index},
+			.flags = (flags & ~UPCIE_IPC_MEM_FLAG_REGION) |
+				 ((va_policy && dmabuf) ? UPCIE_IPC_DMA_MAP_FLAG_ANY_IOVA : 0),
 			.offset = fd_offset,
-			.address = (mem->attach.iova_policy == UPCIE_IPC_IOVA_POLICY_VA) ? va : 0,
+			.address = (va_policy && !dmabuf) ? va : 0,
 			.size = nbytes,
 			.page_size = (uint32_t)(registry->gran_mask + 1),
 		};
@@ -482,6 +496,37 @@ upcie_ipc_mem_register(struct upcie_ipc_mem *mem, void *vaddr, uint64_t nbytes, 
 	mem->maps = map;
 
 	return 0;
+}
+
+/**
+ * Name registered memory as a request names it, by region handle and offset
+ *
+ * @param mem The client's memory
+ * @param vaddr Start of the range
+ * @param nbytes Length of the range
+ * @param buf Set to the range
+ *
+ * @return 0 on success, -ENOENT when no mapping with a region handle covers
+ *         the range, as for memory this process mapped itself; memory from
+ *         upcie_ipc_mem_heap_alloc() is named by the region it gives
+ */
+static inline int
+upcie_ipc_mem_region(const struct upcie_ipc_mem *mem, const void *vaddr, uint64_t nbytes,
+		     struct upcie_ipc_ring_buf *buf)
+{
+	const uint64_t va = (uint64_t)vaddr;
+
+	for (const struct upcie_ipc_mem_map *map = mem->maps; map; map = map->next) {
+		if (map->region && (va >= map->vaddr) && (va - map->vaddr < map->nbytes) &&
+		    (nbytes <= map->nbytes - (va - map->vaddr))) {
+			buf->region = map->region;
+			buf->offset = va - map->vaddr;
+			buf->nbytes = nbytes;
+			return 0;
+		}
+	}
+
+	return -ENOENT;
 }
 
 /**
@@ -535,12 +580,19 @@ upcie_ipc_mem_unregister(struct upcie_ipc_mem *mem, void *vaddr)
 /**
  * Allocate memory from the server's heap
  *
+ * @param mem The client's memory
+ * @param nbytes Length
+ * @param align Alignment, or 0 for the heap's
+ * @param region Set to the allocation's region handle, which names it in
+ *               requests at offset 0; or NULL
+ *
  * @return The memory, reachable and translatable already, or NULL with errno
  *         set: EOPNOTSUPP without a heap, EPROTO when the server gives an
  *         offset outside the heap, otherwise as upcie_ipc_conn_heap_alloc()
  */
 static inline void *
-upcie_ipc_mem_heap_alloc(struct upcie_ipc_mem *mem, uint64_t nbytes, uint64_t align)
+upcie_ipc_mem_heap_alloc(struct upcie_ipc_mem *mem, uint64_t nbytes, uint64_t align,
+			 uint64_t *region)
 {
 	const uint64_t heap_nbytes = mem->attach.heap_nbytes;
 	uint64_t offset = 0;
@@ -551,7 +603,7 @@ upcie_ipc_mem_heap_alloc(struct upcie_ipc_mem *mem, uint64_t nbytes, uint64_t al
 		return NULL;
 	}
 
-	err = upcie_ipc_conn_heap_alloc(mem->conn, nbytes, align, &offset, NULL);
+	err = upcie_ipc_conn_heap_alloc(mem->conn, nbytes, align, &offset, region);
 	if (err) {
 		errno = -err;
 		return NULL;

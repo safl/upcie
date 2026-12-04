@@ -152,12 +152,17 @@ test_admit(void *UPCIE_UNUSED(arg), const struct ucred *UPCIE_UNUSED(cred))
 	return admit;
 }
 
+/** The policy the last DMA_MAP gave test_dma_map() */
+static int g_last_policy;
+
 static int
 test_dma_map(void *UPCIE_UNUSED(arg), int fd, const struct upcie_ipc_dma_map *cmd,
-	     enum upcie_ipc_iova_policy policy, uint64_t *iova, uint64_t *desc_offset)
+	     enum upcie_ipc_iova_policy policy, uint64_t *iova, uint64_t *desc_offset,
+	     uint64_t *UPCIE_UNUSED(cookie))
 {
 	void *va;
 
+	g_last_policy = (int)policy;
 	if ((cmd->flags & UPCIE_IPC_DMA_MAP_FLAG_DMABUF) || (policy == UPCIE_IPC_IOVA_POLICY_VA)) {
 		return -EINVAL;
 	}
@@ -178,8 +183,10 @@ test_dma_map(void *UPCIE_UNUSED(arg), int fd, const struct upcie_ipc_dma_map *cm
 }
 
 static int
-test_dma_unmap(void *UPCIE_UNUSED(arg), uint64_t iova, uint64_t size)
+test_dma_unmap(void *UPCIE_UNUSED(arg), const struct upcie_server_map *map)
 {
+	uint64_t iova = map->status.iova, size = map->status.nbytes;
+
 	pthread_mutex_lock(&g_dom.lock);
 	for (uint32_t i = 0; i < g_dom.nheld; ++i) {
 		if ((g_dom.held[i].iova < iova + size) &&
@@ -1796,8 +1803,7 @@ out:
 static uint32_t g_failed_unmaps;
 
 static int
-failing_dma_unmap(void *UPCIE_UNUSED(arg), uint64_t UPCIE_UNUSED(iova),
-		  uint64_t UPCIE_UNUSED(size))
+failing_dma_unmap(void *UPCIE_UNUSED(arg), const struct upcie_server_map *UPCIE_UNUSED(map))
 {
 	g_failed_unmaps += 1;
 
@@ -1817,6 +1823,60 @@ dispatch_map(struct upcie_server *srv, struct upcie_ipc_dma_map *map, int fd)
 
 	return upcie_server_dispatch(srv, &srv->conns[0], &map->hdr, &fd, 1, reply_fds,
 				     &reply_nfds);
+}
+
+/**
+ * DMA_MAP names a device the client attached to, and ANY_IOVA changes no
+ * policy but UPCIE_IPC_IOVA_POLICY_VA
+ */
+static int
+test_dma_map_needs_the_device_and_its_policy(void)
+{
+	static struct upcie_server srv;
+	struct upcie_ipc_dma_map map = {
+		.flags = UPCIE_IPC_DMA_MAP_FLAG_READ | UPCIE_IPC_DMA_MAP_FLAG_ANY_IOVA,
+		.size = BUF_NBYTES,
+		.page_size = 4096,
+	};
+	int reply_fds[UPCIE_IPC_FDS_MAX];
+	uint32_t reply_nfds = 0;
+	int sv[2], fd, n, ret = -1;
+
+	fd = memfd_create("upcie-test-policy", MFD_CLOEXEC);
+	if ((fd < 0) || ftruncate(fd, BUF_NBYTES) || upcie_server_init(&srv) ||
+	    socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) || upcie_server_adopt(&srv, sv[0])) {
+		return -1;
+	}
+	srv.ndevs = 2;
+	srv.conns[0].arranged = 1;
+	srv.conns[0].devs = 1;
+	srv.aspace.kind = UPCIE_IPC_ASPACE_KIND_NONE;
+	srv.aspace.iova_policy = UPCIE_IPC_IOVA_POLICY_PHYS;
+	srv.ops = (struct upcie_server_aspace_ops){.dma_map = test_dma_map,
+						   .dma_unmap = test_dma_unmap};
+	map.hdr = (struct upcie_ipc_hdr){.op = UPCIE_IPC_OP_DMA_MAP,
+					 .nbytes = sizeof(map),
+					 .flags = UPCIE_IPC_HDR_TYPE_COMMAND,
+					 .dev_index = 1};
+	map.argsz = sizeof(map) - sizeof(map.hdr);
+	n = upcie_server_dispatch(&srv, &srv.conns[0], &map.hdr, &fd, 1, reply_fds, &reply_nfds);
+	if (n != -EPERM) {
+		printf("# FAILED: DMA_MAP for a device not attached; n(%d)\n", n);
+		goto out;
+	}
+	g_last_policy = -1;
+	map.hdr.dev_index = 0;
+	n = upcie_server_dispatch(&srv, &srv.conns[0], &map.hdr, &fd, 1, reply_fds, &reply_nfds);
+	if ((n < 0) || (g_last_policy != UPCIE_IPC_IOVA_POLICY_PHYS)) {
+		printf("# FAILED: ANY_IOVA under PHYS; n(%d) policy(%d)\n", n, g_last_policy);
+		goto out;
+	}
+	ret = 0;
+out:
+	close(sv[1]);
+	close(fd);
+	upcie_server_term(&srv);
+	return ret;
 }
 
 static int
@@ -1881,6 +1941,7 @@ test_the_domain_holds_and_enters_regions(void)
 	}
 	srv.ndevs = 1;
 	srv.conns[0].arranged = 1;
+	srv.conns[0].devs = 1;
 	srv.heap = &heap;
 	srv.aspace.kind = UPCIE_IPC_ASPACE_KIND_NONE;
 	srv.aspace.iova_policy = UPCIE_IPC_IOVA_POLICY_PHYS;
@@ -2338,6 +2399,23 @@ test_a_late_put_outlives_the_client(void)
 		printf("# FAILED: a later request of the departed client's channel\n");
 		goto out;
 	}
+	// A second put of the one hold takes nothing from the state
+	{
+		uint64_t state = __atomic_load_n(&held->region_state, __ATOMIC_ACQUIRE);
+
+		upcie_server_region_put(held);
+		if (__atomic_load_n(&held->region_state, __ATOMIC_ACQUIRE) != state) {
+			printf("# FAILED: a put without a hold changed the state\n");
+			goto out;
+		}
+	}
+	// The domain let go of the memory: the rest of the release follows
+	if ((upcie_server_reclaim(&srv) != 1) || conn->kept || conn->maps ||
+	    (g_failed_unmaps != 1) || (upcie_server_reclaim(&srv) != 0)) {
+		printf("# FAILED: reclaim; kept(%d) unmaps(%u)\n", conn->kept, g_failed_unmaps);
+		goto out;
+	}
+	ch = NULL;
 	close(sv2[1]);
 	ret = 0;
 out:
@@ -2642,6 +2720,8 @@ main(void)
 		 test_mediated_attach_gives_nothing_of_the_device},
 		{"a_direct_client_is_told_so", test_a_direct_client_is_told_so},
 		{"a_client_has_32_channels", test_a_client_has_32_channels},
+		{"dma_map_needs_the_device_and_its_policy",
+		 test_dma_map_needs_the_device_and_its_policy},
 		{"the_status_hides_other_users", test_the_status_hides_other_users},
 		{"channels_need_attach_and_powers_of_two",
 		 test_channels_need_attach_and_powers_of_two},

@@ -43,6 +43,7 @@
 #define DOMAIN_DEFER_FAIL 'f'
 #define DOMAIN_TEXT_OK 't'
 #define DOMAIN_SUBSCRIBE 's'
+#define TEST_COOKIE 0xc00c1eULL
 #define DOMAIN_TEXT_LATER "refused later"
 #define POSTS_MAX 1024
 #define SERVER_OUTBOX_MSGS 128
@@ -97,6 +98,7 @@ struct counts {
 	int held_at_release; ///< Releases that found the client's mappings still there
 	int deferred;        ///< Answers and releases handed to the domain's thread
 	int attaches;        ///< Attachments the domain was asked to take
+	int unmaps_without_cookie; ///< Unmaps of a dma_map mapping that did not carry its cookie
 };
 
 /**
@@ -162,18 +164,22 @@ static int
 test_dma_map(void *UPCIE_UNUSED(arg), int UPCIE_UNUSED(fd),
 	     const struct upcie_ipc_dma_map *UPCIE_UNUSED(cmd),
 	     enum upcie_ipc_iova_policy UPCIE_UNUSED(policy), uint64_t *UPCIE_UNUSED(iova),
-	     uint64_t *desc_offset)
+	     uint64_t *desc_offset, uint64_t *cookie)
 {
 	g_counts.maps += 1;
 	*desc_offset = 0;
+	*cookie = TEST_COOKIE;
 
 	return 0;
 }
 
 static int
-test_dma_unmap(void *UPCIE_UNUSED(arg), uint64_t UPCIE_UNUSED(iova), uint64_t UPCIE_UNUSED(size))
+test_dma_unmap(void *UPCIE_UNUSED(arg), const struct upcie_server_map *map)
 {
 	g_counts.unmaps += 1;
+	if (!map->reported && (map->cookie != TEST_COOKIE)) {
+		g_counts.unmaps_without_cookie += 1;
+	}
 
 	return 0;
 }
@@ -1001,6 +1007,10 @@ test_reported_mappings_are_removed_by_report(void)
 		return -1;
 	}
 	before = *status_counts(status);
+	if (before.unmaps_without_cookie) {
+		printf("# FAILED: an unmap without the cookie its map set\n");
+		return -1;
+	}
 	rep.removed = 1;
 	err = upcie_ipc_conn_map_report(&conn, &rep);
 	if (err) {
@@ -1463,12 +1473,12 @@ test_reported_mappings_go_with_their_client(void)
 	static uint8_t buf[SERVER_MSG_NBYTES_MAX];
 	struct upcie_ipc_map_report rep = {
 		.kind = UPCIE_IPC_MAP_KIND_HOST,
-		.iova = 0x100000,
+		.iova = 0x1100000,
 		.nbytes = 0x200000,
 	};
 	struct upcie_ipc_dma_map map = {
 		.flags = UPCIE_IPC_DMA_MAP_FLAG_READ | UPCIE_IPC_DMA_MAP_FLAG_WRITE,
-		.address = 0x200000,
+		.address = 0x1200000,
 		.size = 0x200000,
 		.page_size = 4096,
 	};
@@ -1497,17 +1507,24 @@ test_reported_mappings_go_with_their_client(void)
 		printf("# FAILED: DMA_MAP over a reported mapping; err(%d)\n", err);
 		return -1;
 	}
-	map.address = 0x400000;
+	map.address = 0x1400000;
 	err = upcie_ipc_conn_dma_map(&b, &map, memfd);
 	close(memfd);
 	if (err) {
 		printf("# FAILED: DMA_MAP beside a reported mapping; err(%d)\n", err);
 		return -1;
 	}
-	rep.iova = 0x500000;
+	rep.iova = 0x1500000;
 	err = upcie_ipc_conn_map_report(&a, &rep);
 	if (err != -EEXIST) {
 		printf("# FAILED: a report over a mapping; err(%d)\n", err);
+		return -1;
+	}
+	// The heap of the test server lies at IOVA 0
+	rep.iova = SERVER_HEAP_NBYTES - 0x1000;
+	err = upcie_ipc_conn_map_report(&a, &rep);
+	if (err != -EEXIST) {
+		printf("# FAILED: a report over the heap; err(%d)\n", err);
 		return -1;
 	}
 	rep.iova = 0x1000;
@@ -1540,12 +1557,12 @@ test_a_stale_report_unmaps_no_later_mapping(void)
 	static uint8_t buf[SERVER_MSG_NBYTES_MAX];
 	struct upcie_ipc_map_report rep = {
 		.kind = UPCIE_IPC_MAP_KIND_HOST,
-		.iova = 0x100000,
+		.iova = 0x1100000,
 		.nbytes = 0x200000,
 	};
 	struct upcie_ipc_dma_map map = {
 		.flags = UPCIE_IPC_DMA_MAP_FLAG_READ | UPCIE_IPC_DMA_MAP_FLAG_ANY_IOVA,
-		.address = 0x180000,
+		.address = 0x1180000,
 		.size = 0x1000,
 		.page_size = 4096,
 	};
@@ -1568,7 +1585,7 @@ test_a_stale_report_unmaps_no_later_mapping(void)
 	assert((memfd >= 0) && !ftruncate(memfd, 0x1000));
 	err = upcie_ipc_conn_dma_map(&b, &map, memfd);
 	close(memfd);
-	if (err || (map.address != 0x180000)) {
+	if (err || (map.address != 0x1180000)) {
 		printf("# FAILED: a mapping the server placed; err(%d)\n", err);
 		return -1;
 	}
