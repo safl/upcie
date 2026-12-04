@@ -554,7 +554,7 @@ Its own statuses:
 
 * `EINVAL`: `arrangement` is unknown, or differs from the arrangement an
   earlier `UPCIE_IPC_OP_ATTACH` of the client gave.
-* `EPERM`: the client asks for `UPCIE_IPC_ARRANGEMENT_DIRECT` and the server
+* `EPERM`: the client asks for `UPCIE_IPC_ARRANGEMENT_DELEGATED` and the server
   gives it `UPCIE_IPC_ARRANGEMENT_MEDIATED`.
 * `EOPNOTSUPP`: the client asks for `UPCIE_IPC_ARRANGEMENT_MEDIATED` and the
   server does not give that arrangement, as a server without a limit on what
@@ -977,15 +977,17 @@ the device. The server chooses it per client, from the client's credentials
 and its own policy. A client MAY ask for an arrangement in the command. A
 server MUST give `UPCIE_IPC_ARRANGEMENT_MEDIATED` to a client that asks for
 it, when the server has an IOMMU, and MUST NOT give
-`UPCIE_IPC_ARRANGEMENT_DIRECT` to a client it would mediate. The first
+`UPCIE_IPC_ARRANGEMENT_DELEGATED` to a client it would mediate. The first
 `UPCIE_IPC_OP_ATTACH` of a client fixes its arrangement for the connection. A
 device trusts its queues, its doorbells and every
 address in a command it fetches, so a client that writes any of them reaches
 all memory the device reaches.
 
-Under `UPCIE_IPC_ARRANGEMENT_DIRECT` the server MAY pass the client the
-device's regions, the address space and the heap, and the client MAY submit to
-the device itself. This is safe among clients that trust each other, or when
+Under `UPCIE_IPC_ARRANGEMENT_DELEGATED` the server delegates the device's
+data path to the client: it MAY pass the client the device's regions, the
+address space and the heap, and the client MAY submit to the device itself.
+The server still holds the device, admits the client, resets the device and
+releases the client's memory. This is safe among clients that trust each other, or when
 the client was given a function of its own, such as an SR-IOV virtual
 function, in an address space of its own.
 
@@ -1265,7 +1267,7 @@ section 3, is the protocol's only means to decide it.
 Without an IOMMU, a device reaches all of physical memory, and the heap's
 description holds physical addresses. A server under `uio_pci_generic` gives
 its clients, and its devices, no isolation. A client in
-`UPCIE_IPC_ARRANGEMENT_DIRECT` of such a device drives the device itself and
+`UPCIE_IPC_ARRANGEMENT_DELEGATED` of such a device drives the device itself and
 so reaches all of physical memory, as root does, and a server MUST give that
 arrangement only to clients it trusts with that. A client in
 `UPCIE_IPC_ARRANGEMENT_MEDIATED` reaches only what the server's checks let
@@ -1276,14 +1278,14 @@ Under `UPCIE_IPC_ARRANGEMENT_MEDIATED` the clients of a device share one
 address space, since the IOMMU tells requests apart by the function that
 makes them. Each client's isolation from the others is the server's checks of
 section 11 and nothing else, and the device reaches every client's regions.
-A client in `UPCIE_IPC_ARRANGEMENT_DIRECT` of the same device reaches all of
+A client in `UPCIE_IPC_ARRANGEMENT_DELEGATED` of the same device reaches all of
 that address space, the mediated clients' memory included, so mediated
-clients are isolated from each other, not from a direct client.
+clients are isolated from each other, not from a delegated client.
 
-When the server chooses the IOVAs of mediated clients and a direct client
+When the server chooses the IOVAs of mediated clients and a delegated client
 chooses its own under `UPCIE_IPC_IOVA_POLICY_VA`, a mapping of the server's
-choice can take an IOVA that the direct client maps at later, and the direct
-client's mapping is then refused. A server that mixes the two SHOULD choose
+choice can take an IOVA that the delegated client maps at later, and the
+delegated client's mapping is then refused. A server that mixes the two SHOULD choose
 IOVAs from a window that no process address reaches.
 
 A server limits each client's channels, regions and mappings, and its pinned

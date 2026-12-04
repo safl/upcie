@@ -1216,7 +1216,7 @@ upcie_ipc_conn_attach_as(struct upcie_ipc_conn *conn, uint32_t dev_index, uint8_
 	    (attach->aspace_kind > UPCIE_IPC_ASPACE_KIND_TYPE1) ||
 	    (attach->iova_policy < UPCIE_IPC_IOVA_POLICY_PHYS) ||
 	    (attach->iova_policy > UPCIE_IPC_IOVA_POLICY_ALLOC) ||
-	    (attach->arrangement < UPCIE_IPC_ARRANGEMENT_DIRECT) ||
+	    (attach->arrangement < UPCIE_IPC_ARRANGEMENT_DELEGATED) ||
 	    (attach->arrangement > UPCIE_IPC_ARRANGEMENT_MEDIATED) ||
 	    upcie_ipc_str_check(attach->bdf, sizeof(attach->bdf))) {
 		upcie_ipc_fds_close(fds, &nfds);

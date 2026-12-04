@@ -10,9 +10,9 @@
  * domain, "upcie-chan-test 1", takes requests from channels on a thread of
  * its own, checks them, and carries them out on that memory. A request fills
  * a range with a byte, sums a range, or erases it, which only a client in the
- * direct arrangement may ask for. Asked to, the device holds what it took
+ * delegated arrangement may ask for. Asked to, the device holds what it took
  * until told to go on. Clients are admitted in the mediated arrangement unless
- * the next one is asked to be direct.
+ * the next one is asked to be delegated.
  *
  * The clients check what a mediated client is given, and that a request the
  * server must refuse completes with an error and reaches no device, that a
@@ -50,7 +50,7 @@
 
 #define OP_FILL 1  ///< The device writes pattern into the range
 #define OP_SUM 2   ///< The device reads the range, and completes with the sum of its bytes
-#define OP_ERASE 3 ///< The device writes zeros; for a direct client only
+#define OP_ERASE 3 ///< The device writes zeros; for a delegated client only
 
 struct req {
 	struct upcie_ipc_ring_req hdr;
@@ -115,7 +115,7 @@ static struct {
 	int hold;
 	int stop;
 	uint64_t events; ///< Changes the taker waits for, counted so that none is lost
-	int admit_direct;
+	int admit_delegated;
 	int in_order;
 	int abort;
 	struct counts counts;
@@ -149,8 +149,8 @@ test_admit(void *UPCIE_UNUSED(arg), const struct ucred *UPCIE_UNUSED(cred))
 	enum upcie_server_admit admit = UPCIE_SERVER_ADMIT_MEDIATED;
 
 	pthread_mutex_lock(&g_dom.lock);
-	if (g_dom.admit_direct) {
-		g_dom.admit_direct = 0;
+	if (g_dom.admit_delegated) {
+		g_dom.admit_delegated = 0;
 		admit = UPCIE_SERVER_ADMIT_FULL;
 	}
 	pthread_mutex_unlock(&g_dom.lock);
@@ -258,7 +258,7 @@ test_handle(void *UPCIE_UNUSED(arg), struct upcie_server_conn *UPCIE_UNUSED(conn
 		signal_taker();
 		break;
 	case DOMAIN_ADMIT_DIRECT:
-		g_dom.admit_direct = 1;
+		g_dom.admit_delegated = 1;
 		break;
 	case DOMAIN_IN_ORDER:
 		g_dom.in_order = 1;
@@ -959,7 +959,7 @@ out:
 }
 
 static int
-test_a_direct_client_is_told_so(void)
+test_a_delegated_client_is_told_so(void)
 {
 	struct client c;
 	int ret = 0;
@@ -967,7 +967,7 @@ test_a_direct_client_is_told_so(void)
 	if (domain_say(DOMAIN_ADMIT_DIRECT) || client_open(&c, 0)) {
 		return -1;
 	}
-	if ((c.attach.arrangement != UPCIE_IPC_ARRANGEMENT_DIRECT) || !c.attach.heap_nbytes ||
+	if ((c.attach.arrangement != UPCIE_IPC_ARRANGEMENT_DELEGATED) || !c.attach.heap_nbytes ||
 	    !c.attach.aspace_fd) {
 		printf("# FAILED: arrangement(%u) heap_nbytes(%" PRIu64 ") aspace_fd(%u)\n",
 		       c.attach.arrangement, c.attach.heap_nbytes, c.attach.aspace_fd);
@@ -2489,11 +2489,11 @@ test_a_client_may_ask_for_its_arrangement(void)
 				       &aspace_fd);
 	if (err || (attach.arrangement != UPCIE_IPC_ARRANGEMENT_MEDIATED) || (heap_fd >= 0) ||
 	    (aspace_fd >= 0)) {
-		printf("# FAILED: a direct client asking to be mediated; err(%d) arrangement(%u)\n",
+		printf("# FAILED: a delegated client asking to be mediated; err(%d) arrangement(%u)\n",
 		       err, attach.arrangement);
 		goto out;
 	}
-	err = upcie_ipc_conn_attach_as(&conn, 0, UPCIE_IPC_ARRANGEMENT_DIRECT, &attach, &heap_fd,
+	err = upcie_ipc_conn_attach_as(&conn, 0, UPCIE_IPC_ARRANGEMENT_DELEGATED, &attach, &heap_fd,
 				       &aspace_fd);
 	if (err != -EINVAL) {
 		printf("# FAILED: asking for another arrangement later; err(%d)\n", err);
@@ -2503,10 +2503,10 @@ test_a_client_may_ask_for_its_arrangement(void)
 	if (upcie_ipc_conn_open(&conn, g_path)) {
 		return -1;
 	}
-	err = upcie_ipc_conn_attach_as(&conn, 0, UPCIE_IPC_ARRANGEMENT_DIRECT, &attach, &heap_fd,
+	err = upcie_ipc_conn_attach_as(&conn, 0, UPCIE_IPC_ARRANGEMENT_DELEGATED, &attach, &heap_fd,
 				       &aspace_fd);
 	if (err != -EPERM) {
-		printf("# FAILED: a mediated client asking to be direct; err(%d)\n", err);
+		printf("# FAILED: a mediated client asking to be delegated; err(%d)\n", err);
 		goto out;
 	}
 	ret = 0;
@@ -2521,7 +2521,7 @@ out:
  * refuses to map at a client's address
  */
 static int
-test_a_direct_client_lets_the_server_choose(void)
+test_a_delegated_client_lets_the_server_choose(void)
 {
 	struct upcie_ipc_dma_map map = {.flags = UPCIE_IPC_DMA_MAP_FLAG_WRITE,
 					.size = BUF_NBYTES,
@@ -2534,9 +2534,9 @@ test_a_direct_client_lets_the_server_choose(void)
 	    client_open(&c, 0)) {
 		return -1;
 	}
-	if ((c.attach.arrangement != UPCIE_IPC_ARRANGEMENT_DIRECT) ||
+	if ((c.attach.arrangement != UPCIE_IPC_ARRANGEMENT_DELEGATED) ||
 	    (c.attach.iova_policy != UPCIE_IPC_IOVA_POLICY_VA)) {
-		printf("# FAILED: not direct under the VA policy\n");
+		printf("# FAILED: not delegated under the VA policy\n");
 		goto out;
 	}
 	err = upcie_ipc_conn_dma_map(&c.conn, &map, fd);
@@ -3449,7 +3449,7 @@ main(void)
 	} tests[] = {
 		{"mediated_attach_gives_nothing_of_the_device",
 		 test_mediated_attach_gives_nothing_of_the_device},
-		{"a_direct_client_is_told_so", test_a_direct_client_is_told_so},
+		{"a_delegated_client_is_told_so", test_a_delegated_client_is_told_so},
 		{"a_client_has_32_channels", test_a_client_has_32_channels},
 		{"the_base_keeps_what_an_owner_at_its_bound_closes",
 		 test_the_base_keeps_what_an_owner_at_its_bound_closes},
@@ -3495,7 +3495,7 @@ main(void)
 		 test_reaping_wakes_only_a_server_short_of_credits},
 		{"a_client_may_ask_for_its_arrangement", test_a_client_may_ask_for_its_arrangement},
 		{"mediated_needs_a_pin_limit", test_mediated_needs_a_pin_limit},
-		{"a_direct_client_lets_the_server_choose", test_a_direct_client_lets_the_server_choose},
+		{"a_delegated_client_lets_the_server_choose", test_a_delegated_client_lets_the_server_choose},
 		{"a_late_put_outlives_the_client", test_a_late_put_outlives_the_client},
 		{"a_peers_descriptors_go_to_fd_close", test_a_peers_descriptors_go_to_fd_close},
 		{"a_channel_the_domain_did_not_close_stays",

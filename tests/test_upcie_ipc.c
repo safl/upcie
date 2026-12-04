@@ -329,7 +329,7 @@ serve(int sock, enum serve_mode mode)
 				       sizeof(*attach) - sizeof(*msg));
 				attach->aspace_kind = UPCIE_IPC_ASPACE_KIND_NONE;
 				attach->iova_policy = UPCIE_IPC_IOVA_POLICY_PHYS;
-				attach->arrangement = UPCIE_IPC_ARRANGEMENT_DIRECT;
+				attach->arrangement = UPCIE_IPC_ARRANGEMENT_DELEGATED;
 				snprintf(attach->bdf, sizeof(attach->bdf), "0000:01:00.0");
 				if (nattach == 1) {
 					attach->aspace_kind = UPCIE_IPC_ASPACE_KIND_TYPE1 + 1;

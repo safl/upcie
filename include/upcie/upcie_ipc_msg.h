@@ -422,8 +422,12 @@ UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_dma_unmap, _rsvd) == 48, "upcie_ip
  * How a client uses a device it attached to
  */
 enum upcie_ipc_arrangement {
-	/** The server may pass the device's regions, the address space and the heap */
-	UPCIE_IPC_ARRANGEMENT_DIRECT = 1,
+	/**
+	 * The server delegates the device's data path: it may pass the device's
+	 * regions, the address space and the heap, and the client submits to
+	 * the device itself
+	 */
+	UPCIE_IPC_ARRANGEMENT_DELEGATED = 1,
 	/** The client reaches the device only through channels and domain messages */
 	UPCIE_IPC_ARRANGEMENT_MEDIATED = 2,
 };
