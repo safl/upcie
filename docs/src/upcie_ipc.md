@@ -819,6 +819,11 @@ every request, which a device that completes none delays without bound. The
 channel's memory stays the client's after the reply, so a client MAY take
 the completions from the completion ring then.
 
+A `CHANNEL_DESTROY` that fails with a status other than `ENOENT` leaves the
+channel in place: the server MAY still take requests from it and complete
+them, and the client destroys it again, or the server frees it when the
+client goes.
+
 Its own statuses:
 
 * `ENOENT`: `channel_id` names no channel of the client.
