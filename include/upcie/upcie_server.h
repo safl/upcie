@@ -2936,6 +2936,9 @@ upcie_server_step_locked(struct upcie_server *srv, int fd, short revents)
 	}
 
 	err = upcie_ipc_recv_all(conn->sock, msg, conn->msg_nbytes_max, fds, &nfds, MSG_DONTWAIT);
+	if (!err && (nfds > conn->fds_max)) {
+		err = -EPROTO;
+	}
 	if (err) {
 		upcie_server_fds_close(srv, conn->cred.uid, fds, &nfds);
 	}

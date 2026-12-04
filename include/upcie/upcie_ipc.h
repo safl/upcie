@@ -567,8 +567,8 @@ upcie_ipc_conn_pump(struct upcie_ipc_conn *conn)
 /**
  * Receive one notice and give it to conn->notice
  *
- * @return 0 on success, -EPROTO when what arrived is not a notice, negative
- *         errno when the receive failed
+ * @return 0 on success, -EPROTO when what arrived is not a notice or carries
+ *         more descriptors than agreed, negative errno when the receive failed
  */
 static inline int
 upcie_ipc_conn_notice_take(struct upcie_ipc_conn *conn)
@@ -596,6 +596,9 @@ upcie_ipc_conn_notice_take(struct upcie_ipc_conn *conn)
 	}
 
 	err = upcie_ipc_recv(conn->sock, msg, nbytes, fds, &nfds, 0);
+	if (!err && (nfds > conn->fds_max)) {
+		err = -EPROTO;
+	}
 	if (!err && !(msg->flags & UPCIE_IPC_HDR_FLAG_NO_REPLY)) {
 		UPCIE_DEBUG("FAILED: op(%u) flags(0x%x) is not a notice", msg->op, msg->flags);
 		err = -EPROTO;
@@ -789,6 +792,10 @@ upcie_ipc_conn_request(struct upcie_ipc_conn *conn, struct upcie_ipc_hdr *msg, s
 		}
 
 		err = upcie_ipc_recv(conn->sock, into, into_nbytes, recv_fds, &nfds, 0);
+		if (!err && (nfds > conn->fds_max)) {
+			upcie_ipc_fds_close(recv_fds, &nfds);
+			err = -EPROTO;
+		}
 		if (recv_nfds) {
 			*recv_nfds = nfds;
 		}
