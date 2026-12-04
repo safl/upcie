@@ -456,9 +456,9 @@ serve(void)
 	if ((g_bar0 < 0) || ftruncate(g_bar0, SERVER_BAR0_NBYTES) || (srv->aspace_fd < 0)) {
 		_exit(2);
 	}
-	srv->aspace.kind = UPCIE_IPC_ASPACE_KIND_IOMMUFD;
-	srv->aspace.iova_policy = UPCIE_IPC_IOVA_POLICY_VA;
-	srv->aspace.ioas_id = SERVER_IOAS_ID;
+	srv->aspaces[0].kind = UPCIE_IPC_ASPACE_KIND_IOMMUFD;
+	srv->aspaces[0].iova_policy = UPCIE_IPC_IOVA_POLICY_VA;
+	srv->aspaces[0].ioas_id = SERVER_IOAS_ID;
 
 	dev = &srv->devs[0];
 	snprintf(dev->status.bdf, sizeof(dev->status.bdf), "0000:00:00.0");

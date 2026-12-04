@@ -186,8 +186,8 @@ serve(const char *path, enum upcie_ipc_iova_policy policy)
 	srv->heap = &g_heap;
 	srv->heap_desc_offset = desc_offset;
 
-	srv->aspace.kind = UPCIE_IPC_ASPACE_KIND_NONE;
-	srv->aspace.iova_policy = policy;
+	srv->aspaces[0].kind = UPCIE_IPC_ASPACE_KIND_NONE;
+	srv->aspaces[0].iova_policy = policy;
 	snprintf(srv->devs[0].status.bdf, sizeof(srv->devs[0].status.bdf), "0000:00:00.0");
 	snprintf(srv->devs[1].status.bdf, sizeof(srv->devs[1].status.bdf), "0000:00:01.0");
 	srv->ndevs = 2;
