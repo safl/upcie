@@ -30,8 +30,8 @@ maintainer.
 | 12 | The name of the NVMe domain, and where its header lives | HOMI | Decided: "nvme", with `include/upcie/nvme/nvme_ipc_msg.h` in uPCIe beside the NVMe structures it embeds. It moves with the NVMe driver, under the same name, if the driver moves to xNVMe |
 
 Items 5 to 8 concern channels only, which HOMI does not use, since its
-clients drive their NVMe queues themselves. If they are not settled before
-1.0, channels go into 1.0 marked as provisional, and 1.1 defines them.
+clients drive their NVMe queues themselves. They go into 1.0, as decided, so
+that oXIO's step 5 needs no new version.
 
 Two items are not about the wire and stay with the projects. Neither
 `struct upcie_ipc_conn` nor a connection's notices are safe to use from two
@@ -112,6 +112,8 @@ step switches all of them at once. The order:
 6. The removal of oXIO's own operations, its framing and the old fuzz
    harness.
 
-## 4. Decisions for the maintainer
+## 4. Decisions taken
 
-Whether items 5 to 8 go into 1.0, or channels ship as provisional.
+The NVMe domain is "nvme", with its header in uPCIe (item 12). The mediated
+arrangement may run without an IOMMU (item 4). The channel items 5 to 8 go
+into 1.0.
