@@ -1,0 +1,628 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Copyright (c) Simon Andreas Frimann Lund <os@safl.dk>
+
+/**
+ * The NVMe domain of nvme_ipc_msg.h on the server base of upcie_server.h
+ *
+ * The application opens each controller on the server's heap, with the
+ * dmamem admin queue, and hands it over with nvme_server_ctrlr_add(); the
+ * controller's device index is the order of the calls. nvme_server_init()
+ * sets the server's domain; the application then sets region_info, which
+ * depends on how it opened the controllers. The domain serves the commands of
+ * nvme_ipc_msg.h, deletes a client's queue pairs at its release, stops a
+ * controller whose delete failed, and after a reset sends
+ * NVME_IPC_OP_CTRLR_RESET to each client of the controller.
+ *
+ * Every callback runs under the base's lock, and admin commands are
+ * submitted and completed there, so a long admin command holds every client
+ * of every controller for its duration. The domain starts no thread.
+ *
+ * @file nvme_server.h
+ * @version 0.13.0
+ */
+
+#ifndef __UPCIE_NVME_SERVER_H
+#define __UPCIE_NVME_SERVER_H
+
+/** The command identifier of the admin commands a client sends */
+#define NVME_SERVER_ADMIN_CID 7
+
+/**
+ * An I/O queue pair a client holds, by its qid
+ */
+struct nvme_server_qpair {
+	struct upcie_server_conn *conn; ///< The client, NULL for a free entry
+	struct nvme_qpair qp;
+	size_t sq_offset;
+	size_t cq_offset;
+	size_t prp_offset;
+	struct upcie_server_map *sq_held; ///< The region under a placed SQ, or NULL
+	struct upcie_server_map *cq_held; ///< The region under a placed CQ, or NULL
+	int lost;  ///< Gone with a reset; its qid is reserved until the client frees it
+	int stuck; ///< Its delete failed, so the controller may still reach its memory
+};
+
+struct nvme_server_ctrlr {
+	struct nvme_controller *ctrlr;
+	struct nvme_server_qpair *qpairs; ///< By qid, nqpairs of them
+	uint32_t nqpairs;
+	uint32_t generation; ///< Resets since nvme_server_ctrlr_add()
+};
+
+struct nvme_server {
+	struct upcie_server *srv;
+	struct dmamem_heap *heap;
+	struct nvme_server_ctrlr ctrlrs[UPCIE_SERVER_DEVS_MAX];
+	uint32_t nctrlrs;
+
+	/**
+	 * Reset the controller and set it up again on the same heap, with a new
+	 * admin queue and nvme_controller_set_nqueues(); return 0 or a negative
+	 * errno. The domain then frees the old queues and keeps the qids of
+	 * those the clients still hold. NULL answers UPCIE_IPC_OP_DEVICE_RESET
+	 * with -ENOSYS
+	 */
+	int (*ctrlr_reset)(void *arg, uint32_t dev_index, struct nvme_controller *ctrlr);
+	void *ctrlr_reset_arg;
+};
+
+/**
+ * The qpair entries a controller needs, one past the most qids it allocated
+ */
+static inline uint32_t
+nvme_server_nqpairs(const struct nvme_controller *ctrlr)
+{
+	uint32_t n = (ctrlr->base.nsqa < ctrlr->base.ncqa) ? ctrlr->base.nsqa : ctrlr->base.ncqa;
+
+	return n + 1;
+}
+
+static inline int
+nvme_server_qpairs_grow(struct nvme_server_ctrlr *c)
+{
+	uint32_t n = nvme_server_nqpairs(c->ctrlr);
+	struct nvme_server_qpair *qpairs;
+
+	if (n <= c->nqpairs) {
+		return 0;
+	}
+	qpairs = realloc(c->qpairs, n * sizeof(*qpairs));
+	if (!qpairs) {
+		return -ENOMEM;
+	}
+	memset(&qpairs[c->nqpairs], 0, (n - c->nqpairs) * sizeof(*qpairs));
+	c->qpairs = qpairs;
+	c->nqpairs = n;
+
+	return 0;
+}
+
+/**
+ * Let go of what a queue pair holds once the controller no longer reaches it
+ */
+static inline void
+nvme_server_qpair_drop(struct nvme_server *ns, struct nvme_server_qpair *e)
+{
+	if (e->sq_held) {
+		upcie_server_region_put(e->sq_held);
+	}
+	if (e->cq_held) {
+		upcie_server_region_put(e->cq_held);
+	}
+	nvme_qpair_dmamem_term(&e->qp, ns->heap, e->sq_offset, e->cq_offset, e->prp_offset);
+	memset(e, 0, sizeof(*e));
+}
+
+/**
+ * Delete a queue pair on the controller, and drop it when the controller let go
+ *
+ * @return 0, or the delete's errno, after which the entry is stuck
+ */
+static inline int
+nvme_server_qpair_delete(struct nvme_server *ns, struct nvme_server_ctrlr *c,
+			 struct nvme_server_qpair *e)
+{
+	int err;
+
+	// On success the delete frees the queues' memory and the qid, and zeroes qp
+	err = nvme_controller_delete_io_qpair_dmamem(c->ctrlr, &e->qp, ns->heap, e->sq_offset,
+						     e->cq_offset, e->prp_offset);
+	if (err) {
+		e->stuck = 1;
+		return err;
+	}
+	nvme_server_qpair_drop(ns, e);
+
+	return 0;
+}
+
+static inline int
+nvme_server_op_ctrlr(struct nvme_server_ctrlr *c, struct upcie_ipc_hdr *msg, size_t buf_nbytes)
+{
+	struct nvme_ipc_ctrlr *r = (void *)msg;
+
+	if (buf_nbytes < sizeof(*r)) {
+		return -EINVAL;
+	}
+	r->base = c->ctrlr->base;
+
+	return sizeof(*r);
+}
+
+static inline int
+nvme_server_op_admin_cmd(struct nvme_server *ns, uint32_t dev_index, struct nvme_server_ctrlr *c,
+			 struct upcie_ipc_hdr *msg)
+{
+	struct nvme_ipc_admin_cmd *a = (void *)msg;
+	struct nvme_completion cpl = {0};
+	struct nvme_command cmd;
+	int err;
+
+	if (msg->nbytes < sizeof(*a)) {
+		return -EINVAL;
+	}
+	switch (a->cmd.opc) {
+	case 0x00: // Delete I/O Submission Queue
+	case 0x01: // Create I/O Submission Queue
+	case 0x04: // Delete I/O Completion Queue
+	case 0x05: // Create I/O Completion Queue
+	case 0x7C: // Doorbell Buffer Config
+		return -EPERM;
+	}
+	cmd = a->cmd;
+	err = nvme_admin_sync_dmamem(c->ctrlr, &cmd, NVME_SERVER_ADMIN_CID, &cpl);
+	// An error status is the command's answer, not a failure to submit it
+	if ((err == -EIO) && ((cpl.status >> 1) & 0x7FF)) {
+		err = 0;
+	}
+	if (err == -EAGAIN) {
+		// A late completion would answer the next command, so the admin
+		// queue serves nothing more until a reset
+		ns->srv->devs[dev_index].status.flags |= UPCIE_IPC_DEV_FLAG_FAILED;
+		return -ETIMEDOUT;
+	}
+	if (err) {
+		return err;
+	}
+	a->cpl = cpl;
+
+	return sizeof(*a);
+}
+
+static inline void
+nvme_server_qpair_reply(struct nvme_ioqpair *out, const struct nvme_server_qpair *e)
+{
+	out->sq_offset = e->sq_offset;
+	out->cq_offset = e->cq_offset;
+	out->prp_offset = e->prp_offset;
+	out->qid = e->qp.qid;
+	out->depth = e->qp.depth;
+	out->_rsvd = 0;
+}
+
+/**
+ * Hold the region a placed queue lies in, at an address the controller reaches
+ */
+static inline int
+nvme_server_queue_hold(struct nvme_server *ns, struct upcie_server_conn *conn, uint32_t dev_index,
+		       uint64_t region, uint64_t offset, uint64_t nbytes, uint32_t access,
+		       uint64_t *iova, struct upcie_server_map **held)
+{
+	const struct upcie_ipc_ring_buf buf = {
+		.region = region, .offset = offset, .nbytes = nbytes};
+	struct upcie_server_map *map;
+	int err;
+
+	err = upcie_server_region_get(conn, &buf, access, iova, &map);
+	if (err) {
+		return err;
+	}
+	if ((map->desc_offset != UPCIE_IPC_DMA_MAP_NO_DESC) ||
+	    (ns->srv->aspace_flags[map->status.aspace] & UPCIE_SERVER_ASPACE_UNTRANSLATED)) {
+		// Not contiguous at *iova
+		upcie_server_region_put(map);
+		return -EOPNOTSUPP;
+	}
+	if ((map->status.kind != UPCIE_IPC_MAP_KIND_HEAP) &&
+	    (map->status.aspace != conn->aspaces[dev_index])) {
+		upcie_server_region_put(map);
+		return -EINVAL;
+	}
+	*held = map;
+
+	return 0;
+}
+
+static inline int
+nvme_server_op_qpair_alloc(struct nvme_server *ns, struct upcie_server_conn *conn,
+			   uint32_t dev_index, struct nvme_server_ctrlr *c,
+			   struct upcie_ipc_hdr *msg, int placed)
+{
+	struct nvme_ipc_qpair_alloc_at *at = (void *)msg;
+	struct nvme_ipc_qpair_alloc *q = (void *)msg;
+	struct upcie_server_map *sq_held = NULL, *cq_held = NULL;
+	struct nvme_server_qpair *e;
+	struct nvme_qpair qp;
+	size_t sq_offset = 0, cq_offset = 0, prp_offset = 0;
+	uint64_t sq_iova = 0, cq_iova = 0;
+	uint16_t depth;
+	int err;
+
+	if (msg->nbytes < (placed ? sizeof(*at) : sizeof(*q))) {
+		return -EINVAL;
+	}
+	depth = placed ? at->depth : q->depth;
+	if (depth < 2) {
+		return -EINVAL;
+	}
+	err = nvme_server_qpairs_grow(c);
+	if (err) {
+		return err;
+	}
+	if (placed) {
+		err = nvme_server_queue_hold(ns, conn, dev_index, at->region, at->cq_offset,
+					     (uint64_t)depth * sizeof(struct nvme_completion),
+					     UPCIE_IPC_DMA_MAP_FLAG_WRITE, &cq_iova, &cq_held);
+		if (err) {
+			return err;
+		}
+		if (at->sq_offset != NVME_IPC_QUEUE_IN_HEAP) {
+			err = nvme_server_queue_hold(
+				ns, conn, dev_index, at->region, at->sq_offset,
+				(uint64_t)depth * sizeof(struct nvme_command),
+				UPCIE_IPC_DMA_MAP_FLAG_READ, &sq_iova, &sq_held);
+			if (err) {
+				upcie_server_region_put(cq_held);
+				return err;
+			}
+		}
+	}
+
+	err = nvme_controller_create_io_qpair_dmamem_at(c->ctrlr, &qp, depth, ns->heap, &sq_offset,
+							&cq_offset, &prp_offset, sq_iova, cq_iova);
+	if (err) {
+		if (sq_held) {
+			upcie_server_region_put(sq_held);
+		}
+		if (cq_held) {
+			upcie_server_region_put(cq_held);
+		}
+		return err;
+	}
+
+	e = &c->qpairs[qp.qid];
+	e->conn = conn;
+	e->qp = qp;
+	e->sq_offset = sq_offset;
+	e->cq_offset = cq_offset;
+	e->prp_offset = prp_offset;
+	e->sq_held = sq_held;
+	e->cq_held = cq_held;
+	if (placed) {
+		nvme_server_qpair_reply(&at->qpair, e);
+		return sizeof(*at);
+	}
+	nvme_server_qpair_reply(&q->qpair, e);
+
+	return sizeof(*q);
+}
+
+static inline int
+nvme_server_op_qpair_free(struct nvme_server *ns, struct upcie_server_conn *conn,
+			  struct nvme_server_ctrlr *c, struct upcie_ipc_hdr *msg)
+{
+	struct nvme_ipc_qpair_free *f = (void *)msg;
+	struct nvme_server_qpair *e;
+	int err;
+
+	if (msg->nbytes < sizeof(*f)) {
+		return -EINVAL;
+	}
+	if (!f->qid || (f->qid >= c->nqpairs) || (c->qpairs[f->qid].conn != conn)) {
+		return -ENOENT;
+	}
+	e = &c->qpairs[f->qid];
+	if (e->stuck) {
+		return -EIO;
+	}
+	if (e->lost) {
+		nvme_qid_free(c->ctrlr->qids, (uint16_t)f->qid);
+		memset(e, 0, sizeof(*e));
+		return sizeof(f->hdr);
+	}
+
+	err = nvme_server_qpair_delete(ns, c, e);
+
+	return err ? err : (int)sizeof(f->hdr);
+}
+
+/**
+ * The domain's handle: the commands of nvme_ipc_msg.h
+ */
+static inline int
+nvme_server_handle(void *arg, struct upcie_server_conn *conn, struct upcie_ipc_hdr *msg,
+		   size_t buf_nbytes, int *UPCIE_UNUSED(fds), uint32_t UPCIE_UNUSED(nfds),
+		   int *UPCIE_UNUSED(reply_fds), uint32_t *UPCIE_UNUSED(reply_nfds))
+{
+	struct nvme_server *ns = arg;
+	struct nvme_ipc_hdr *hdr = (void *)msg;
+	struct nvme_server_ctrlr *c;
+	int err;
+
+	if ((msg->nbytes < sizeof(*hdr)) || (msg->flags & UPCIE_IPC_HDR_FLAG_NO_REPLY)) {
+		return -EINVAL;
+	}
+	err = upcie_server_dev_check(ns->srv, conn, msg->dev_index);
+	if (err) {
+		return err;
+	}
+	if (msg->dev_index >= ns->nctrlrs) {
+		return -ENODEV;
+	}
+	c = &ns->ctrlrs[msg->dev_index];
+
+	if ((hdr->op != NVME_IPC_OP_CTRLR) && conn->mediated) {
+		return -EPERM;
+	}
+	switch (hdr->op) {
+	case NVME_IPC_OP_CTRLR:
+		return nvme_server_op_ctrlr(c, msg, buf_nbytes);
+	case NVME_IPC_OP_ADMIN_CMD:
+		return nvme_server_op_admin_cmd(ns, msg->dev_index, c, msg);
+	case NVME_IPC_OP_QPAIR_ALLOC:
+		return nvme_server_op_qpair_alloc(ns, conn, msg->dev_index, c, msg, 0);
+	case NVME_IPC_OP_QPAIR_ALLOC_AT:
+		return nvme_server_op_qpair_alloc(ns, conn, msg->dev_index, c, msg, 1);
+	case NVME_IPC_OP_QPAIR_FREE:
+		return nvme_server_op_qpair_free(ns, conn, c, msg);
+	default:
+		return -ENOSYS;
+	}
+}
+
+/**
+ * Delete every queue pair of the client
+ *
+ * @return 0, or -EIO when a delete failed, which has the base stop the
+ *         client's controllers before it frees the client's memory
+ */
+static inline int
+nvme_server_release(void *arg, struct upcie_server_conn *conn)
+{
+	struct nvme_server *ns = arg;
+	int failed = 0;
+
+	for (uint32_t i = 0; i < ns->nctrlrs; ++i) {
+		struct nvme_server_ctrlr *c = &ns->ctrlrs[i];
+
+		for (uint32_t qid = 1; qid < c->nqpairs; ++qid) {
+			struct nvme_server_qpair *e = &c->qpairs[qid];
+
+			if ((e->conn != conn) || e->stuck) {
+				continue;
+			}
+			if (e->lost) {
+				nvme_qid_free(c->ctrlr->qids, (uint16_t)qid);
+				memset(e, 0, sizeof(*e));
+				continue;
+			}
+			if (nvme_server_qpair_delete(ns, c, e)) {
+				failed = 1;
+			}
+		}
+	}
+
+	return failed ? -EIO : 0;
+}
+
+/**
+ * Stop a controller that may still reach the client's memory: it cannot be
+ * stopped for one client alone, so the base clears Bus Master Enable
+ */
+static inline int
+nvme_server_stop(void *arg, struct upcie_server_conn *conn, uint32_t dev_index)
+{
+	struct nvme_server *ns = arg;
+	struct nvme_server_ctrlr *c;
+
+	if (dev_index >= ns->nctrlrs) {
+		return 0;
+	}
+	c = &ns->ctrlrs[dev_index];
+	for (uint32_t qid = 1; qid < c->nqpairs; ++qid) {
+		if ((c->qpairs[qid].conn == conn) && c->qpairs[qid].stuck) {
+			return -EIO;
+		}
+	}
+
+	return 0;
+}
+
+/**
+ * Forget the client in the queue pairs whose delete failed; they stay, with
+ * their qids and memory, until the controller is reset
+ */
+static inline void
+nvme_server_released(void *arg, struct upcie_server_conn *conn)
+{
+	struct nvme_server *ns = arg;
+
+	for (uint32_t i = 0; i < ns->nctrlrs; ++i) {
+		struct nvme_server_ctrlr *c = &ns->ctrlrs[i];
+
+		for (uint32_t qid = 1; qid < c->nqpairs; ++qid) {
+			if (c->qpairs[qid].conn == conn) {
+				c->qpairs[qid].conn = NULL;
+			}
+		}
+	}
+}
+
+/**
+ * Reset a controller with the application's ctrlr_reset, drop every queue pair
+ * on it, keep the qids of the clients' until they free them, and tell each
+ * client of the controller
+ */
+static inline int
+nvme_server_reset(void *arg, uint32_t dev_index)
+{
+	struct nvme_server *ns = arg;
+	struct nvme_server_ctrlr *c;
+	int err;
+
+	if (!ns->ctrlr_reset) {
+		return -ENOSYS;
+	}
+	if (dev_index >= ns->nctrlrs) {
+		return -ENODEV;
+	}
+	c = &ns->ctrlrs[dev_index];
+	err = ns->ctrlr_reset(ns->ctrlr_reset_arg, dev_index, c->ctrlr);
+	if (err) {
+		return err;
+	}
+	c->generation += 1;
+	nvme_qid_bitmap_init(c->ctrlr->qids);
+
+	// The reset took every I/O queue, so the controller reaches none of their memory
+	for (uint32_t qid = 1; qid < c->nqpairs; ++qid) {
+		struct nvme_server_qpair *e = &c->qpairs[qid];
+		struct upcie_server_conn *conn = e->conn;
+
+		if (!conn && !e->stuck) {
+			continue;
+		}
+		if (!e->lost) {
+			nvme_server_qpair_drop(ns, e);
+		}
+		if (conn) {
+			e->conn = conn;
+			e->lost = 1;
+			nvme_qid_alloc(c->ctrlr->qids, (uint16_t)qid);
+		}
+	}
+	err = nvme_server_qpairs_grow(c);
+	if (err) {
+		return err;
+	}
+
+	for (int i = 0; i < UPCIE_SERVER_CONNS_MAX; ++i) {
+		struct upcie_server_conn *conn = &ns->srv->conns[i];
+		struct nvme_ipc_ctrlr_reset notice = {0};
+
+		if ((conn->sock < 0) || conn->closing || !(conn->devs & (1ULL << dev_index))) {
+			continue;
+		}
+		notice.hdr.hdr.op = UPCIE_IPC_OP_DOMAIN;
+		notice.hdr.hdr.nbytes = sizeof(notice);
+		notice.hdr.hdr.dev_index = dev_index;
+		notice.hdr.op = NVME_IPC_OP_CTRLR_RESET;
+		notice.generation = c->generation;
+		upcie_server_notice(ns->srv, conn, &notice.hdr.hdr, 0);
+	}
+
+	return 0;
+}
+
+/**
+ * The domain's blob of the status: struct nvme_ipc_status and an entry per
+ * controller
+ */
+static inline int
+nvme_server_status(void *arg, void *buf, size_t nbytes)
+{
+	struct nvme_server *ns = arg;
+	struct nvme_ipc_status *st = buf;
+	struct nvme_ipc_status_ctrlr *entries = (void *)(st + 1);
+	size_t need = sizeof(*st) + ns->nctrlrs * sizeof(*entries);
+
+	if (nbytes < need) {
+		return -EMSGSIZE;
+	}
+	st->nctrlrs = ns->nctrlrs;
+	st->ctrlr_nbytes = sizeof(*entries);
+	for (uint32_t i = 0; i < ns->nctrlrs; ++i) {
+		const struct nvme_server_ctrlr *c = &ns->ctrlrs[i];
+		uint32_t n = 0;
+
+		for (uint32_t qid = 1; qid < c->nqpairs; ++qid) {
+			n += c->qpairs[qid].conn ? 1 : 0;
+		}
+		entries[i].nsqa = c->ctrlr->base.nsqa;
+		entries[i].ncqa = c->ctrlr->base.ncqa;
+		entries[i].nqpairs = n;
+	}
+
+	return (int)need;
+}
+
+/**
+ * Make the NVMe domain the server's
+ *
+ * @param ns The domain
+ * @param srv The server, after upcie_server_init()
+ * @param heap The heap the controllers' queues are carved from, the server's
+ */
+static inline void
+nvme_server_init(struct nvme_server *ns, struct upcie_server *srv, struct dmamem_heap *heap)
+{
+	memset(ns, 0, sizeof(*ns));
+	ns->srv = srv;
+	ns->heap = heap;
+	srv->domain = (struct upcie_server_domain){
+		.name = NVME_IPC_DOMAIN_NAME " 1",
+		.arg = ns,
+		.handle = nvme_server_handle,
+		.release = nvme_server_release,
+		.released = nvme_server_released,
+		.stop = nvme_server_stop,
+		.reset = nvme_server_reset,
+		.status = nvme_server_status,
+		.status_nbytes = sizeof(struct nvme_ipc_status),
+	};
+}
+
+/**
+ * Serve a controller, opened on the server's heap and sent
+ * nvme_controller_set_nqueues(), as the next device index
+ *
+ * @return The controller's device index, or -ENOSPC when the server serves
+ *         as many as it can, -ENOMEM
+ */
+static inline int
+nvme_server_ctrlr_add(struct nvme_server *ns, struct nvme_controller *ctrlr)
+{
+	struct nvme_server_ctrlr *c;
+	int err;
+
+	if (ns->nctrlrs >= UPCIE_SERVER_DEVS_MAX) {
+		return -ENOSPC;
+	}
+	c = &ns->ctrlrs[ns->nctrlrs];
+	memset(c, 0, sizeof(*c));
+	c->ctrlr = ctrlr;
+	err = nvme_server_qpairs_grow(c);
+	if (err) {
+		return err;
+	}
+	ns->nctrlrs += 1;
+	ns->srv->domain.status_nbytes = sizeof(struct nvme_ipc_status) +
+					ns->nctrlrs * sizeof(struct nvme_ipc_status_ctrlr);
+
+	return (int)(ns->nctrlrs - 1);
+}
+
+/**
+ * Free the domain's tables, after upcie_server_term() released every client
+ */
+static inline void
+nvme_server_term(struct nvme_server *ns)
+{
+	for (uint32_t i = 0; i < ns->nctrlrs; ++i) {
+		free(ns->ctrlrs[i].qpairs);
+		ns->ctrlrs[i].qpairs = NULL;
+	}
+	ns->nctrlrs = 0;
+}
+
+#endif /* __UPCIE_NVME_SERVER_H */

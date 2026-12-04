@@ -14,6 +14,12 @@
  * commands, and creating and deleting I/O queues. A client keeps the data
  * plane: it submits I/O on its own queues and rings its own doorbells.
  *
+ * A client in UPCIE_IPC_ARRANGEMENT_MEDIATED gets EPERM for every command of
+ * the domain except NVME_IPC_OP_CTRLR. An admin command and an I/O queue
+ * carry addresses that the controller accesses by DMA without validation by
+ * the server, so a server implementing the domain answers them only for a
+ * client in UPCIE_IPC_ARRANGEMENT_DELEGATED.
+ *
  * What the operations of nvme_cplane.h did otherwise, the protocol does for
  * every domain. A client attaches with UPCIE_IPC_OP_ATTACH and maps BAR0 from
  * the descriptor of UPCIE_IPC_OP_DEVICE_GET_REGION_INFO. It takes memory from

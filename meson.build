@@ -117,6 +117,7 @@ if not get_option('skip-install')
       'include/upcie/nvme/nvme_qpair.h',
       'include/upcie/nvme/nvme_qpair_cuda.h',
       'include/upcie/nvme/nvme_request.h',
+      'include/upcie/nvme/nvme_server.h',
     ],
     subdir: 'upcie/nvme'
   )
