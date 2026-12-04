@@ -1025,6 +1025,44 @@ upcie_ipc_op_cmd_nbytes(uint32_t op)
 	return 0;
 }
 
+/**
+ * The least length of an operation's successful reply, its header included
+ *
+ * A reply of the header alone carries no payload; the replies of
+ * UPCIE_IPC_OP_STATUS and UPCIE_IPC_OP_DOMAIN are as long as their content.
+ *
+ * @return The length, or 0 for an operation the protocol does not define
+ */
+static inline uint32_t
+upcie_ipc_op_reply_nbytes(uint32_t op)
+{
+	switch ((enum upcie_ipc_op)op) {
+	case UPCIE_IPC_OP_VERSION:
+		return sizeof(struct upcie_ipc_version);
+	case UPCIE_IPC_OP_DEVICE_GET_INFO:
+		return sizeof(struct upcie_ipc_device_info);
+	case UPCIE_IPC_OP_DEVICE_GET_REGION_INFO:
+		return sizeof(struct upcie_ipc_region_info);
+	case UPCIE_IPC_OP_DMA_MAP:
+		return sizeof(struct upcie_ipc_dma_map);
+	case UPCIE_IPC_OP_ATTACH:
+		return sizeof(struct upcie_ipc_attach);
+	case UPCIE_IPC_OP_HEAP_ALLOC:
+		return sizeof(struct upcie_ipc_heap_alloc);
+	case UPCIE_IPC_OP_CHANNEL_CREATE:
+		return sizeof(struct upcie_ipc_channel);
+	case UPCIE_IPC_OP_DEVICE_RESET:
+	case UPCIE_IPC_OP_DMA_UNMAP:
+	case UPCIE_IPC_OP_HEAP_FREE:
+	case UPCIE_IPC_OP_MAP_REPORT:
+	case UPCIE_IPC_OP_STATUS:
+	case UPCIE_IPC_OP_DOMAIN:
+	case UPCIE_IPC_OP_CHANNEL_DESTROY:
+		return sizeof(struct upcie_ipc_hdr);
+	}
+	return 0;
+}
+
 // clang-format on
 
 #endif /* __UPCIE_IPC_MSG_H */

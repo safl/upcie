@@ -843,6 +843,11 @@ upcie_ipc_conn_request(struct upcie_ipc_conn *conn, struct upcie_ipc_hdr *msg, s
 		upcie_ipc_fds_close(recv_fds, recv_nfds);
 		return (msg->error && (msg->error < 4096)) ? -(int)msg->error : -EPROTO;
 	}
+	if (msg->nbytes < upcie_ipc_op_reply_nbytes(op)) {
+		UPCIE_DEBUG("FAILED: op(%u) reply of nbytes(%u)", op, msg->nbytes);
+		upcie_ipc_fds_close(recv_fds, recv_nfds);
+		return -EPROTO;
+	}
 
 	return 0;
 }
@@ -1174,6 +1179,9 @@ upcie_ipc_conn_region_info(struct upcie_ipc_conn *conn, uint32_t dev_index, uint
 		if (msg->info.argsz > info_nbytes) {
 			upcie_ipc_fds_close(fds, &nfds);
 			err = -ENOSPC;
+		} else if (msg->info.argsz > got) {
+			upcie_ipc_fds_close(fds, &nfds);
+			err = -EPROTO;
 		} else if (nfds) {
 			*fd = fds[0];
 		}

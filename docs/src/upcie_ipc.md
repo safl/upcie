@@ -181,6 +181,10 @@ them.
 A client MUST choose `msg_id` for each command, and the server MUST return it
 in the reply. A reply MUST have `UPCIE_IPC_HDR_TYPE_REPLY`.
 
+A successful reply is at least as long as its operation's reply structure,
+or the header alone where the operation says that the reply is; a client
+treats a shorter one as malformed, and fails the request with `EPROTO`.
+
 A failed command is answered with `UPCIE_IPC_HDR_FLAG_ERROR` and a positive
 errno in `error`. A failed command's reply MUST NOT carry a payload, unless its
 operation says that it does; `UPCIE_IPC_OP_VERSION` is the only one that does.
