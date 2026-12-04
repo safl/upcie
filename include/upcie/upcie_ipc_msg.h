@@ -792,8 +792,8 @@ struct upcie_ipc_channel {
 	uint32_t cq_entry_nbytes;
 	/** Reply, and the command of DESTROY and WAKE: the server's name for the channel, from 1 */
 	uint32_t channel_id;
-	/** Reserved, zero */
-	uint32_t _rsvd;
+	/** Reply: UPCIE_IPC_CHANNEL_FLAG_*; zero in a command */
+	uint32_t flags;
 };
 
 UPCIE_STATIC_ASSERT(sizeof(struct upcie_ipc_channel) == 56, "upcie_ipc_channel")
@@ -803,7 +803,10 @@ UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_channel, cq_nentries) == 36, "upci
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_channel, sq_entry_nbytes) == 40, "upcie_ipc_channel.sq_entry_nbytes")
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_channel, cq_entry_nbytes) == 44, "upcie_ipc_channel.cq_entry_nbytes")
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_channel, channel_id) == 48, "upcie_ipc_channel.channel_id")
-UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_channel, _rsvd) == 52, "upcie_ipc_channel._rsvd")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_channel, flags) == 52, "upcie_ipc_channel.flags")
+
+/** In the reply's flags: the server places the channel's completions in the order of their requests */
+#define UPCIE_IPC_CHANNEL_FLAG_IN_ORDER 0x1U
 
 /**
  * The head and the tail of a ring, in a channel's memory

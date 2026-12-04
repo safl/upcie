@@ -553,7 +553,10 @@ struct upcie_server_domain {
 	 * msg->hdr.nbytes - sizeof(*msg) bytes long; write the reply's payload
 	 * there, at most room bytes, and return its length, or a negative
 	 * errno, and the base frees the channel. A domain that takes no payload
-	 * returns -EINVAL for one
+	 * returns -EINVAL for one. A domain that completes the channel's
+	 * requests in the order of their submission sets
+	 * UPCIE_IPC_CHANNEL_FLAG_IN_ORDER in msg->flags, which is zero at the
+	 * call; the base does not check the order
 	 */
 	int (*channel_open)(void *arg, struct upcie_server_channel *ch,
 			    struct upcie_ipc_channel *msg, size_t room);
