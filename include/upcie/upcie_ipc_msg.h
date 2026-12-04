@@ -649,8 +649,8 @@ struct upcie_ipc_status_dev {
 	uint8_t aspace;
 	/** Its IOMMU group, or -1 without one */
 	int32_t iommu_group;
-	/** Reserved, zero */
-	uint32_t _rsvd;
+	/** UPCIE_IPC_DEV_FLAG_* */
+	uint32_t flags;
 	/** BAR0 to BAR5 */
 	struct upcie_ipc_status_bar bars[UPCIE_IPC_STATUS_NBARS];
 };
@@ -663,7 +663,13 @@ UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_status_dev, command) == 20, "upcie
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_status_dev, backend) == 22, "upcie_ipc_status_dev.backend")
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_status_dev, aspace) == 23, "upcie_ipc_status_dev.aspace")
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_status_dev, iommu_group) == 24, "upcie_ipc_status_dev.iommu_group")
-UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_status_dev, _rsvd) == 28, "upcie_ipc_status_dev._rsvd")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_status_dev, flags) == 28, "upcie_ipc_status_dev.flags")
+
+/**
+ * The server stopped the device's DMA, as for a client that went while the
+ * device still held its memory; it takes no attachment until a reset
+ */
+#define UPCIE_IPC_DEV_FLAG_FAILED 0x1U
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_status_dev, bars) == 32, "upcie_ipc_status_dev.bars")
 
 /**

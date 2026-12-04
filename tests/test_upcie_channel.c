@@ -2496,6 +2496,187 @@ out:
 	return ret;
 }
 
+static uint32_t g_stops;      ///< Calls of early_stop()
+static int g_stop_err;        ///< What early_stop() returns
+
+static int
+early_stop(void *UPCIE_UNUSED(arg), struct upcie_server_conn *UPCIE_UNUSED(conn),
+	   uint32_t UPCIE_UNUSED(dev_index))
+{
+	g_stops += 1;
+	return g_stop_err;
+}
+
+static int
+early_reset(void *UPCIE_UNUSED(arg), uint32_t UPCIE_UNUSED(dev_index))
+{
+	return 0;
+}
+
+/**
+ * A client that goes while the device holds its memory has the device
+ * stopped and marked failed, and its memory freed; the device takes no
+ * attachment until a reset, and the slot waits for the domain's put. When the
+ * stop fails, the memory is kept
+ */
+static int
+test_a_stopped_device_frees_the_memory(void)
+{
+	static struct upcie_server srv;
+	struct upcie_ipc_attach attach = {.hdr = {.op = UPCIE_IPC_OP_ATTACH}};
+	struct upcie_ipc_hdr reset = {.op = UPCIE_IPC_OP_DEVICE_RESET};
+	const struct upcie_ipc_ring_buf buf = {.offset = 0, .nbytes = 512};
+	struct upcie_ipc_ring_buf named = buf;
+	struct upcie_server_conn *conn, *other;
+	struct upcie_server_map *map, *held = NULL;
+	int reply_fds[UPCIE_IPC_FDS_MAX];
+	uint32_t reply_nfds = 0;
+	uint64_t iova;
+	int sv[2], sv2[2], ret = -1;
+
+	if (upcie_server_init(&srv) || socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) ||
+	    upcie_server_adopt(&srv, sv[0]) || socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv2) ||
+	    upcie_server_adopt(&srv, sv2[0])) {
+		return -1;
+	}
+	srv.ndevs = 1;
+	srv.aspace.kind = UPCIE_IPC_ASPACE_KIND_IOMMUFD;
+	srv.ops.dma_unmap = failing_dma_unmap;
+	srv.domain = (struct upcie_server_domain){
+		.release = early_release,
+		.stop = early_stop,
+		.reset = early_reset,
+	};
+	g_failed_unmaps = 0;
+	g_stops = 0;
+	g_stop_err = UPCIE_SERVER_STOPPED;
+	conn = &srv.conns[0];
+	other = &srv.conns[1];
+	conn->devs = 1;
+	map = upcie_server_map_add(conn, UPCIE_IPC_MAP_KIND_HOST_FD, 0x100000, 4096);
+	if (!map) {
+		goto out;
+	}
+	named.region = upcie_server_region_set(conn, map, UPCIE_IPC_DMA_MAP_FLAG_WRITE);
+	if (upcie_server_region_get(conn, &named, UPCIE_IPC_DMA_MAP_FLAG_WRITE, &iova, &held)) {
+		goto out;
+	}
+	upcie_server_release(&srv, conn);
+	if ((g_stops != 1) || (g_failed_unmaps != 1) || map->used || !conn->kept ||
+	    !(srv.devs[0].status.flags & UPCIE_IPC_DEV_FLAG_FAILED)) {
+		printf("# FAILED: release; stops(%u) unmaps(%u) used(%d) kept(%d)\n", g_stops,
+		       g_failed_unmaps, map->used, conn->kept);
+		goto out;
+	}
+	attach.hdr.nbytes = sizeof(attach);
+	if (upcie_server_dispatch(&srv, other, &attach.hdr, NULL, 0, reply_fds, &reply_nfds) !=
+	    -EIO) {
+		printf("# FAILED: attached to a failed device\n");
+		goto out;
+	}
+	// A failed device resets though another client is attached
+	other->devs = 1;
+	srv.conns[2].sock = sv2[1];
+	srv.conns[2].devs = 1;
+	reset.nbytes = sizeof(reset);
+	if ((upcie_server_dispatch(&srv, other, &reset, NULL, 0, reply_fds, &reply_nfds) < 0) ||
+	    (srv.devs[0].status.flags & UPCIE_IPC_DEV_FLAG_FAILED)) {
+		printf("# FAILED: the reset left the device failed\n");
+		goto out;
+	}
+	srv.conns[2].sock = -1;
+	srv.conns[2].devs = 0;
+	upcie_server_region_put(held);
+	if ((upcie_server_reclaim(&srv) != 1) || conn->kept || conn->maps) {
+		printf("# FAILED: reclaim after the stop\n");
+		goto out;
+	}
+
+	// A domain that aborts only the client's queues: the device goes on
+	g_stop_err = 0;
+	g_failed_unmaps = 0;
+	{
+		struct upcie_server_conn *third;
+		int sv3[2];
+
+		if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv3) || upcie_server_adopt(&srv, sv3[0])) {
+			goto out;
+		}
+		third = &srv.conns[0];
+		third->devs = 1;
+		map = upcie_server_map_add(third, UPCIE_IPC_MAP_KIND_HOST_FD, 0x300000, 4096);
+		named.region = upcie_server_region_set(third, map, UPCIE_IPC_DMA_MAP_FLAG_WRITE);
+		if (upcie_server_region_get(third, &named, UPCIE_IPC_DMA_MAP_FLAG_WRITE, &iova,
+					    &held)) {
+			goto out;
+		}
+		upcie_server_release(&srv, third);
+		close(sv3[1]);
+		if ((g_failed_unmaps != 1) || map->used ||
+		    (srv.devs[0].status.flags & UPCIE_IPC_DEV_FLAG_FAILED)) {
+			printf("# FAILED: a stop of one client's use; unmaps(%u)\n",
+			       g_failed_unmaps);
+			goto out;
+		}
+		upcie_server_region_put(held);
+		upcie_server_reclaim(&srv);
+	}
+
+	// A domain that cannot stop the device: the base clears Bus Master Enable
+	{
+		char dir[] = "/tmp/upcie-test-sysfs-XXXXXX", path[256];
+		uint8_t config[64] = {0};
+		uint16_t command = PCI_COMMAND_MASTER | PCI_COMMAND_MEMORY;
+		int fd;
+
+		if (!mkdtemp(dir)) {
+			goto out;
+		}
+		snprintf(srv.devs[0].status.bdf, sizeof(srv.devs[0].status.bdf), "0000:00:01.0");
+		snprintf(path, sizeof(path), "%s/0000:00:01.0", dir);
+		mkdir(path, 0700);
+		snprintf(path, sizeof(path), "%s/0000:00:01.0/config", dir);
+		memcpy(&config[PCI_COMMAND], &command, sizeof(command));
+		fd = open(path, O_RDWR | O_CREAT, 0600);
+		if ((fd < 0) || (write(fd, config, sizeof(config)) != (ssize_t)sizeof(config))) {
+			goto out;
+		}
+		srv.pci_sysfs = dir;
+		g_stop_err = -EIO;
+		g_failed_unmaps = 0;
+		other->devs = 1;
+		map = upcie_server_map_add(other, UPCIE_IPC_MAP_KIND_HOST_FD, 0x200000, 4096);
+		named.region = upcie_server_region_set(other, map, UPCIE_IPC_DMA_MAP_FLAG_WRITE);
+		if (upcie_server_region_get(other, &named, UPCIE_IPC_DMA_MAP_FLAG_WRITE, &iova,
+					    &held)) {
+			goto out;
+		}
+		upcie_server_release(&srv, other);
+		command = 0;
+		if ((pread(fd, &command, sizeof(command), PCI_COMMAND) != sizeof(command)) ||
+		    (command != PCI_COMMAND_MEMORY) || (g_failed_unmaps != 1) || map->used ||
+		    !(srv.devs[0].status.flags & UPCIE_IPC_DEV_FLAG_FAILED)) {
+			printf("# FAILED: bus master clear; command(0x%x) unmaps(%u)\n", command,
+			       g_failed_unmaps);
+			goto out;
+		}
+		upcie_server_region_put(held);
+		upcie_server_reclaim(&srv);
+		close(fd);
+		unlink(path);
+		snprintf(path, sizeof(path), "%s/0000:00:01.0", dir);
+		rmdir(path);
+		rmdir(dir);
+		srv.pci_sysfs = NULL;
+	}
+	ret = 0;
+out:
+	close(sv[1]);
+	close(sv2[1]);
+	upcie_server_term(&srv);
+	return ret;
+}
+
 /**
  * A TCP socket whose close() waits LINGER_SECONDS, as a peer can send one:
  * its send buffer is full, its peer reads nothing, and it is set to linger
@@ -2947,6 +3128,7 @@ main(void)
 		{"a_client_has_32_channels", test_a_client_has_32_channels},
 		{"the_base_keeps_what_an_owner_at_its_bound_closes",
 		 test_the_base_keeps_what_an_owner_at_its_bound_closes},
+		{"a_stopped_device_frees_the_memory", test_a_stopped_device_frees_the_memory},
 		{"an_owner_at_its_close_bound_is_not_read",
 		 test_an_owner_at_its_close_bound_is_not_read},
 		{"dma_map_needs_the_device_and_its_policy",

@@ -433,6 +433,9 @@ struct upcie_server_aspace_ops {
  * connection and frees nothing of it. A callback must not call those two
  * itself, nor wait for a thread that does.
  */
+/** The domain's stop stopped all of the device's DMA */
+#define UPCIE_SERVER_STOPPED 1
+
 struct upcie_server_domain {
 	const char *name; ///< As in "xnvme-homi 1", sent in reply to UPCIE_IPC_OP_VERSION
 	void *arg;        ///< Passed to every callback
@@ -469,6 +472,19 @@ struct upcie_server_domain {
 			   size_t info_nbytes, int *fd);
 
 	int (*reset)(void *arg, uint32_t dev_index); ///< Reset a device; 0 or a negative errno
+
+	/**
+	 * Make a device reach none of a client's memory, for a client that went
+	 * while regions of it are still held, after release: return 0 when the
+	 * device no longer reaches the client's memory and goes on serving the
+	 * other clients, as when the domain aborted only that client's queues,
+	 * UPCIE_SERVER_STOPPED when the domain stopped all of the device's DMA,
+	 * as by a function reset, or a negative errno. The base then frees the
+	 * client's memory. NULL, or an errno, has the base clear Bus Master
+	 * Enable in the device's configuration space; after that, or after
+	 * UPCIE_SERVER_STOPPED, the device is failed until a reset
+	 */
+	int (*stop)(void *arg, struct upcie_server_conn *conn, uint32_t dev_index);
 
 	/**
 	 * Called when a client goes, before the base removes its mappings,
@@ -602,6 +618,13 @@ struct upcie_server {
 	 */
 	int (*fd_close_full)(void *arg, uid_t owner);
 	void *fd_close_arg; ///< Passed to fd_close and fd_close_full
+
+	/**
+	 * Where the base finds a device's configuration space, as
+	 * "<pci_sysfs>/<bdf>/config", to clear Bus Master Enable when the
+	 * domain cannot stop the device; NULL for /sys/bus/pci/devices
+	 */
+	const char *pci_sysfs;
 
 	int sock;                   ///< The listening socket, -1 when there is none
 	char path[108];             ///< Where it listens
@@ -1224,10 +1247,72 @@ upcie_server_regions_held(const struct upcie_server_conn *conn)
 	return 0;
 }
 
+/**
+ * Clear Bus Master Enable of a device through its configuration space in sysfs
+ *
+ * @return 0 on success, negative errno as open() or pci_config_bus_master_set()
+ */
+static inline int
+upcie_server_bus_master_clear(const struct upcie_server *srv, uint32_t dev_index)
+{
+	char path[512];
+	int fd, err;
+
+	snprintf(path, sizeof(path), "%s/%.*s/config",
+		 srv->pci_sysfs ? srv->pci_sysfs : "/sys/bus/pci/devices", PCI_BDF_LEN,
+		 srv->devs[dev_index].status.bdf);
+	fd = open(path, O_RDWR | O_CLOEXEC);
+	if (fd < 0) {
+		return -errno;
+	}
+	err = pci_config_bus_master_set(fd, 0, 0);
+	close(fd);
+
+	return err;
+}
+
+/**
+ * Stop the devices a client attached to, by the domain's stop or else by
+ * clearing Bus Master Enable, and mark them failed
+ *
+ * @return 0 when every one was stopped, -ENODEV when the client attached to
+ *         none, or the errno of the device that could not be stopped
+ */
+static inline int
+upcie_server_devices_stop(struct upcie_server *srv, struct upcie_server_conn *conn)
+{
+	if (!conn->devs) {
+		return -ENODEV;
+	}
+	for (uint32_t i = 0; i < srv->ndevs; ++i) {
+		int err = -ENOSYS;
+
+		if (!(conn->devs & (1ULL << i))) {
+			continue;
+		}
+		if (srv->domain.stop) {
+			err = srv->domain.stop(srv->domain.arg, conn, i);
+		}
+		if (!err) {
+			continue;
+		}
+		if (err < 0) {
+			UPCIE_DEBUG("FAILED: the domain did not stop dev(%u); err(%d)", i, err);
+			err = upcie_server_bus_master_clear(srv, i);
+			if (err) {
+				return err;
+			}
+		}
+		srv->devs[i].status.flags |= UPCIE_IPC_DEV_FLAG_FAILED;
+	}
+
+	return 0;
+}
+
 static inline void
 upcie_server_release_finish(struct upcie_server *srv, struct upcie_server_conn *conn)
 {
-	int held;
+	int held, keep_memory = 0;
 
 	// Invalid first, so that no request takes a hold after the check
 	for (int i = 0; conn->maps && (i < UPCIE_SERVER_MAPS_MAX); ++i) {
@@ -1236,16 +1321,20 @@ upcie_server_release_finish(struct upcie_server *srv, struct upcie_server_conn *
 	}
 	held = upcie_server_regions_held(conn);
 	conn->owed_channel = NULL;
-	// A domain that released the client while its device still holds the
-	// client's memory broke its contract. The mappings, their table, the
-	// channels and the slot are kept: unmapping would hand their IOVAs to the
-	// next client, and the taker still puts the regions and completes the
-	// requests through ch->conn, which must not name another client, until
-	// upcie_server_reclaim(). No region is valid any more, so later requests
-	// of the channels fail
+	// The device still holds the client's memory after the domain's release.
+	// Once the device is stopped the memory is freed; without that it is kept,
+	// as unmapping would hand its IOVAs to the next client while the device
+	// reaches them. Either way the region table, the channels and the slot
+	// wait for upcie_server_reclaim(), since the taker still puts the regions
+	// and completes the requests through ch->conn, which must not name
+	// another client. No region is valid any more, so later requests of the
+	// channels fail
 	if (held) {
-		UPCIE_DEBUG("FAILED: client(%u) released with regions held; its mappings are kept",
-			    conn->id);
+		int err = upcie_server_devices_stop(srv, conn);
+
+		keep_memory = err != 0;
+		UPCIE_DEBUG("FAILED: client(%u) released with regions held; stop(%d)", conn->id,
+			    err);
 		conn->kept = 1;
 	}
 	for (int i = 0; !held && (i < UPCIE_SERVER_CHANNELS_MAX); ++i) {
@@ -1253,7 +1342,7 @@ upcie_server_release_finish(struct upcie_server *srv, struct upcie_server_conn *
 			upcie_server_channel_free(conn->channels[i]);
 		}
 	}
-	for (int i = 0; !held && conn->maps && (i < UPCIE_SERVER_MAPS_MAX); ++i) {
+	for (int i = 0; !keep_memory && conn->maps && (i < UPCIE_SERVER_MAPS_MAX); ++i) {
 		struct upcie_server_map *map = &conn->maps[i];
 
 		if (!map->used) {
@@ -1905,6 +1994,10 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 		    !(conn->devs & (1ULL << cmd.dev_index))) {
 			return -EPERM;
 		}
+		if ((srv->devs[cmd.dev_index].status.flags & UPCIE_IPC_DEV_FLAG_FAILED) &&
+		    (cmd.op != UPCIE_IPC_OP_DEVICE_GET_INFO) && (cmd.op != UPCIE_IPC_OP_DEVICE_RESET)) {
+			return -EIO;
+		}
 		// A mediated client reaches the device only through the server
 		if (conn->mediated && ((cmd.op == UPCIE_IPC_OP_DEVICE_RESET) ||
 				       (cmd.op == UPCIE_IPC_OP_DEVICE_GET_REGION_INFO))) {
@@ -1949,7 +2042,10 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 	}
 
 	case UPCIE_IPC_OP_DEVICE_RESET:
-		for (int i = 0; i < UPCIE_SERVER_CONNS_MAX; ++i) {
+		// A failed device serves no client, so its reset waits for none
+		for (int i = 0; !(srv->devs[cmd.dev_index].status.flags & UPCIE_IPC_DEV_FLAG_FAILED) &&
+				(i < UPCIE_SERVER_CONNS_MAX);
+		     ++i) {
 			const struct upcie_server_conn *other = &srv->conns[i];
 
 			if ((other != conn) && (other->sock >= 0) &&
@@ -1963,7 +2059,11 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 		{
 			int err = srv->domain.reset(srv->domain.arg, cmd.dev_index);
 
-			return err ? err : (int)sizeof(*msg);
+			if (err) {
+				return err;
+			}
+			srv->devs[cmd.dev_index].status.flags &= ~UPCIE_IPC_DEV_FLAG_FAILED;
+			return (int)sizeof(*msg);
 		}
 
 	case UPCIE_IPC_OP_ATTACH: {
