@@ -87,10 +87,15 @@ Offsets and sizes are in bytes.
 A field named `_rsvd` MUST be zero when sent and MUST be ignored when
 received.
 
+A structure marks each field that only one direction uses with "Command:"
+or "Reply:". A receiver MUST ignore the fields of the other direction,
+whatever they hold, and the rules below apply to the fields of the message's
+own direction only.
+
 A field that holds a value of an enumeration, such as `kind`,
 `aspace_kind`, `iova_policy` or `backend`, MUST hold a value the agreed minor
 version defines. A server MUST fail a command that holds another value with
-`EINVAL`. A client MUST treat a reply that holds another value in a field it
+`EINVAL`, except in `op`, for which section 6 gives `ENOSYS`. A client MUST treat a reply that holds another value in a field it
 acts on, such as `aspace_kind` and `iova_policy` in the reply to
 `UPCIE_IPC_OP_ATTACH`, as malformed, and MUST NOT use what the reply passes.
 The status of section 9 is for display, and a reader of it MUST NOT reject
@@ -130,10 +135,15 @@ treat as malformed a message whose data or descriptors were cut (`MSG_TRUNC`,
 `nbytes`, which carries other than `nfds` descriptors, or which is longer or
 carries more descriptors than the limits in force, as below. It closes every
 descriptor that arrived with the message, and ends the connection. A receive
-of zero bytes means that the peer closed the connection.
+of zero bytes means that the peer closed the connection. A command whose
+operation carries no descriptor, and that comes with descriptors within the
+limits, is not malformed: the server closes them and answers the command as
+without them.
 
 A server MUST decide whether to admit a connection, by the peer's
-credentials (`SO_PEERCRED`), before it reads from it. A server SHOULD admit,
+credentials (`SO_PEERCRED`), before it reads from it. A server that holds as
+many connections as it serves closes a new one without reading from it, which
+the client cannot tell from a refusal. A server SHOULD admit,
 by default, only peers of its own user id. A server refuses a peer either by
 closing the connection without reading from it, or by reading only the peer's
 `UPCIE_IPC_OP_VERSION`, answering it with `EACCES` and a reason text, as
@@ -179,11 +189,20 @@ them.
 `nfds` the number of descriptors it carries. `_rsvd` MUST be zero.
 
 A client MUST choose `msg_id` for each command, and the server MUST return it
-in the reply. A reply MUST have `UPCIE_IPC_HDR_TYPE_REPLY`.
+in the reply, with the command's `op` and `dev_index`. A reply MUST have
+`UPCIE_IPC_HDR_TYPE_REPLY`, and `error` zero unless it has
+`UPCIE_IPC_HDR_FLAG_ERROR`. A client fails the request with `EPROTO` when the
+reply's `msg_id` or `op` differs from its command's.
 
-A successful reply is at least as long as its operation's reply structure,
-or the header alone where the operation says that the reply is; a client
-treats a shorter one as malformed, and fails the request with `EPROTO`.
+The successful reply to `UPCIE_IPC_OP_DEVICE_RESET`,
+`UPCIE_IPC_OP_DMA_UNMAP`, `UPCIE_IPC_OP_HEAP_FREE`,
+`UPCIE_IPC_OP_MAP_REPORT` and `UPCIE_IPC_OP_CHANNEL_DESTROY` is the header
+alone. That to `UPCIE_IPC_OP_STATUS` and `UPCIE_IPC_OP_DOMAIN` is as long as
+its content. That to `UPCIE_IPC_OP_DEVICE_GET_INFO` and
+`UPCIE_IPC_OP_DEVICE_GET_REGION_INFO` is its structure and the information
+after it, up to `argsz`. That to every other operation is exactly its
+structure. A client fails the request with `EPROTO` when a successful reply
+is shorter than that, or longer than the room it made for the reply.
 
 A failed command is answered with `UPCIE_IPC_HDR_FLAG_ERROR` and a positive
 errno in `error`. A failed command's reply MUST NOT carry a payload, unless its
@@ -287,6 +306,11 @@ operation says so.
 | `ENOSYS` | no | the server does not know the operation |
 | `EMSGSIZE` | no | the reply would be longer, or carry more descriptors, than agreed |
 
+Where several statuses apply, a server SHOULD answer the first of them in
+this order: `EPROTO`; `EPERM` for an observer; `EINVAL` for a short command;
+`ENODEV`; `EPERM` for a device the client is not attached to; `EIO`; then the
+operation's own. A client MUST NOT depend on which of them it gets.
+
 A posted command that fails closes the connection, whatever its status,
 unless its domain reports the failure in a notice, as section 7 says. A server MAY answer an errno that neither this table nor the
 operation lists, as a domain's; a client MUST take it as the command's
@@ -343,7 +367,11 @@ and capabilities follow it, at `info.cap_offset` from the start of `info`,
 sized by `argsz` as for `UPCIE_IPC_OP_DEVICE_GET_REGION_INFO`. The operation
 is about the device that `dev_index` names, and the server answers it whether
 the client is attached to the device or not. Neither the command nor the
-reply carries a descriptor. It has no statuses of its own.
+reply carries a descriptor.
+
+Its own statuses:
+
+* `EINVAL`: `info.argsz` is smaller than `struct vfio_device_info`.
 
 ```{literalinclude} ../../include/upcie/upcie_ipc_msg.h
 :language: c
@@ -558,10 +586,13 @@ that errno, and the mapping and its region stay as they were.
 
 The server records the client as a user of the device that `dev_index` names
 and answers with the address space of the client's attachment to it, and the
-heap when that address space holds it. The command carries no descriptor. The reply carries up to
-two descriptors, in this order: the heap, when `heap_nbytes` is not zero, and
-the iommufd or type1 container of the address space, when `aspace_fd` is 1. A server SHOULD pass the address
-space's descriptor only to a client it trusts to map memory into it. In the
+heap when that address space holds it. The command carries no descriptor.
+The reply carries up to two descriptors, in this order: the heap, when
+`heap_nbytes` is not zero, and the iommufd or type1 container of address
+space 0, when `aspace_fd` is 1. A server passes no descriptor of another
+address space, so `aspace_fd` is 1 only for an attachment in address space
+0. A server SHOULD pass the address space's descriptor only to a client it
+trusts to map memory into it. In the
 command, `arrangement` is the arrangement the client asks for, or zero for the
 server's choice; in the reply, the one it has, as section 11 describes.
 
@@ -991,8 +1022,8 @@ device with `UPCIE_IPC_DEV_FLAG_FAILED` in the status, and answers
 `UPCIE_IPC_OP_DEVICE_GET_REGION_INFO`, `UPCIE_IPC_OP_ATTACH`,
 `UPCIE_IPC_OP_DMA_MAP` and `UPCIE_IPC_OP_CHANNEL_CREATE` for the device with
 `EIO` until a reset succeeds, or until the server sets the device up again
-itself and clears the flag. A domain answers its own commands for a failed
-device as it defines. Either way the server then unmaps and frees the
+itself and clears the flag, as it answers a `DOMAIN` command that acts on
+the device, as section 6 says. Either way the server then unmaps and frees the
 client's memory as for any release. No device reaches the old IOVAs, so a
 later mapping MAY be given them. Memory the domain entered stays the
 domain's. A server that cannot stop the device MUST leave the client's
