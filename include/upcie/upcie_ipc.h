@@ -1277,7 +1277,7 @@ upcie_ipc_conn_attach_as(struct upcie_ipc_conn *conn, uint32_t dev_index, uint8_
 	want = (attach->heap_nbytes ? 1 : 0) + (attach->aspace_fd ? 1 : 0);
 	if ((attach->hdr.nbytes < sizeof(*attach)) || (nfds != want) ||
 	    (attach->aspace_kind < UPCIE_IPC_ASPACE_KIND_NONE) ||
-	    (attach->aspace_kind > UPCIE_IPC_ASPACE_KIND_TYPE1) ||
+	    (attach->aspace_kind > UPCIE_IPC_ASPACE_KIND_DEVICE) ||
 	    (attach->iova_policy < UPCIE_IPC_IOVA_POLICY_PHYS) ||
 	    (attach->iova_policy > UPCIE_IPC_IOVA_POLICY_ALLOC) ||
 	    (attach->arrangement < UPCIE_IPC_ARRANGEMENT_DELEGATED) ||

@@ -330,6 +330,12 @@ enum upcie_ipc_aspace_kind {
 	UPCIE_IPC_ASPACE_KIND_IOMMUFD = 2,
 	/** A vfio type1 container */
 	UPCIE_IPC_ASPACE_KIND_TYPE1 = 3,
+	/**
+	 * A device's own addresses, as a GPU's virtual addresses of a context
+	 * or those of a device emulated in software; the server's domain enters
+	 * memory in it
+	 */
+	UPCIE_IPC_ASPACE_KIND_DEVICE = 4,
 };
 
 /**
