@@ -76,16 +76,21 @@ order of xNVMe pull requests:
    `xnvme_buf_register()`, and a fallback to `nvme_cplane` for an old
    server. Without a server, xNVMe runs the server in its own process and
    connects with `upcie_server_connect_local()`, so that it takes the same
-   path.
+   path; the non-served path of `xnvme_buf_register()` goes with it. One
+   connection carries one request at a time, so xNVMe keeps one connection
+   per process and takes a lock around each request on it, since
+   `xnvme_buf_register()` and `xnvme_buf_alloc()` run on any thread. One
+   connection per thread would not do: a client's regions belong to its
+   connection, so a buffer registered on one thread could not be freed on
+   another, and each connection takes one of the server's 64 slots.
 6. The GPU paths: a dma-buf mapped per controller, and queues placed in it.
    Only HIP has a CI job; served CUDA stays uncovered.
 7. `libxnvme_cplane.h` over the observer STATUS, with its signatures
    unchanged. It can land before step 5.
 8. One release later, the removal of the `nvme_cplane` listener, the
-   fallback and the raw `nvme_cplane` tests. xNVMe's `xnvme_buf_register()`
-   without a server still maps through `nvme_cplane_iommu_*`, which moves onto
-   `iommufd.h` and `vfioctl.h` first. `nvme_cplane.h` can leave uPCIe after
-   that.
+   fallback and the raw `nvme_cplane` tests. Since step 5 serves the process
+   itself, nothing in xNVMe uses `nvme_cplane_iommu_*` any more, and
+   `nvme_cplane.h` can leave uPCIe after this step.
 
 Nothing in `include/upcie/nvme/` moves into xNVMe for the migration. The
 NVMe domain embeds `nvme_controller_base`, `nvme_ioqpair` and the command and
