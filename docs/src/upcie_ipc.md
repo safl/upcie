@@ -772,12 +772,18 @@ Its own statuses:
 
 The command has the layout of `struct upcie_ipc_channel` and names the
 channel by `channel_id`; the server ignores `dev_index`. The server stops
-taking requests from the channel, waits until the device has completed every
-request it took from it, places their completions, and answers. Requests
-still in the submission ring get no completion. The server then no longer
-accesses the channel's memory, and MAY give its `channel_id` to a later
-channel of the client. Neither the command nor the reply carries a
-descriptor.
+taking requests from the channel. For each request it took from the channel
+and has not completed, the server either waits until the device has completed
+the request or aborts the request, as section 11 describes. The server places
+the completions of these requests, and answers. Requests still in the
+submission ring get no completion. The server then no longer accesses the
+channel's memory, and MAY give its `channel_id` to a later channel of the
+client. Neither the command nor the reply carries a descriptor.
+
+A server that aborts nothing answers only when the device has completed
+every request, which a device that completes none delays without bound. The
+channel's memory stays the client's after the reply, so a client MAY take
+the completions from the completion ring then.
 
 Its own statuses:
 
@@ -1118,10 +1124,10 @@ requests in the order of their submission, nor that a request that failed
 keeps the requests after it from the device; the domain defines whether
 either holds.
 
-`error` is zero when the request reached the device, and `status`, which the
-domain defines, then holds the outcome, such as the device's status. Otherwise
-the request reached no device, and `error` holds one of these, or an errno the
-domain defines:
+`error` is zero when the device completed the request, and `status`, which
+the domain defines, then holds the outcome, such as the device's status.
+Otherwise `error` holds one of these, or an errno the domain defines. With
+each of them but `ECANCELED` the request reached no device:
 
 * `ESTALE`: a region handle names no current region of the client.
 * `EFAULT`: a range is empty, lies outside its region, or wraps around.
@@ -1129,6 +1135,8 @@ domain defines:
   allow writes, or read one that does not allow reads.
 * `EPERM`: the domain does not let the client make the request.
 * `EINVAL`: the entry is malformed for the domain.
+* `ECANCELED`: the server aborted the request, as "Aborted requests" below
+  describes.
 
 ### Regions
 
@@ -1168,6 +1176,44 @@ the device reaches outside requests, such as the memory under a queue it
 created for the client, for as long as the device may reach it. A server MUST
 answer `UPCIE_IPC_OP_DMA_UNMAP` and `UPCIE_IPC_OP_HEAP_FREE` of a held region
 with `EBUSY`, and MUST NOT free memory of its own while its region is held.
+
+### Aborted requests
+
+A server MAY abort a request instead of waiting until the device has
+completed it. A server MAY abort only a request that it took from a channel
+and has not completed, and only after it received the
+`UPCIE_IPC_OP_CHANNEL_DESTROY` of that channel. The
+`UPCIE_IPC_OP_CHANNEL_DESTROY` of one channel MUST NOT abort a request of
+another channel. Whether a server aborts, and how it makes the device give a
+request up, is the domain's choice.
+
+The server MUST complete an aborted request exactly once, as every request it
+took, with the request's `tag` and with `error` `ECANCELED`. A request that
+the device completed before the server aborted it gets the device's
+completion and no other. On a channel with
+`UPCIE_IPC_CHANNEL_FLAG_IN_ORDER`, the completions of aborted requests are
+in the order of their requests too.
+
+An aborted request holds its regions until the device no longer reaches
+them. The server MUST first make the device give the request up, then let go
+of the request's regions, then place the completion, and MUST write a `tail`
+of the completion ring that counts the completion only after that, as for
+every completion. A client that has taken a completion with `ECANCELED` can
+therefore unmap the memory the request named. A server that cannot make the
+device give a request up MUST NOT abort it.
+
+`ECANCELED` says that the server did not wait for the device. The device may
+have carried out none of the request, a part of it, or all of it, and a
+client MUST NOT take from `ECANCELED` that the request had no effect, nor
+that the memory the request named is unchanged. A client that needs to know
+the outcome of its requests waits for their completions before it sends
+`UPCIE_IPC_OP_CHANNEL_DESTROY`.
+
+After the reply to `UPCIE_IPC_OP_CHANNEL_DESTROY`, the completion ring holds
+one completion for every request the server took and the client has not
+consumed: the device's, or one with `ECANCELED`. The submission ring's `head`
+counts the requests the server took; the requests after it reached no device
+and have no completion.
 
 ### Credits
 

@@ -1490,14 +1490,16 @@ upcie_ipc_conn_channel_create(struct upcie_ipc_conn *conn, uint32_t dev_index,
 }
 
 /**
- * Destroy a channel, once the device has completed what the server took from
- * it, and unmap its rings
+ * Destroy a channel and leave its rings mapped
  *
- * @return 0 on success, negative errno as upcie_ipc_conn_request(); the rings
- *         are unmapped either way
+ * When the server answers, the completion ring holds the completion of every
+ * request the server took, with error ECANCELED for a request the server
+ * aborted. upcie_ipc_chan_reap() takes them, until upcie_ipc_chan_unmap().
+ *
+ * @return 0 on success, negative errno as upcie_ipc_conn_request()
  */
 static inline int
-upcie_ipc_conn_channel_destroy(struct upcie_ipc_conn *conn, struct upcie_ipc_chan *chan)
+upcie_ipc_conn_channel_destroy_mapped(struct upcie_ipc_conn *conn, struct upcie_ipc_chan *chan)
 {
 	struct upcie_ipc_channel cmd = {
 		.hdr = {.op = UPCIE_IPC_OP_CHANNEL_DESTROY,
@@ -1505,8 +1507,16 @@ upcie_ipc_conn_channel_destroy(struct upcie_ipc_conn *conn, struct upcie_ipc_cha
 			.dev_index = chan->info.hdr.dev_index},
 		.channel_id = chan->info.channel_id,
 	};
-	int err = upcie_ipc_conn_request(conn, &cmd.hdr, sizeof(cmd), NULL, 0, NULL, NULL);
 
+	return upcie_ipc_conn_request(conn, &cmd.hdr, sizeof(cmd), NULL, 0, NULL, NULL);
+}
+
+/**
+ * Unmap a channel's rings and close its memfd
+ */
+static inline void
+upcie_ipc_chan_unmap(struct upcie_ipc_chan *chan)
+{
 	if (chan->mem) {
 		munmap(chan->mem, chan->mem_nbytes);
 		chan->mem = NULL;
@@ -1515,6 +1525,21 @@ upcie_ipc_conn_channel_destroy(struct upcie_ipc_conn *conn, struct upcie_ipc_cha
 		close(chan->fd);
 		chan->fd = -1;
 	}
+}
+
+/**
+ * Destroy a channel, once the device has completed what the server took from
+ * it or the server has aborted it, and unmap its rings
+ *
+ * @return 0 on success, negative errno as upcie_ipc_conn_request(); the rings
+ *         are unmapped either way
+ */
+static inline int
+upcie_ipc_conn_channel_destroy(struct upcie_ipc_conn *conn, struct upcie_ipc_chan *chan)
+{
+	int err = upcie_ipc_conn_channel_destroy_mapped(conn, chan);
+
+	upcie_ipc_chan_unmap(chan);
 
 	return err;
 }

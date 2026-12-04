@@ -860,7 +860,7 @@ UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_ring_req, tag) == 0, "upcie_ipc_ri
 struct upcie_ipc_ring_cpl {
 	/** The tag of the request */
 	uint64_t tag;
-	/** 0 when the request reached the device, else a positive errno */
+	/** 0 when the device completed the request, else a positive errno, ECANCELED for an aborted request */
 	uint32_t error;
 	/** The domain's, such as the device's status */
 	uint32_t status;
