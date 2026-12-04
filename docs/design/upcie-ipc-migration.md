@@ -21,7 +21,7 @@ maintainer.
 | 1 | Payloads longer than 64 KiB: oXIO's status blob is 80672 bytes, its profile summary 64 KiB plus 296, its batches 128 KiB | oXIO | Decided: no. A message stays within the agreed length, at most `UPCIE_IPC_MSG_NBYTES_MAX`, 64 KiB. A domain returns a longer result in parts, over several `DOMAIN` commands, as oXIO's status blob and profile summary. Batches go to channels in step 5, and until then are posted `DOMAIN` commands split at 64 KiB. A payload in a memfd was built and dropped: it added a second framing rule and a second way for a client to make the server read a descriptor |
 | 2 | The domain decides how the heap is allocated, under one lock | HOMI (2 MiB granules, queue memory from the same heap) | `heap_alloc` and `heap_free` callbacks of the domain, called by the base under its lock; the base's allocator is the default |
 | 3 | A domain command names a device that need not exist | HOMI | A base helper the domain calls, which answers `ENODEV`, `EPERM` and `EIO` as the base does for its own operations. No wire change |
-| 4 | Address spaces other than the IOMMU's: a GPU VA per context, HOMI's IOMMU domain per controller, and no IOMMU at all (oXIO's emulated card) | oXIO, HOMI | Done: a server holds up to 16 address spaces, its own at index 0. `upcie_server_aspace_add()` adds one, of the new kind `UPCIE_IPC_ASPACE_KIND_DEVICE` for a device's own addresses or of an IOMMU kind, and says whether the server mapped the heap into it; `upcie_server_dev_aspace()` puts a device in it. ATTACH answers with the device's address space, and passes the heap and the address-space descriptor only where they hold. `DMA_MAP` lands in the device's address space, with its IOVA policy, and overlaps are checked per address space. `upcie_server_region_enter()` takes the address space. `MAP_REPORT` applies to devices of address space 0, whose descriptor alone is passed. Decided: the mediated arrangement may run without an IOMMU, with a pin limit, when the server checks every address a request names |
+| 4 | Address spaces other than the IOMMU's: a GPU VA per context, and no IOMMU at all (oXIO's emulated card) | oXIO | Done: a server holds an address space per client besides its own at index 0, added and removed while it serves. `upcie_server_aspace_add()` adds one, of the new kind `UPCIE_IPC_ASPACE_KIND_DEVICE` for a device's own addresses or of an IOMMU kind, and says whether the server mapped the heap into it and whether an IOMMU translates the device's addresses; `upcie_server_dev_aspace()` puts a device in it, and the domain's attach puts one client's attachment in it with `upcie_server_conn_aspace()`, as a GPU context per client. ATTACH answers with the attachment's address space, and passes the heap and the address-space descriptor only where they hold. `DMA_MAP` lands there, with its IOVA policy, and the mapper is told which; overlaps are checked per address space. `upcie_server_region_enter()` takes the address space. `MAP_REPORT` applies to attachments in address space 0, whose descriptor alone is passed. A mediated client learns and names addresses in a device's own address space, and the emulated card is one. Decided: the mediated arrangement may run without an IOMMU, with a pin limit; in an address space of `UPCIE_IPC_ASPACE_KIND_NONE` the server checks every address a request names |
 | 5 | Channel entries longer than one slot (oXIO's operations run to 5704 bytes) | oXIO | Done: a request takes consecutive slots, `nslots` in `struct upcie_ipc_ring_req`, up to the channel's `sq_entry_slots_max`, which the domain sets; a request holds one credit whatever its slots |
 | 6 | Channels that complete in order (oXIO's queues run in order, and clients pipeline 128 operations) | oXIO | A `CHANNEL_CREATE` flag by which the domain promises completion in order |
 | 7 | A wake that does not wait behind a pending command | oXIO | A `SOCK_SEQPACKET` socketpair per channel, one end passed in the reply to `CHANNEL_CREATE`; wake-ups in both directions are one-byte messages on it, the `CHANNEL_WAKE` operation is gone, and the server sends and reads with `MSG_DONTWAIT` on its own end, which nothing the client does to its end can block. Done: a channel no longer uses the connection after its creation. Not an eventfd, for the reason section 11 of the specification gives: a client that reads it between the server's `poll()` and `read()` would block the server |
@@ -59,7 +59,9 @@ order of xNVMe pull requests:
 3. A upcie_ipc listener on the server base, beside the `nvme_cplane` one:
    VERSION, observers, ATTACH, BAR0 by region information, the heap, STATUS
    and MAP_REPORT, with HOMI's own mappers for iommufd, type1 and no IOMMU.
-   New cijoe tests speak upcie_ipc from Python, as `test_homi.py` does for
+   Every controller stays in address space 0, as all attach to one IOAS or
+   container, and dma-bufs are mapped per controller in `ops.dma_map` by
+   `dev_index`. New cijoe tests speak upcie_ipc from Python, as `test_homi.py` does for
    `nvme_cplane` today.
 4. The NVMe domain in the server: the controller's base, admin commands,
    queue pairs in the heap and in client memory, release with the stop
@@ -122,9 +124,9 @@ step switches all of them at once. The order:
 4. Memory as regions: registered memfds and imports become `DMA_MAP` and
    `DMA_UNMAP`, and the client drains its queues before it unmaps, since
    `DMA_UNMAP` answers `EBUSY` instead of waiting. VRAM, the heap and globals
-   are entered as domain memory, each in its context's address space of
-   `UPCIE_IPC_ASPACE_KIND_DEVICE`, and the emulated card is in one of its
-   own.
+   are entered as domain memory into the session's address space of
+   `UPCIE_IPC_ASPACE_KIND_DEVICE`, which the attach callback creates for each
+   `CONTEXT_ATTACH`, on the card and on the emulated card alike.
 5. Queues as channels: `CHANNEL_CREATE` with oXIO's payload, submission
    entries for batches, completion entries for the counter page, and the
    wake path for `NOTIFY_FD`. Needs items 5 to 8.

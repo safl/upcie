@@ -64,8 +64,9 @@ Command, reply, notice
 Address space
 : The addresses a device reaches memory at: an iommufd IOAS, a vfio type1
   container, physical memory without an IOMMU, or a device's own addresses,
-  as a GPU's virtual addresses of a context. A server holds one or more, and
-  each of its devices is in one.
+  as a GPU's virtual addresses of a context. A server holds one or more. Each
+  client's attachment to a device is in one: the device's, or one the server
+  gives that attachment alone, as a GPU context per client.
 
 Heap
 : DMA memory the server allocated and shares with its clients, as one
@@ -433,8 +434,8 @@ the IOVA there. A server ignores `UPCIE_IPC_DMA_MAP_FLAG_ANY_IOVA` under the
 other policies. A client SHOULD set it for a dma-buf, which has no address in
 the client, and which the server may map for more than one device or client.
 `dev_index` names the device the client maps the memory for, which MUST be
-one the client is attached to. The mapping is in that device's address
-space, and belongs to the client. The reply
+one the client is attached to. The mapping is in the address space of that
+attachment, and belongs to the client. The reply
 carries no descriptor.
 
 A server MUST refuse an IOVA the client chose that overlaps a mapping or the
@@ -444,9 +445,11 @@ heap, which without an IOMMU is a table of physical addresses, one per
 granule, or `UPCIE_IPC_DMA_MAP_NO_DESC` when the IOVA is all a client needs.
 The reply also gives the mapping's region handle, as section 11 describes.
 To a client in `UPCIE_IPC_ARRANGEMENT_MEDIATED` the server MUST answer
-`address` as zero and `desc_offset` as `UPCIE_IPC_DMA_MAP_NO_DESC`, since
-such a client names memory only by region, and without an IOMMU both would
-give it physical addresses.
+`desc_offset` as `UPCIE_IPC_DMA_MAP_NO_DESC`, and `address` as zero unless
+the mapping is in an address space of `UPCIE_IPC_ASPACE_KIND_DEVICE`, since
+without an IOMMU both would give it physical addresses. In a device's own
+address space the server answers the address there, as section 11
+describes.
 
 The device MUST NOT reach memory in a way the client cannot. For a descriptor
 that is not a dma-buf, a server MUST answer `EACCES` when the flags let the
@@ -545,8 +548,8 @@ that errno, and the mapping and its region stay as they were.
 ### UPCIE_IPC_OP_ATTACH
 
 The server records the client as a user of the device that `dev_index` names
-and answers with the device's address space, and the heap when that address
-space holds it. The command carries no descriptor. The reply carries up to
+and answers with the address space of the client's attachment to it, and the
+heap when that address space holds it. The command carries no descriptor. The reply carries up to
 two descriptors, in this order: the heap, when `heap_nbytes` is not zero, and
 the iommufd or type1 container of the address space, when `aspace_fd` is 1. A server SHOULD pass the address
 space's descriptor only to a client it trusts to map memory into it. In the
@@ -664,8 +667,8 @@ client reported and did not remove, since the client cannot any more. A
 server MUST refuse a report that overlaps a mapping or its heap in the same
 address space, and MUST NOT unmap a reported mapping, at a removal or at the client's release, when its
 range overlaps a mapping made after the report, so that the unmap reaches no
-other mapping the server knows of. `dev_index` names a device in the address
-space whose descriptor the server passed. Neither the command nor the reply
+other mapping the server knows of. `dev_index` names a device whose
+attachment is in the address space whose descriptor the server passed. Neither the command nor the reply
 carries a descriptor.
 
 ```{literalinclude} ../../include/upcie/upcie_ipc_msg.h
@@ -884,11 +887,15 @@ The mappings include the regions of memory of the server's own that its domain
 gave a client, as `UPCIE_IPC_MAP_KIND_DOMAIN`.
 
 Each device and each mapping names its address space in `aspace`, by its
-index among the address-space entries. An address space lists `heap_nbytes`
-and `heap_used` only when it holds the heap. The server's domain enters
-memory into an address space of `UPCIE_IPC_ASPACE_KIND_DEVICE`, as a GPU's
-addresses of a context; the server passes no descriptor of such an address
-space, so its clients neither map into it themselves nor report mappings.
+index among the address-space entries; a device's is the one its clients'
+attachments are in unless the server gives an attachment its own. An entry
+whose `kind` is zero is an index not in use, as of an address space the
+server removed after its last client went. An address space lists
+`heap_nbytes` and `heap_used` only when it holds the heap. The server's
+domain enters memory into an address space of
+`UPCIE_IPC_ASPACE_KIND_DEVICE`, as a GPU's addresses of a context; the
+server passes no descriptor of such an address space, so its clients neither
+map into it themselves nor report mappings.
 
 ```{literalinclude} ../../include/upcie/upcie_ipc_msg.h
 :language: c
@@ -1009,7 +1016,9 @@ the client was given a function of its own, such as an SR-IOV virtual
 function, in an address space of its own.
 
 Under `UPCIE_IPC_ARRANGEMENT_MEDIATED` the client reaches the device only
-through channels and `UPCIE_IPC_OP_DOMAIN`, and names memory only by region.
+through channels and `UPCIE_IPC_OP_DOMAIN`, and names memory by region, and,
+in an address space of `UPCIE_IPC_ASPACE_KIND_DEVICE`, by its addresses
+there.
 The server MUST answer `UPCIE_IPC_OP_DEVICE_GET_REGION_INFO`,
 `UPCIE_IPC_OP_DEVICE_RESET` and `UPCIE_IPC_OP_STATUS` from such a client with
 `EPERM`, answers `UPCIE_IPC_OP_HEAP_ALLOC`, `UPCIE_IPC_OP_HEAP_FREE` and
@@ -1018,23 +1027,34 @@ space nor the heap, which every client of the device shares. The server
 chooses the IOVAs of its mappings, and answers with
 `UPCIE_IPC_IOVA_POLICY_ALLOC`. A server MUST limit what such a client pins.
 
-A server without an IOMMU MAY give this arrangement. The device then reaches
-all of physical memory, and the server hands it the physical addresses of
-the client's pinned pages, so the server MUST check every address a request
-names against the client's regions before the device sees it, and MUST NOT
-let a client name an address of its own. The client keeps the memfd it
-mapped and can remove pages from it, as by punching a hole, and the kernel
-can move a page that is only locked, while the device keeps the page's
-address. A server without an IOMMU that gives the device the physical
-addresses of a client's pages therefore MUST hold a long-term pin on every
-page it gives the device, as `pin_user_pages()` with `FOLL_LONGTERM` does,
-from `UPCIE_IPC_OP_DMA_MAP` until the device no longer reaches the page, and
-MUST answer `UPCIE_IPC_OP_DMA_MAP` of a memfd from such a client with
-`EOPNOTSUPP` when it cannot. A device emulated in software, which reaches the
-memory through the server's own mapping, is given no physical address, and
-the server serves such a client's memfd. The reply to `UPCIE_IPC_OP_ATTACH`
-gives `UPCIE_IPC_ASPACE_KIND_NONE` in `aspace_kind`, so that a client can
-tell.
+A device with addresses of its own, as a GPU with a context per client or a
+device emulated in software, translates them itself, and is in an address
+space of `UPCIE_IPC_ASPACE_KIND_DEVICE`. A mediated client MAY learn and name
+addresses of that address space, as a GPU kernel computes them, since the
+device's translation confines it to what the server mapped there. A server
+that gives a mediated client's attachment such an address space MUST map into
+it only that client's regions and the memory its domain entered for that
+client.
+
+A server MAY give this arrangement in an address space of
+`UPCIE_IPC_ASPACE_KIND_NONE`, of a device that reaches all of physical memory
+with no translation of its own and no IOMMU. The server then hands the device
+the physical addresses of the client's pinned pages, so it MUST check every
+address a request names against the client's regions before the device sees
+it, and MUST NOT let a client name an address of its own.
+
+The client keeps the memfd it mapped and can remove pages from it, as by
+punching a hole, and the kernel can move a page that is only locked, while
+the device keeps the page's address. A server that gives the device the
+physical addresses of a client's pages, in an address space of
+`UPCIE_IPC_ASPACE_KIND_NONE` or in one of `UPCIE_IPC_ASPACE_KIND_DEVICE` on a
+host without an IOMMU in front of the device, therefore MUST hold a long-term
+pin on every page it gives the device, as `pin_user_pages()` with
+`FOLL_LONGTERM` does, from `UPCIE_IPC_OP_DMA_MAP` until the device no longer
+reaches the page, and MUST answer `UPCIE_IPC_OP_DMA_MAP` of a memfd from such
+a client with `EOPNOTSUPP` when it cannot. A device emulated in software
+reaches the memory through the server's own mapping, so it is given no
+physical address and needs no such pin.
 
 ### Rings
 

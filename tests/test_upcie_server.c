@@ -162,7 +162,7 @@ test_attach(void *UPCIE_UNUSED(arg), struct upcie_server_conn *UPCIE_UNUSED(conn
 
 static int
 test_dma_map(void *UPCIE_UNUSED(arg), int UPCIE_UNUSED(fd),
-	     const struct upcie_ipc_dma_map *UPCIE_UNUSED(cmd),
+	     const struct upcie_ipc_dma_map *UPCIE_UNUSED(cmd), uint8_t UPCIE_UNUSED(aspace),
 	     enum upcie_ipc_iova_policy UPCIE_UNUSED(policy), uint64_t *UPCIE_UNUSED(iova),
 	     uint64_t *desc_offset, uint64_t *cookie)
 {
