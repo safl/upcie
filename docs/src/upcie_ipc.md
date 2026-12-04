@@ -113,6 +113,12 @@ Messages travel on a unix socket of type `SOCK_SEQPACKET`, one message per
 packet. A message and the descriptors it carries, passed as `SCM_RIGHTS`,
 arrive together or not at all.
 
+A client in the server's own process speaks the protocol as any other, on one
+end of a socket pair whose other end the server serves. The server admits it
+by its credentials and releases what it holds when it closes, as for a
+client in another process. A process that has no thread for the server steps
+the server while its client waits for a reply.
+
 A receiver MUST receive with `MSG_CMSG_CLOEXEC`, so that no descriptor
 reaches a child process before the receiver has taken it. A receiver MUST
 treat a message whose data or descriptors were cut (`MSG_TRUNC`,

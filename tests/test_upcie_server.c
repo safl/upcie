@@ -2030,6 +2030,119 @@ test_refusal_and_reclaim_under_the_lock(void)
 	return 0;
 }
 
+struct local {
+	struct upcie_server srv;
+	struct upcie_server_conn *owed; ///< The connection local_handle() deferred
+	pthread_t thread;
+	uint32_t releases;
+};
+
+static struct local g_local;
+
+struct local_msg {
+	struct upcie_ipc_hdr hdr;
+	uint8_t payload[8];
+};
+
+static void *
+local_answer(void *arg)
+{
+	struct local *l = arg;
+
+	usleep(20000);
+	upcie_server_done(&l->srv, l->owed, 0);
+
+	return NULL;
+}
+
+/** Echo a domain command, or answer it from another thread when it says 'D' */
+static int
+local_handle(void *arg, struct upcie_server_conn *conn, struct upcie_ipc_hdr *msg,
+	     size_t UPCIE_UNUSED(buf_nbytes), int *UPCIE_UNUSED(fds), uint32_t UPCIE_UNUSED(nfds),
+	     int *UPCIE_UNUSED(reply_fds), uint32_t *UPCIE_UNUSED(reply_nfds))
+{
+	struct local *l = arg;
+
+	if ((msg->nbytes > sizeof(*msg)) && (((uint8_t *)msg)[sizeof(*msg)] == 'D')) {
+		l->owed = conn;
+		return pthread_create(&l->thread, NULL, local_answer, l) ? -EAGAIN : -EINPROGRESS;
+	}
+
+	return (int)msg->nbytes;
+}
+
+static int
+local_release(void *arg, struct upcie_server_conn *UPCIE_UNUSED(conn))
+{
+	((struct local *)arg)->releases += 1;
+
+	return 0;
+}
+
+/**
+ * A client in the server's own process speaks the protocol on one thread: its
+ * requests step the server, an answer from another thread wakes it, and its
+ * close releases it
+ */
+static int
+test_a_client_in_the_servers_process(void)
+{
+	struct local *l = &g_local;
+	struct upcie_ipc_conn conn;
+	struct upcie_ipc_attach attach;
+	struct local_msg msg;
+	int heap_fd = -1, aspace_fd = -1, err, ret = -1;
+
+	if (upcie_server_init(&l->srv)) {
+		return -1;
+	}
+	l->srv.ndevs = 1;
+	l->srv.domain = (struct upcie_server_domain){
+		.name = "local 1", .arg = l, .handle = local_handle, .release = local_release};
+
+	err = upcie_server_connect_local(&l->srv, &conn, 0);
+	if (err || strcmp(conn.domain_name, "local 1")) {
+		printf("# FAILED: upcie_server_connect_local(); err(%d)\n", err);
+		goto out;
+	}
+	err = upcie_ipc_conn_attach(&conn, 0, &attach, &heap_fd, &aspace_fd);
+	if (err || (attach.arrangement != UPCIE_IPC_ARRANGEMENT_DELEGATED)) {
+		printf("# FAILED: attach in the process; err(%d)\n", err);
+		goto close;
+	}
+	msg = (struct local_msg){.hdr = {.op = UPCIE_IPC_OP_DOMAIN, .nbytes = sizeof(msg)},
+			    .payload = "echo"};
+	err = upcie_ipc_conn_request(&conn, &msg.hdr, sizeof(msg), NULL, 0, NULL, NULL);
+	if (err || (msg.hdr.nbytes != sizeof(msg)) || memcmp(msg.payload, "echo", 4)) {
+		printf("# FAILED: a domain command in the process; err(%d)\n", err);
+		goto close;
+	}
+	msg = (struct local_msg){.hdr = {.op = UPCIE_IPC_OP_DOMAIN, .nbytes = sizeof(msg)},
+			    .payload = "D"};
+	err = upcie_ipc_conn_request(&conn, &msg.hdr, sizeof(msg), NULL, 0, NULL, NULL);
+	pthread_join(l->thread, NULL);
+	if (err) {
+		printf("# FAILED: an answer from another thread; err(%d)\n", err);
+		goto close;
+	}
+	ret = 0;
+close:
+	upcie_ipc_conn_close(&conn);
+	// The process steps the server for the close, as for any client
+	for (int i = 0; i < UPCIE_SERVER_CONNS_MAX; ++i) {
+		if (l->srv.conns[i].sock >= 0) {
+			upcie_server_step(&l->srv, l->srv.conns[i].sock, POLLHUP);
+		}
+	}
+	if (!ret && (l->releases != 1)) {
+		printf("# FAILED: the close released %u clients\n", l->releases);
+		ret = -1;
+	}
+out:
+	upcie_server_term(&l->srv);
+	return ret;
+}
+
 /**
  * A domain checks the device its command names as the base checks its own
  */
@@ -3039,6 +3152,7 @@ main(void)
 		{"send_refuses_an_oversized_reply", test_send_refuses_an_oversized_reply},
 		{"failed_version_closes", test_failed_version_closes},
 		{"the_server_sets_the_region_limit", test_the_server_sets_the_region_limit},
+		{"a_client_in_the_servers_process", test_a_client_in_the_servers_process},
 		{"refusal_and_reclaim_under_the_lock", test_refusal_and_reclaim_under_the_lock},
 		{"the_domain_allocates_the_heap", test_the_domain_allocates_the_heap},
 		{"a_domain_checks_the_device_as_the_base_does",
