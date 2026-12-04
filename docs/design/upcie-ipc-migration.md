@@ -1,4 +1,4 @@
-# Moving HOMI and oXIO to upcie_ipc
+# Moving HOMI and oXIO to the uPCIe device server protocol
 
 This plan is kept out of `docs/src`, as `device-servers.md` is. It takes the
 protocol on `wip` at 042fc35 as its base, and the inventories the xNVMe and
@@ -132,7 +132,9 @@ step switches all of them at once. The order:
 
 ## 4. Decisions taken
 
-The NVMe domain is "nvme", with its header in uPCIe (item 12). The mediated
+The protocol is named the uPCIe device server protocol; its C definitions
+keep the prefix `upcie_ipc`. The NVMe domain is "nvme", with its header in
+uPCIe (item 12). The mediated
 arrangement may run without an IOMMU (item 4). The channel items 5 to 8 go
 into 0.1. The first version is 0.1; 1.0 is kept for when the protocol is
 stable.
