@@ -5,12 +5,12 @@
  * The NVMe domain of nvme_ipc_msg.h on the server base of upcie_server.h
  *
  * The application opens each controller on the server's heap, with the
- * dmamem admin queue, and hands it over with nvme_server_ctrlr_add(); the
- * controller's device index is the order of the calls. nvme_server_init()
- * sets the server's domain; the application then sets region_info, which
- * depends on how it opened the controllers. The domain serves the commands of
- * nvme_ipc_msg.h, deletes a client's queue pairs at its release, stops a
- * controller whose delete failed, and after a reset sends
+ * dmamem admin queue, and hands it over with nvme_server_ctrlr_add(), which
+ * adds its device to the server; the controller's device index is the order
+ * of the calls. nvme_server_init() sets the server's domain, and the base
+ * answers region information from the controller's device. The domain serves
+ * the commands of nvme_ipc_msg.h, deletes a client's queue pairs at its
+ * release, stops a controller whose delete failed, and after a reset sends
  * NVME_IPC_OP_CTRLR_RESET to each client of the controller.
  *
  * Every callback runs under the base's lock, and admin commands are
@@ -584,10 +584,12 @@ nvme_server_init(struct nvme_server *ns, struct upcie_server *srv, struct dmamem
 
 /**
  * Serve a controller, opened on the server's heap and sent
- * nvme_controller_set_nqueues(), as the next device index
+ * nvme_controller_set_nqueues(), as the next device index, its device added
+ * with upcie_server_dev_add()
  *
- * @return The controller's device index, or -ENOSPC when the server serves
- *         as many as it can, -ENOMEM
+ * @return The controller's device index; -EINVAL when the server has devices
+ *         that are not the domain's controllers; -ENOSPC when it serves as
+ *         many as it can; otherwise as upcie_server_dev_add(), or -ENOMEM
  */
 static inline int
 nvme_server_ctrlr_add(struct nvme_server *ns, struct nvme_controller *ctrlr)
@@ -598,11 +600,20 @@ nvme_server_ctrlr_add(struct nvme_server *ns, struct nvme_controller *ctrlr)
 	if (ns->nctrlrs >= UPCIE_SERVER_DEVS_MAX) {
 		return -ENOSPC;
 	}
+	if (ns->srv->ndevs != ns->nctrlrs) {
+		return -EINVAL;
+	}
 	c = &ns->ctrlrs[ns->nctrlrs];
 	memset(c, 0, sizeof(*c));
 	c->ctrlr = ctrlr;
 	err = nvme_server_qpairs_grow(c);
 	if (err) {
+		return err;
+	}
+	err = upcie_server_dev_add(ns->srv, &ctrlr->dev);
+	if (err < 0) {
+		free(c->qpairs);
+		c->qpairs = NULL;
 		return err;
 	}
 	ns->nctrlrs += 1;
