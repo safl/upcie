@@ -511,11 +511,14 @@ Its own statuses:
 
 * `EOPNOTSUPP`: the server maps no passed memory.
 * `EPERM`: the client is not attached to the device `dev_index` names.
-* `EINVAL`: its `argsz` is smaller than its payload, it carries other than
-  one descriptor, its size is zero, or the IOVA the client chose wraps
-  around.
+* `EINVAL`: its `argsz` is smaller than its payload or larger than the
+  command after the header, it carries other than one descriptor, its size is
+  zero, its flags hold an undefined bit or neither
+  `UPCIE_IPC_DMA_MAP_FLAG_READ` nor `UPCIE_IPC_DMA_MAP_FLAG_WRITE`, its
+  `page_size` is neither zero nor a power of two, or the IOVA the client chose
+  wraps around or lies where the address space allows no mapping, as in a
+  reserved range.
 * `EEXIST`: the range overlaps a mapping or the heap.
-* `ERANGE`: the address space does not allow the IOVA.
 * `EACCES`: the descriptor does not allow the access the flags give the
   device, or the server requires `F_SEAL_SHRINK` and the memory is not sealed
   with it.

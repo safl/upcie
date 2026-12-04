@@ -379,7 +379,7 @@ struct upcie_ipc_dma_map {
 	uint64_t size;
 	/** Reply: its description in the heap, or UPCIE_IPC_DMA_MAP_NO_DESC */
 	uint64_t desc_offset;
-	/** Command: granule, which a dma-buf does not say */
+	/** Command: the granule, a power of two, which a dma-buf does not say; zero for none */
 	uint32_t page_size;
 	/** Reserved, zero */
 	uint32_t _rsvd;
