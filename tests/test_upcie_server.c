@@ -593,12 +593,12 @@ test_heap_memory_belongs_to_its_client(void)
 		return -1;
 	}
 
-	err = upcie_ipc_conn_heap_alloc(&a, 4096, 0, &offset);
+	err = upcie_ipc_conn_heap_alloc(&a, 4096, 0, &offset, NULL);
 	if (err || !offset) {
 		printf("# FAILED: heap alloc; err(%d) offset(%" PRIu64 ")\n", err, offset);
 		return -1;
 	}
-	err = upcie_ipc_conn_heap_alloc(&b, 4096, 0, &other);
+	err = upcie_ipc_conn_heap_alloc(&b, 4096, 0, &other, NULL);
 	if (err || (other == offset)) {
 		printf("# FAILED: a second allocation; err(%d) offset(%" PRIu64 ")\n", err, other);
 		return -1;
@@ -733,6 +733,7 @@ test_dma_maps_go_with_their_client(void)
 	struct upcie_ipc_status_client *client;
 	struct upcie_ipc_conn a, b;
 	struct counts before;
+	uint64_t region;
 	int err, memfd;
 
 	if (conn_open(&a) || conn_open(&b)) {
@@ -748,17 +749,18 @@ test_dma_maps_go_with_their_client(void)
 	before = *status_counts(status);
 
 	err = upcie_ipc_conn_dma_map(&a, &map, memfd);
-	if (err) {
+	if (err || !map.region) {
 		printf("# FAILED: dma map; err(%d)\n", err);
 		return -1;
 	}
+	region = map.region;
 	map.address = 0x40100000;
 	err = upcie_ipc_conn_dma_map(&b, &map, memfd);
 	if (err != -EEXIST) {
 		printf("# FAILED: an overlapping dma map of another client; err(%d)\n", err);
 		return -1;
 	}
-	err = upcie_ipc_conn_dma_unmap(&b, 0x40000000, 0x200000);
+	err = upcie_ipc_conn_dma_unmap(&b, region);
 	if (err != -ENOENT) {
 		printf("# FAILED: unmap of another client's mapping; err(%d)\n", err);
 		return -1;
@@ -811,18 +813,41 @@ test_dma_maps_go_with_their_client(void)
 	return 0;
 }
 
+/**
+ * A reported mapping has no region handle, so DMA_UNMAP cannot name it; the
+ * client reports its removal, and the server unmaps it
+ */
 static int
-test_reported_mappings_are_not_unmapped(void)
+test_reported_mappings_are_removed_by_report(void)
 {
+	static uint8_t buf[SERVER_MSG_NBYTES_MAX];
 	struct upcie_ipc_map_report rep = {
 		.kind = UPCIE_IPC_MAP_KIND_HOST,
 		.iova = 0x80000000,
 		.nbytes = 0x1000,
 	};
+	struct upcie_ipc_dma_map map = {
+		.flags = UPCIE_IPC_DMA_MAP_FLAG_READ,
+		.address = 0x90000000,
+		.size = 0x1000,
+		.page_size = 4096,
+	};
+	struct upcie_ipc_status *status;
 	struct upcie_ipc_conn conn;
-	int err;
+	struct counts before;
+	int err, memfd;
 
 	if (conn_open(&conn)) {
+		return -1;
+	}
+	// The report then takes the slot of a mapping, whose handle names the
+	// slot's current generation
+	memfd = memfd_create("upcie-test-dma", MFD_CLOEXEC);
+	assert((memfd >= 0) && !ftruncate(memfd, 0x1000));
+	err = upcie_ipc_conn_dma_map(&conn, &map, memfd);
+	close(memfd);
+	if (err || upcie_ipc_conn_dma_unmap(&conn, map.region)) {
+		printf("# FAILED: dma map and unmap; err(%d)\n", err);
 		return -1;
 	}
 	err = upcie_ipc_conn_map_report(&conn, &rep);
@@ -830,20 +855,50 @@ test_reported_mappings_are_not_unmapped(void)
 		printf("# FAILED: map report; err(%d)\n", err);
 		return -1;
 	}
-	err = upcie_ipc_conn_dma_unmap(&conn, rep.iova, rep.nbytes);
+	err = upcie_ipc_conn_dma_unmap(&conn, map.region);
 	if (err != -ENOENT) {
 		printf("# FAILED: DMA_UNMAP of a reported mapping; err(%d)\n", err);
 		return -1;
 	}
+	status = conn_status(&conn, buf, sizeof(buf));
+	if (!status) {
+		return -1;
+	}
+	before = *status_counts(status);
 	rep.removed = 1;
 	err = upcie_ipc_conn_map_report(&conn, &rep);
 	if (err) {
 		printf("# FAILED: report of the removal; err(%d)\n", err);
 		return -1;
 	}
+	status = conn_status(&conn, buf, sizeof(buf));
+	if (!status || (status_counts(status)->unmaps != before.unmaps + 1)) {
+		printf("# FAILED: the server did not unmap the removed mapping\n");
+		return -1;
+	}
 	err = upcie_ipc_conn_map_report(&conn, &rep);
 	if (err != -ENOENT) {
 		printf("# FAILED: report of a removal twice; err(%d)\n", err);
+		return -1;
+	}
+	// A removal names only a reported mapping, not one of the same kind
+	// that the server made
+	map.flags |= UPCIE_IPC_DMA_MAP_FLAG_DMABUF;
+	memfd = memfd_create("upcie-test-dma", MFD_CLOEXEC);
+	assert((memfd >= 0) && !ftruncate(memfd, 0x1000));
+	err = upcie_ipc_conn_dma_map(&conn, &map, memfd);
+	close(memfd);
+	if (err) {
+		printf("# FAILED: dma map of a dma-buf; err(%d)\n", err);
+		return -1;
+	}
+	rep.kind = UPCIE_IPC_MAP_KIND_DMABUF;
+	rep.iova = map.address;
+	err = upcie_ipc_conn_map_report(&conn, &rep);
+	if ((err != -ENOENT) || upcie_ipc_conn_dma_unmap(&conn, map.region)) {
+		printf("# FAILED: report of the removal of a mapping the server made; "
+		       "err(%d)\n",
+		       err);
 		return -1;
 	}
 	upcie_ipc_conn_close(&conn);
@@ -1155,12 +1210,12 @@ test_heap_alignment_must_be_a_power_of_two(void)
 	if (conn_open(&a)) {
 		return -1;
 	}
-	err = upcie_ipc_conn_heap_alloc(&a, 8192, 3, &offset);
+	err = upcie_ipc_conn_heap_alloc(&a, 8192, 3, &offset, NULL);
 	if (err != -EINVAL) {
 		printf("# FAILED: alignment 3; err(%d) offset(%" PRIu64 ")\n", err, offset);
 		return -1;
 	}
-	err = upcie_ipc_conn_heap_alloc(&a, 8192, UINT64_MAX, &offset);
+	err = upcie_ipc_conn_heap_alloc(&a, 8192, UINT64_MAX, &offset, NULL);
 	if (err != -EINVAL) {
 		printf("# FAILED: alignment UINT64_MAX; err(%d) offset(%" PRIu64 ")\n", err,
 		       offset);
@@ -1172,24 +1227,105 @@ test_heap_alignment_must_be_a_power_of_two(void)
 }
 
 /**
- * The server does not verify what a client reports, so it does not refuse
- * another client's DMA_MAP for it
+ * A client trusted with the address space reports what it maps there. The
+ * server unmaps a reported mapping when the client goes, so a report must not
+ * overlap another mapping, nor a mapping a report
  */
 static int
-test_reported_mappings_do_not_block_dma_map(void)
+test_reported_mappings_go_with_their_client(void)
 {
+	static uint8_t buf[SERVER_MSG_NBYTES_MAX];
 	struct upcie_ipc_map_report rep = {
 		.kind = UPCIE_IPC_MAP_KIND_HOST,
-		.iova = 0,
-		.nbytes = UINT64_MAX,
+		.iova = 0x100000,
+		.nbytes = 0x200000,
 	};
 	struct upcie_ipc_dma_map map = {
 		.flags = UPCIE_IPC_DMA_MAP_FLAG_READ | UPCIE_IPC_DMA_MAP_FLAG_WRITE,
-		.address = 0x100000,
+		.address = 0x200000,
 		.size = 0x200000,
 		.page_size = 4096,
 	};
+	struct upcie_ipc_status *status;
 	struct upcie_ipc_conn a, b;
+	struct counts before;
+	int err, memfd;
+
+	if (conn_open(&a) || conn_open(&b)) {
+		return -1;
+	}
+	status = conn_status(&b, buf, sizeof(buf));
+	if (!status) {
+		return -1;
+	}
+	before = *status_counts(status);
+	err = upcie_ipc_conn_map_report(&a, &rep);
+	if (err) {
+		printf("# FAILED: map report; err(%d)\n", err);
+		return -1;
+	}
+	memfd = memfd_create("upcie-test-dma", MFD_CLOEXEC);
+	assert((memfd >= 0) && !ftruncate(memfd, 0x200000));
+	err = upcie_ipc_conn_dma_map(&b, &map, memfd);
+	if (err != -EEXIST) {
+		printf("# FAILED: DMA_MAP over a reported mapping; err(%d)\n", err);
+		return -1;
+	}
+	map.address = 0x400000;
+	err = upcie_ipc_conn_dma_map(&b, &map, memfd);
+	close(memfd);
+	if (err) {
+		printf("# FAILED: DMA_MAP beside a reported mapping; err(%d)\n", err);
+		return -1;
+	}
+	rep.iova = 0x500000;
+	err = upcie_ipc_conn_map_report(&a, &rep);
+	if (err != -EEXIST) {
+		printf("# FAILED: a report over a mapping; err(%d)\n", err);
+		return -1;
+	}
+	rep.iova = 0x1000;
+	rep.nbytes = UINT64_MAX;
+	err = upcie_ipc_conn_map_report(&a, &rep);
+	if (err != -EINVAL) {
+		printf("# FAILED: report of a range that wraps; err(%d)\n", err);
+		return -1;
+	}
+	upcie_ipc_conn_close(&a);
+
+	status = conn_status_clients(&b, buf, sizeof(buf), 1);
+	if (!status || (status_counts(status)->unmaps != before.unmaps + 1)) {
+		printf("# FAILED: the reported mapping was not unmapped at release\n");
+		return -1;
+	}
+	upcie_ipc_conn_close(&b);
+
+	return 0;
+}
+
+/**
+ * A report whose range was given to a later mapping, as when the client
+ * unmapped it and went before reporting the removal, is not unmapped at the
+ * client's release, since the unmap would remove the later mapping
+ */
+static int
+test_a_stale_report_unmaps_no_later_mapping(void)
+{
+	static uint8_t buf[SERVER_MSG_NBYTES_MAX];
+	struct upcie_ipc_map_report rep = {
+		.kind = UPCIE_IPC_MAP_KIND_HOST,
+		.iova = 0x100000,
+		.nbytes = 0x200000,
+	};
+	struct upcie_ipc_dma_map map = {
+		.flags = UPCIE_IPC_DMA_MAP_FLAG_READ | UPCIE_IPC_DMA_MAP_FLAG_ANY_IOVA,
+		.address = 0x180000,
+		.size = 0x1000,
+		.page_size = 4096,
+	};
+	struct upcie_ipc_status *status;
+	struct upcie_ipc_conn a, b;
+	struct counts before;
 	int err, memfd;
 
 	if (conn_open(&a) || conn_open(&b)) {
@@ -1197,25 +1333,80 @@ test_reported_mappings_do_not_block_dma_map(void)
 	}
 	err = upcie_ipc_conn_map_report(&a, &rep);
 	if (err) {
-		printf("# FAILED: report of all IOVAs; err(%d)\n", err);
+		printf("# FAILED: map report; err(%d)\n", err);
+		return -1;
+	}
+	// The test's mapper gives the IOVA the client named
+	memfd = memfd_create("upcie-test-dma", MFD_CLOEXEC);
+	assert((memfd >= 0) && !ftruncate(memfd, 0x1000));
+	err = upcie_ipc_conn_dma_map(&b, &map, memfd);
+	close(memfd);
+	if (err || (map.address != 0x180000)) {
+		printf("# FAILED: a mapping the server placed; err(%d)\n", err);
+		return -1;
+	}
+	status = conn_status(&b, buf, sizeof(buf));
+	if (!status) {
+		return -1;
+	}
+	before = *status_counts(status);
+	upcie_ipc_conn_close(&a);
+	status = conn_status_clients(&b, buf, sizeof(buf), 1);
+	if (!status || (status_counts(status)->unmaps != before.unmaps)) {
+		printf("# FAILED: the release unmapped a stale report\n");
+		return -1;
+	}
+	err = upcie_ipc_conn_dma_unmap(&b, map.region);
+	if (err) {
+		printf("# FAILED: unmap of the later mapping; err(%d)\n", err);
+		return -1;
+	}
+	upcie_ipc_conn_close(&b);
+
+	return 0;
+}
+
+/**
+ * DMA_MAP is about a device, and reads the address only under a policy where
+ * the client chooses it
+ */
+static int
+test_dma_map_reads_what_its_policy_needs(void)
+{
+	struct upcie_ipc_dma_map map = {
+		.flags = UPCIE_IPC_DMA_MAP_FLAG_READ,
+		.address = 0xfffffffffffff7ffULL,
+		.size = 0x1000,
+		.page_size = 4096,
+	};
+	struct upcie_ipc_conn conn;
+	int err, memfd;
+
+	if (conn_open(&conn)) {
 		return -1;
 	}
 	memfd = memfd_create("upcie-test-dma", MFD_CLOEXEC);
-	assert((memfd >= 0) && !ftruncate(memfd, 0x200000));
-	err = upcie_ipc_conn_dma_map(&b, &map, memfd);
-	close(memfd);
-	if (err) {
-		printf("# FAILED: DMA_MAP beside a reported mapping; err(%d)\n", err);
-		return -1;
-	}
-	rep.iova = 0x1000;
-	err = upcie_ipc_conn_map_report(&a, &rep);
+	assert((memfd >= 0) && !ftruncate(memfd, 0x1000));
+	err = upcie_ipc_conn_dma_map(&conn, &map, memfd);
 	if (err != -EINVAL) {
-		printf("# FAILED: report of a range that wraps; err(%d)\n", err);
+		printf("# FAILED: an IOVA that wraps; err(%d)\n", err);
 		return -1;
 	}
-	upcie_ipc_conn_close(&a);
-	upcie_ipc_conn_close(&b);
+	map.flags |= UPCIE_IPC_DMA_MAP_FLAG_ANY_IOVA;
+	map.hdr.dev_index = 1;
+	err = upcie_ipc_conn_dma_map(&conn, &map, memfd);
+	if (err != -ENODEV) {
+		printf("# FAILED: a device the server does not have; err(%d)\n", err);
+		return -1;
+	}
+	map.hdr.dev_index = 0;
+	err = upcie_ipc_conn_dma_map(&conn, &map, memfd);
+	close(memfd);
+	if (err || upcie_ipc_conn_dma_unmap(&conn, map.region)) {
+		printf("# FAILED: an address the server does not read; err(%d)\n", err);
+		return -1;
+	}
+	upcie_ipc_conn_close(&conn);
 
 	return 0;
 }
@@ -2146,7 +2337,9 @@ main(void)
 		{"posting_reads_notices_meanwhile", test_posting_reads_notices_meanwhile},
 		{"reset_waits_for_the_only_user", test_reset_waits_for_the_only_user},
 		{"dma_maps_go_with_their_client", test_dma_maps_go_with_their_client},
-		{"reported_mappings_are_not_unmapped", test_reported_mappings_are_not_unmapped},
+		{"reported_mappings_are_removed_by_report", test_reported_mappings_are_removed_by_report},
+		{"a_stale_report_unmaps_no_later_mapping", test_a_stale_report_unmaps_no_later_mapping},
+		{"dma_map_reads_what_its_policy_needs", test_dma_map_reads_what_its_policy_needs},
 		{"observer_reads_only", test_observer_reads_only},
 		{"deferred_answer_does_not_stall_others",
 		 test_deferred_answer_does_not_stall_others},
@@ -2154,8 +2347,8 @@ main(void)
 		{"answer_from_a_callback_is_refused", test_answer_from_a_callback_is_refused},
 		{"heap_alignment_must_be_a_power_of_two",
 		 test_heap_alignment_must_be_a_power_of_two},
-		{"reported_mappings_do_not_block_dma_map",
-		 test_reported_mappings_do_not_block_dma_map},
+		{"reported_mappings_go_with_their_client",
+		 test_reported_mappings_go_with_their_client},
 		{"send_refuses_an_oversized_reply", test_send_refuses_an_oversized_reply},
 		{"failed_version_closes", test_failed_version_closes},
 		{"short_commands_are_refused", test_short_commands_are_refused},

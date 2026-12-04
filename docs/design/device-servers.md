@@ -383,7 +383,8 @@ IOMMU's address space and serves several clients, so `upcie_ipc.h` adds:
   server's heap, and a description of each mapping in the heap, which
   without an IOMMU is a table of physical addresses;
 * `UPCIE_IPC_OP_MAP_REPORT`, by which a client reports a mapping it made
-  through a passed iommufd, which the server cannot see;
+  through a passed iommufd, which the server cannot see, and by which the
+  server unmaps it when the client is done;
 * `UPCIE_IPC_OP_STATUS` and observers, of section 4;
 * `UPCIE_IPC_OP_DOMAIN`, of the next section;
 * notices, commands from the server with no reply wanted, which a client
@@ -472,7 +473,15 @@ sets `UPCIE_IPC_STATUS_FLAG_MAPS_CUT`.
 `release` runs before the base unmaps the memory of a client that
 disconnected or died and frees its heap allocations, since a queue has to be
 deleted before the memory under it is unmapped.
-`xnvme_be_upcie_cplane_serve_conn_release()` keeps this order today.
+`xnvme_be_upcie_cplane_serve_conn_release()` keeps this order today. Every
+mapping and heap allocation is a region with a handle, with or without an
+IOMMU, and a queue names its memory by handle. The domain holds the region
+under a queue with `upcie_server_region_get()` until the queue is deleted, so
+an unmap of it returns `EBUSY`, and a hold that `release` keeps, as when a
+delete fails, keeps the client's mappings in place. A domain that allocates
+memory of its own for a client, as a GPU server allocates device memory,
+enters it with `upcie_server_region_enter()`, and the client's requests name
+it like any other region.
 HOMI runs its queue and admin operations, registration and the release of a
 client on the controller's thread (`cplane_serve_admin_main()`), which owns
 the admin queue. So `handle`, `region_info`, `reset` and `release` may return

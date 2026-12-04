@@ -73,8 +73,8 @@ Channel
   describes.
 
 Region
-: A mapping a client made with `UPCIE_IPC_OP_DMA_MAP`, as a channel's
-  requests name it.
+: Memory of a client's that the server names by a handle, as section 11
+  describes.
 
 All integers are in the host's byte order, since both ends run on one host.
 Offsets and sizes are in bytes.
@@ -373,19 +373,21 @@ Its own statuses:
 
 The command carries one descriptor: a memfd, or a dma-buf with
 `UPCIE_IPC_DMA_MAP_FLAG_DMABUF`. Under `UPCIE_IPC_IOVA_POLICY_VA` the client
-gives the IOVA in `address`; under the other policies the server chooses it
-and returns it there. The mapping belongs to the client. The reply carries no
-descriptor.
+gives the IOVA in `address`, unless it sets `UPCIE_IPC_DMA_MAP_FLAG_ANY_IOVA`,
+as for a dma-buf that has no address in the client; otherwise the server
+chooses the IOVA, does not read `address`, and returns the IOVA there.
+`dev_index` names the device the client maps the memory for, which need not
+be one the client is attached to. The mapping belongs to the client. The
+reply carries no descriptor.
 
-A server MUST refuse a range that overlaps a mapping, and one the address
-space does not allow. A client that chooses IOVAs learns the allowed ranges
-only from that refusal. The reply names the mapping's description in the
+A server MUST refuse an IOVA the client chose that overlaps a mapping, and one
+the address space does not allow. A client that chooses IOVAs learns the
+allowed ranges only from that refusal. A server MAY back the mappings of two
+clients that pass the same memory with one mapping in the address space, and
+give both the same IOVA. The reply names the mapping's description in the
 heap, which without an IOMMU is a table of physical addresses, one per
 granule, or `UPCIE_IPC_DMA_MAP_NO_DESC` when the IOVA is all a client needs.
-The reply also gives the mapping's region handle, by which the requests of a
-channel name it, as section 11 describes, or zero when the address space has
-no IOMMU or the mapping has a description, since the mapping is then not
-contiguous in the address space.
+The reply also gives the mapping's region handle, as section 11 describes.
 
 The device MUST NOT reach memory in a way the client cannot. For a descriptor
 that is not a dma-buf, a server MUST answer `EACCES` when the flags let the
@@ -428,10 +430,10 @@ before closing it.
 
 Its own statuses:
 
-* `EOPNOTSUPP`: the address space cannot map passed memory, as without an
-  IOMMU.
+* `EOPNOTSUPP`: the server maps no passed memory.
 * `EINVAL`: its `argsz` is smaller than its payload, it carries other than
-  one descriptor, its size is zero, or its range wraps around.
+  one descriptor, its size is zero, or the IOVA the client chose wraps
+  around.
 * `EEXIST`: the range overlaps a mapping.
 * `ERANGE`: the address space does not allow the IOVA.
 * `EACCES`: the descriptor does not allow the access the flags give the
@@ -442,10 +444,10 @@ Its own statuses:
 
 ### UPCIE_IPC_OP_DMA_UNMAP
 
-`address` and `size` MUST be those of one mapping the client made with
-`UPCIE_IPC_OP_DMA_MAP`. A server MUST NOT remove part of a mapping, nor a
-mapping the client reported. Neither the command nor the reply carries a
-descriptor.
+`region` MUST be the handle of a mapping the client made with
+`UPCIE_IPC_OP_DMA_MAP`. A server MUST NOT remove a region it gave for a heap
+allocation or for memory of its own, nor a mapping the client reported.
+Neither the command nor the reply carries a descriptor.
 
 ```{literalinclude} ../../include/upcie/upcie_ipc_msg.h
 :language: c
@@ -456,10 +458,13 @@ descriptor.
 Its own statuses:
 
 * `EINVAL`: its `argsz` is smaller than its payload.
-* `ENOENT`: `address` and `size` are not those of one mapping the client made
-  with `UPCIE_IPC_OP_DMA_MAP`.
-* `EBUSY`: a request of one of the client's channels holds the mapping's
-  region, as section 11 describes.
+* `ENOENT`: `region` names no current mapping the client made with
+  `UPCIE_IPC_OP_DMA_MAP`.
+* `EBUSY`: a request of one of the client's channels, or the server's domain,
+  holds the mapping's region, as section 11 describes.
+
+A server that fails to remove the mapping from the address space answers with
+that errno, and the mapping and its region stay as they were.
 
 ### UPCIE_IPC_OP_ATTACH
 
@@ -471,6 +476,10 @@ address space, when `aspace_fd` is 1. A server SHOULD pass the address
 space's descriptor only to a client it trusts to map memory into it. In the
 command, `arrangement` is the arrangement the client asks for, or zero for the
 server's choice; in the reply, the one it has, as section 11 describes.
+
+A server has at most one heap, which all its devices share. The reply to
+`UPCIE_IPC_OP_ATTACH` of any device passes the same heap, and a client that
+attaches to several devices maps it once.
 
 The heap's description is at `heap_desc_offset` in the heap; its layout is
 that of `struct hostmem_shared_desc` in uPCIe, which this version does not yet
@@ -519,8 +528,10 @@ the address space.
 
 ### UPCIE_IPC_OP_HEAP_ALLOC
 
-An allocation belongs to the client that made it. Neither the command nor the
-reply carries a descriptor.
+An allocation belongs to the client that made it. The reply gives its offset
+in the heap and its region handle, as section 11 describes. `dev_index` is not
+read, since every device shares the heap. Neither the command nor the reply
+carries a descriptor.
 
 ```{literalinclude} ../../include/upcie/upcie_ipc_msg.h
 :language: c
@@ -547,16 +558,23 @@ Its own statuses:
 
 * `EOPNOTSUPP`: the server has no heap, or the client is in
   `UPCIE_IPC_ARRANGEMENT_MEDIATED`.
+* `EINVAL`: the command is shorter than `struct upcie_ipc_heap_alloc`.
 * `ENOENT`: `offset` is not that of one of the client's allocations.
+* `EBUSY`: a request of one of the client's channels, or the server's domain,
+  holds the allocation's region, as section 11 describes.
 
 ### UPCIE_IPC_OP_MAP_REPORT
 
 A server does not see a mapping a client makes through a passed address
 space, so the client reports it. A client that maps memory through a passed
-address space SHOULD report the mapping, and its removal. The server lists a
-reported mapping as the client's, maps and unmaps nothing for it, and forgets
-it on the removal or when the client goes. Neither the command nor the reply
-carries a descriptor.
+address space SHOULD report the mapping. The server lists a reported mapping
+as the client's and gives it no region handle. A client MUST NOT unmap a
+mapping it reported; it reports the removal instead, and the server unmaps
+the mapping and forgets it. When the client goes, the server unmaps what the
+client reported and did not remove, since the client cannot any more. A
+server MUST refuse a report that overlaps a mapping, and MUST NOT unmap a
+reported mapping at the client's release when its range overlaps a mapping
+made after the report, so that the unmap reaches no other mapping. Neither the command nor the reply carries a descriptor.
 
 ```{literalinclude} ../../include/upcie/upcie_ipc_msg.h
 :language: c
@@ -578,6 +596,10 @@ Its own statuses:
 * `EINVAL`: it reports zero bytes, a range that wraps around, or a kind other
   than `UPCIE_IPC_MAP_KIND_HOST` and `UPCIE_IPC_MAP_KIND_DMABUF`.
 * `ENOENT`: a removal names a mapping the client did not report.
+* `EEXIST`: the range overlaps a mapping.
+
+A server that fails to unmap a removed mapping answers with that errno and
+keeps listing the mapping.
 * `ENOSPC`: the server holds as many mappings as it can.
 
 ### UPCIE_IPC_OP_STATUS
@@ -720,6 +742,10 @@ given". The domain's blob follows the entries, at
 `nbytes`. When the mappings do not fit in one message, the server lists part
 of them and sets `UPCIE_IPC_STATUS_FLAG_MAPS_CUT`.
 
+The mappings include the regions of memory of the server's own that its domain
+gave a client, as `UPCIE_IPC_MAP_KIND_DOMAIN`. Two clients list the same IOVA
+when the server backs their mappings with one.
+
 ```{literalinclude} ../../include/upcie/upcie_ipc_msg.h
 :language: c
 :start-at: "struct upcie_ipc_status {"
@@ -780,13 +806,15 @@ When a client's connection closes, for any reason, the server MUST release
 what the client held, in this order: first the server stops taking requests
 from the client's channels, the domain stops the device using the client's
 memory, and the server waits until the device has completed every request
-that holds one of the client's regions; then the server unmaps the client's
-`UPCIE_IPC_OP_DMA_MAP` mappings, frees its heap allocations, forgets the
-mappings it reported, and frees its channels. The order holds because a queue
-has to be deleted, and a request completed, before the memory under it is
-unmapped. A server that finds a region still held when it would unmap it
-MUST leave the client's `UPCIE_IPC_OP_DMA_MAP` mappings in place rather than
-let another client be given their IOVAs.
+that holds one of the client's regions, and the domain lets go of the regions
+it holds and of the memory it entered; then the server unmaps the client's
+`UPCIE_IPC_OP_DMA_MAP` mappings and the mappings it reported, frees its heap
+allocations, and frees its channels. The order holds because a queue has to be
+deleted, and a request completed, before the memory under it is unmapped. A
+domain that cannot delete a queue, or cannot tell that the device has stopped
+using a region, MUST keep holding the region. A server that finds a region
+still held when it would unmap it MUST leave the client's mappings and heap
+allocations in place rather than let another client be given their IOVAs.
 
 ## 11. Channels
 
@@ -922,11 +950,10 @@ domain defines, then holds the outcome, such as the device's status. Otherwise
 the request reached no device, and `error` holds one of these, or an errno the
 domain defines:
 
-* `ESTALE`: a region handle names no current mapping of the client.
+* `ESTALE`: a region handle names no current region of the client.
 * `EFAULT`: a range is empty, lies outside its region, or wraps around.
-* `EACCES`: the request would have the device write a region mapped without
-  `UPCIE_IPC_DMA_MAP_FLAG_WRITE`, or read one mapped without
-  `UPCIE_IPC_DMA_MAP_FLAG_READ`.
+* `EACCES`: the request would have the device write a region that does not
+  allow writes, or read one that does not allow reads.
 * `EPERM`: the domain does not let the client make the request.
 * `EINVAL`: the entry is malformed for the domain.
 
@@ -938,22 +965,36 @@ domain defines:
 :end-at: "};"
 ```
 
-A request names memory by `struct upcie_ipc_ring_buf`: a region handle, an
-offset in the region and a length, never by address. The reply to
-`UPCIE_IPC_OP_DMA_MAP` gives the mapping's region handle. A handle is never
-zero and is opaque to the client, and a server MUST NOT give a client the
-same handle for two mappings. A server gives a handle only for a mapping that
-is contiguous in an address space of an IOMMU. Before the server gives the
-device an address in a region, it MUST check that the handle names a current
-mapping of the client, and that the range is not empty, lies within it and
-does not wrap around.
+A region is memory of a client's that the server names by a handle: a
+mapping made with `UPCIE_IPC_OP_DMA_MAP`, an allocation from the heap, or
+memory of the server's own, such as memory of the device, that its domain
+gives the client. The replies to `UPCIE_IPC_OP_DMA_MAP` and
+`UPCIE_IPC_OP_HEAP_ALLOC` give the handle, and a domain gives the handles of
+its own memory in its replies. A mapping the client reported is no region. A
+handle is never zero, so zero names no region, and it is opaque to the
+client. A server MUST NOT give a client the same handle for two regions, also
+after the first one is gone. How the device reaches a region is the server's
+concern: at one IOVA, through a description of its pages, or through a
+translation of the device's own. A mapping allows the reads and writes its
+`UPCIE_IPC_DMA_MAP_FLAG_READ` and `UPCIE_IPC_DMA_MAP_FLAG_WRITE` give, a heap
+allocation allows both, and memory of the server's allows what its domain
+says.
 
-A request holds the regions it names from when the server takes it until the
-device has completed it. The server MUST let go of a request's regions before
-it writes a `tail` of the completion ring that counts the request's
-completion, so that a client that has taken the completion can unmap the
-memory. A server MUST answer `UPCIE_IPC_OP_DMA_UNMAP` of a held region with
-`EBUSY`.
+A request, and a command of a domain, names memory by
+`struct upcie_ipc_ring_buf`: a region handle, an offset in the region and a
+length, never by address. Before the server gives the device an address in a
+region, it MUST check that the handle names a current region of the client,
+and that the range is not empty, lies within it and does not wrap around.
+
+A region is held while the device may reach it. A request holds the regions
+it names from when the server takes it until the device has completed it. The
+server MUST let go of a request's regions before it writes a `tail` of the
+completion ring that counts the request's completion, so that a client that
+has taken the completion can unmap the memory. The domain holds a region that
+the device reaches outside requests, such as the memory under a queue it
+created for the client, for as long as the device may reach it. A server MUST
+answer `UPCIE_IPC_OP_DMA_UNMAP` and `UPCIE_IPC_OP_HEAP_FREE` of a held region
+with `EBUSY`, and MUST NOT free memory of its own while its region is held.
 
 ### Credits
 
