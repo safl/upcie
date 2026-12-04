@@ -157,20 +157,56 @@ upcie_device_vfio_cdev_path(const char *bdf, char *path, size_t nbytes)
 }
 
 /**
+ * The address of the function behind a device cdev, from sysfs
+ */
+static inline int
+upcie_device_vfio_cdev_bdf(const char *path, char *bdf, size_t nbytes)
+{
+	const char *name = strrchr(path, '/');
+	char link[256], target[256];
+	ssize_t len;
+
+	snprintf(link, sizeof(link), "/sys/class/vfio-dev/%.64s/device", name ? name + 1 : path);
+	len = readlink(link, target, sizeof(target) - 1);
+	if (len < 0) {
+		return -errno;
+	}
+	target[len] = '\0';
+	name = strrchr(target, '/');
+	snprintf(bdf, nbytes, "%.*s", PCI_BDF_LEN, name ? name + 1 : target);
+
+	return 0;
+}
+
+/**
  * Open a function bound to vfio-pci through its device cdev, and attach it to
  * the iommufd's IOAS
  *
- * @return 0 on success, negative errno on error, with the handle closed
+ * @param bdf The function's address, or the path of its device cdev, as
+ *            /dev/vfio/devices/vfio3
+ *
+ * @return 0 on success, negative errno on error, with the handle closed;
+ *         -ENAMETOOLONG for a path of 256 bytes or more
  */
 static inline int
 upcie_device_open_vfio_cdev(struct upcie_device *dev, const char *bdf, struct iommufd *iommufd)
 {
-	char path[256];
-	int err;
+	char path[256] = {0}, addr[PCI_BDF_LEN + 1];
+	int err = 0;
 
 	upcie_device_init(dev);
-	err = pci_func_open(bdf, &dev->func);
+	if (bdf[0] == '/') {
+		if (snprintf(path, sizeof(path), "%s", bdf) >= (int)sizeof(path)) {
+			err = -ENAMETOOLONG;
+		} else {
+			err = upcie_device_vfio_cdev_bdf(path, addr, sizeof(addr));
+			bdf = addr;
+		}
+	}
 	if (!err) {
+		err = pci_func_open(bdf, &dev->func);
+	}
+	if (!err && (path[0] != '/')) {
 		err = upcie_device_vfio_cdev_path(dev->func.bdf, path, sizeof(path));
 	}
 	if (!err) {
@@ -228,6 +264,45 @@ upcie_device_open_vfio_type1(struct upcie_device *dev, const char *bdf, struct v
 	}
 
 	return err;
+}
+
+/**
+ * Open a function through the kernel interface of the driver it is bound to
+ *
+ * A function bound to vfio-pci opens through its device cdev, attached to
+ * iommufd, when iommufd is given and the cdev exists, and through group
+ * otherwise; one bound to uio_pci_generic opens through sysfs. The group is the
+ * caller's, as every function in an IOMMU group shares it.
+ *
+ * @param func    The function, as pci_func_open() or pci_scan() gives it
+ * @param iommufd For vfio-pci through a cdev; NULL for none
+ * @param group   For vfio-pci through type1, a group the caller set a container
+ *                and an IOMMU on; NULL for none
+ *
+ * @return 0 on success; -ENODEV for a function bound to no driver, -EBUSY for
+ *         one bound to another kernel driver, -EINVAL for vfio-pci with neither
+ *         an iommufd and a cdev nor a group; otherwise as the open it chose
+ */
+static inline int
+upcie_device_open_func(struct upcie_device *dev, const struct pci_func *func,
+		       struct iommufd *iommufd, struct vfio_group *group)
+{
+	char path[256];
+
+	upcie_device_init(dev);
+	if (!strcmp(func->driver, "uio_pci_generic")) {
+		return upcie_device_open_uio(dev, func->bdf);
+	}
+	if (strcmp(func->driver, "vfio-pci")) {
+		return func->driver[0] ? -EBUSY : -ENODEV;
+	}
+	if (iommufd && !upcie_device_vfio_cdev_path(func->bdf, path, sizeof(path))) {
+		return upcie_device_open_vfio_cdev(dev, func->bdf, iommufd);
+	}
+	if (group) {
+		return upcie_device_open_vfio_type1(dev, func->bdf, group);
+	}
+	return -EINVAL;
 }
 
 /**
