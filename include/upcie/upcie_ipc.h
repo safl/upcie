@@ -1388,44 +1388,75 @@ upcie_ipc_chan_geometry_ok(const struct upcie_ipc_channel *info, uint64_t fd_nby
 }
 
 /**
- * Create a channel for a device the client is attached to, and map its rings
+ * Create a channel for a device the client is attached to, with the domain's
+ * payloads, and map its rings
  *
  * @param conn The connection
  * @param dev_index The device
  * @param sq_nentries Entries wanted in the submission ring, a power of two, or
  *                    0 for the server's choice
  * @param cq_nentries Likewise for the completion ring
+ * @param payload The domain's payload of the command, or NULL
+ * @param payload_nbytes Its length
+ * @param reply Set to the domain's payload of the reply, or NULL to drop it
+ * @param reply_nbytes The room at reply; set to the payload's length
  * @param chan Filled from the reply
  *
- * @return 0 on success, -EPROTO when the reply describes rings that do not fit
- *         the memory passed, negative errno as upcie_ipc_conn_request()
+ * @return 0 on success, -EMSGSIZE when the payload exceeds the agreed message
+ *         length or the reply's exceeds the room, -EPROTO when the reply
+ *         describes rings that do not fit the memory passed, negative errno
+ *         as upcie_ipc_conn_request(); on error no channel is left
  */
 static inline int
-upcie_ipc_conn_channel_create(struct upcie_ipc_conn *conn, uint32_t dev_index,
-			      uint32_t sq_nentries, uint32_t cq_nentries, struct upcie_ipc_chan *chan)
+upcie_ipc_conn_channel_create_with(struct upcie_ipc_conn *conn, uint32_t dev_index,
+				   uint32_t sq_nentries, uint32_t cq_nentries, const void *payload,
+				   uint32_t payload_nbytes, void *reply, uint32_t *reply_nbytes,
+				   struct upcie_ipc_chan *chan)
 {
 	struct upcie_ipc_channel *info = &chan->info;
+	struct upcie_ipc_channel *msg;
 	int fds[UPCIE_IPC_FDS_MAX];
-	uint32_t nfds = 0;
+	uint32_t nfds = 0, got;
 	struct stat st;
 	int err;
 
 	memset(chan, 0, sizeof(*chan));
 	chan->fd = -1;
-	info->hdr.op = UPCIE_IPC_OP_CHANNEL_CREATE;
-	info->hdr.nbytes = sizeof(*info);
-	info->hdr.dev_index = dev_index;
-	info->sq_nentries = sq_nentries;
-	info->cq_nentries = cq_nentries;
+	if (payload_nbytes > conn->msg_nbytes_max - sizeof(*msg)) {
+		return -EMSGSIZE;
+	}
+	msg = calloc(1, conn->msg_nbytes_max);
+	if (!msg) {
+		return -ENOMEM;
+	}
+	msg->hdr.op = UPCIE_IPC_OP_CHANNEL_CREATE;
+	msg->hdr.nbytes = (uint32_t)sizeof(*msg) + payload_nbytes;
+	msg->hdr.dev_index = dev_index;
+	msg->sq_nentries = sq_nentries;
+	msg->cq_nentries = cq_nentries;
+	if (payload_nbytes) {
+		memcpy(msg + 1, payload, payload_nbytes);
+	}
 
-	err = upcie_ipc_conn_request(conn, &info->hdr, sizeof(*info), NULL, 0, fds, &nfds);
+	err = upcie_ipc_conn_request(conn, &msg->hdr, conn->msg_nbytes_max, NULL, 0, fds, &nfds);
 	if (err) {
+		free(msg);
 		return err;
 	}
-	if ((info->hdr.nbytes < sizeof(*info)) || (nfds != 1) || fstat(fds[0], &st) ||
+	*info = *msg;
+	got = (msg->hdr.nbytes > sizeof(*msg)) ? msg->hdr.nbytes - (uint32_t)sizeof(*msg) : 0;
+	if (reply && reply_nbytes) {
+		err = (got > *reply_nbytes) ? -EMSGSIZE : 0;
+		if (!err) {
+			memcpy(reply, msg + 1, got);
+			*reply_nbytes = got;
+		}
+	}
+	free(msg);
+	if (err || (info->hdr.nbytes < sizeof(*info)) || (nfds != 1) || fstat(fds[0], &st) ||
 	    !upcie_ipc_chan_geometry_ok(info, (uint64_t)st.st_size)) {
 		upcie_ipc_fds_close(fds, &nfds);
-		return -EPROTO;
+		return err ? err : -EPROTO;
 	}
 	chan->mem_nbytes = upcie_ipc_channel_nbytes(info);
 	chan->mem = mmap(NULL, chan->mem_nbytes, PROT_READ | PROT_WRITE, MAP_SHARED, fds[0], 0);
@@ -1442,6 +1473,19 @@ upcie_ipc_conn_channel_create(struct upcie_ipc_conn *conn, uint32_t dev_index,
 	chan->cq_entries = (uint8_t *)chan->cq + sizeof(struct upcie_ipc_ring);
 
 	return 0;
+}
+
+/**
+ * Create a channel for a device the client is attached to, and map its rings
+ *
+ * @return As upcie_ipc_conn_channel_create_with(), without payloads
+ */
+static inline int
+upcie_ipc_conn_channel_create(struct upcie_ipc_conn *conn, uint32_t dev_index,
+			      uint32_t sq_nentries, uint32_t cq_nentries, struct upcie_ipc_chan *chan)
+{
+	return upcie_ipc_conn_channel_create_with(conn, dev_index, sq_nentries, cq_nentries, NULL,
+						  0, NULL, NULL, chan);
 }
 
 /**

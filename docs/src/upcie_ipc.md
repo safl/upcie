@@ -701,6 +701,12 @@ each ring's entries, which the domain sets. The reply carries one descriptor,
 a memfd holding the channel's memory, zeroed, which the client maps shared,
 for reading and writing. The command carries no descriptor.
 
+The command MAY carry a payload of the domain's after the structure, as what
+the channel is for, and the reply MAY carry one, as the domain's name for the
+channel's queue; their layout is the domain's, as for `UPCIE_IPC_OP_DOMAIN`.
+A server whose domain takes no payload answers a command with one with
+`EINVAL`. A client MUST accept a reply longer than the structure.
+
 The rings lie in the channel's memory as section 11 describes, and the memfd
 is at least as long as they are. A client MUST refuse a reply whose rings do
 not fit the memfd.
@@ -719,7 +725,8 @@ memfd with `F_SEAL_SHRINK` before it maps it, and SHOULD also seal it with
 Its own statuses:
 
 * `ENOSYS`: the server's domain defines no requests for channels.
-* `EINVAL`: a proposed number of entries is neither zero nor a power of two.
+* `EINVAL`: a proposed number of entries is neither zero nor a power of two,
+  or the domain does not take the payload.
 * `ENOSPC`: the client holds as many channels as the server gives one client.
 
 ### UPCIE_IPC_OP_CHANNEL_DESTROY
