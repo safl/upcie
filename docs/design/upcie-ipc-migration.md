@@ -30,8 +30,9 @@ maintainer.
 | 10 | 1024 regions per client, counting mappings, heap allocations and domain memory together | HOMI (not measured whether any workload exceeds it) | A server field for the limit |
 | 11 | The heap's descriptor is -1 for a heap without an IOMMU | HOMI | The hostmem heap keeps its memfd, so that ATTACH can pass it |
 | 12 | The name of the NVMe domain, and where its header lives | HOMI | Decided: "nvme", with `include/upcie/nvme/nvme_ipc_msg.h` in uPCIe beside the NVMe structures it embeds. It moves with the NVMe driver, under the same name, if the driver moves to xNVMe |
+| 13 | A process that drives its devices itself, without a server, as xNVMe does without HOMI, has a code path of its own | xNVMe | Decided: the process serves itself. `upcie_server_connect_local()` connects a client in the server's own process over a socket pair, whose requests step the server while they wait, so the served and the unserved case are one code path |
 
-Items 2, 3, 6, 8, 9, 10, 11 and 12 are done on `wip`. Items 1, 4, 5 and 7
+Items 2, 3, 6, 8, 9, 10, 11, 12 and 13 are done on `wip`. Items 1, 4, 5 and 7
 are open.
 
 Items 5 to 8 concern channels only, which HOMI does not use, since its
@@ -73,7 +74,9 @@ order of xNVMe pull requests:
    A test fails a delete and then resets.
 5. The host client over upcie_ipc, with MAP_REPORT for
    `xnvme_buf_register()`, and a fallback to `nvme_cplane` for an old
-   server.
+   server. Without a server, xNVMe runs the server in its own process and
+   connects with `upcie_server_connect_local()`, so that it takes the same
+   path.
 6. The GPU paths: a dma-buf mapped per controller, and queues placed in it.
    Only HIP has a CI job; served CUDA stays uncovered.
 7. `libxnvme_cplane.h` over the observer STATUS, with its signatures

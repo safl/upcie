@@ -523,7 +523,42 @@ struct upcie_ipc_conn {
 	 */
 	void (*notice)(void *arg, const struct upcie_ipc_hdr *msg);
 	void *notice_arg; ///< Passed to notice
+
+	/**
+	 * Called while waiting for a reply, until sock has something to read,
+	 * or NULL to block in recv(); for a server in the client's own process,
+	 * which nothing else steps meanwhile, as upcie_server_connect_local()
+	 * sets it. Returns 0, or a negative errno that ends the wait
+	 */
+	int (*pump)(void *arg, int sock);
+	void *pump_arg; ///< Passed to pump
 };
+
+/**
+ * Wait until the connection's socket has something to read, stepping a server
+ * in this process meanwhile; without a pump, recv() waits
+ */
+static inline int
+upcie_ipc_conn_pump(struct upcie_ipc_conn *conn)
+{
+	while (conn->pump) {
+		struct pollfd pfd = {.fd = conn->sock, .events = POLLIN};
+		int ready = poll(&pfd, 1, 0), err;
+
+		if (ready > 0) {
+			return 0;
+		}
+		if ((ready < 0) && (errno != EINTR)) {
+			return -errno;
+		}
+		err = conn->pump(conn->pump_arg, conn->sock);
+		if (err) {
+			return err;
+		}
+	}
+
+	return 0;
+}
 
 /**
  * Receive one notice and give it to conn->notice
@@ -728,6 +763,10 @@ upcie_ipc_conn_request(struct upcie_ipc_conn *conn, struct upcie_ipc_hdr *msg, s
 		uint32_t nfds = 0;
 		ssize_t npeek;
 
+		err = upcie_ipc_conn_pump(conn);
+		if (err) {
+			return err;
+		}
 		// A notice may be longer than the reply the caller made room for
 		do {
 			npeek = recv(conn->sock, &peek, sizeof(peek), MSG_PEEK);
@@ -811,11 +850,14 @@ upcie_ipc_server_trusted(uid_t uid)
 }
 
 /**
- * Settle the version and the limits on a connected socket
+ * Settle the version and the limits on a connected socket, with a pump for a
+ * server in this process
  *
  * @param conn The connection to set up; on success it owns sock
  * @param sock A connected SOCK_SEQPACKET unix socket
  * @param flags UPCIE_IPC_VERSION_FLAG_OBSERVER to be an observer only, or 0
+ * @param pump Set as conn->pump, or NULL
+ * @param pump_arg Set as conn->pump_arg
  *
  * @return 0 on success, -EACCES when the server runs as neither root nor this
  *         process's user, -EPROTONOSUPPORT when the server speaks another
@@ -823,7 +865,8 @@ upcie_ipc_server_trusted(uid_t uid)
  *         breaks the rules of UPCIE_IPC_OP_VERSION, negative errno on error
  */
 static inline int
-upcie_ipc_conn_open_sock_as(struct upcie_ipc_conn *conn, int sock, uint32_t flags)
+upcie_ipc_conn_open_pumped(struct upcie_ipc_conn *conn, int sock, uint32_t flags,
+			   int (*pump)(void *arg, int sock), void *pump_arg)
 {
 	struct upcie_ipc_version version = {
 		.hdr = {.op = UPCIE_IPC_OP_VERSION, .nbytes = sizeof(version)},
@@ -850,6 +893,8 @@ upcie_ipc_conn_open_sock_as(struct upcie_ipc_conn *conn, int sock, uint32_t flag
 
 	memset(conn, 0, sizeof(*conn));
 	conn->sock = sock;
+	conn->pump = pump;
+	conn->pump_arg = pump_arg;
 	conn->msg_nbytes_max = UPCIE_IPC_MSG_NBYTES_BASE;
 	conn->fds_max = UPCIE_IPC_FDS_BASE;
 
@@ -884,7 +929,22 @@ upcie_ipc_conn_open_sock_as(struct upcie_ipc_conn *conn, int sock, uint32_t flag
 }
 
 /**
- * Settle the version and the limits on a connected socket, as a client
+ * Settle the version and the limits on a connected socket
+ *
+ * @param conn The connection to set up; on success it owns sock
+ * @param sock A connected SOCK_SEQPACKET unix socket
+ * @param flags UPCIE_IPC_VERSION_FLAG_OBSERVER to be an observer only, or 0
+ *
+ * @return As upcie_ipc_conn_open_pumped()
+ */
+static inline int
+upcie_ipc_conn_open_sock_as(struct upcie_ipc_conn *conn, int sock, uint32_t flags)
+{
+	return upcie_ipc_conn_open_pumped(conn, sock, flags, NULL, NULL);
+}
+
+/**
+ * Set up a connection on a socket that is already connected, as a client
  *
  * @return As upcie_ipc_conn_open_sock_as()
  */
