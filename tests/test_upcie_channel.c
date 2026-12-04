@@ -701,6 +701,7 @@ serve(void)
 		.sq_slot_nbytes = sizeof(struct req),
 		.cq_slot_nbytes = sizeof(struct cpl),
 		.sq_entry_slots_max = 2,
+		.ring_nslots_max = 8192,
 		.channel_open = test_channel_open,
 		.channel_close = test_channel_close,
 	};
@@ -1187,6 +1188,14 @@ test_channels_need_attach_and_powers_of_two(void)
 	err = upcie_ipc_conn_channel_destroy(&c.conn, &chan);
 	if (err) {
 		printf("# FAILED: destroy; err(%d)\n", err);
+		goto out;
+	}
+	// The domain raised the most slots of a ring to 8192
+	err = upcie_ipc_conn_channel_create(&c.conn, 0, 16384, 8192, &chan);
+	if (err || (chan.info.sq_nslots != 8192) || (chan.info.cq_nslots != 8192) ||
+	    upcie_ipc_conn_channel_destroy(&c.conn, &chan)) {
+		printf("# FAILED: rings of the domain's most; err(%d) sq_nslots(%u)\n", err,
+		       chan.info.sq_nslots);
 		goto out;
 	}
 	ret = 0;
