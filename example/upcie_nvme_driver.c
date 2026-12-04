@@ -5,16 +5,14 @@
  * Reference NVMe driver on uPCIe
  * ==============================
  *
- * Opens the controller through the kernel driver it is bound to: uio_pci_generic, or vfio-pci via
- * iommufd when /dev/iommu is usable and a type1 container otherwise (UPCIE_VFIO_MODE=type1 or
- * iommufd forces the choice). Each backend is wrapped as a dmamem; from the dmamem_heap onwards
- * the code is shared.
+ * Opens the controller in an address space that fits the kernel driver it is bound to: none, by
+ * physical address, for uio_pci_generic; for vfio-pci the IOAS of an iommufd when /dev/iommu is
+ * usable and a type1 container otherwise (UPCIE_VFIO_MODE=type1 or iommufd forces the choice).
+ * From the address space onwards the code is the same for all three.
  *
  * Usage:
  *   upcie_nvme_driver <PCI-BDF>
  */
-
-#include <linux/limits.h>
 
 #define _UPCIE_WITH_NVME
 #include <upcie/upcie.h>
@@ -22,69 +20,44 @@
 #ifndef HEAP_NBYTES
 #define HEAP_NBYTES (16ULL * 1024 * 1024)
 #endif
-#define HUGEPGSZ (2ULL * 1024 * 1024)
-
-enum nvme_backend {
-	NVME_BACKEND_UIO = 0,      ///< uio_pci_generic, physical addresses
-	NVME_BACKEND_VFIO_TYPE1,   ///< vfio-pci, type1 container
-	NVME_BACKEND_VFIO_IOMMUFD, ///< vfio-pci, iommufd
-};
-
-static int
-iommufd_available(void)
-{
-#ifdef IOMMU_IOAS_MAP_FILE
-	return access("/dev/iommu", R_OK | W_OK) == 0;
-#else
-	return 0;
-#endif
-}
 
 /**
- * Pick the vfio-pci backend from UPCIE_VFIO_MODE (auto|type1|iommufd); auto uses iommufd when
- * /dev/iommu is usable, otherwise a type1 container.
+ * The kind of address space for a function bound to the given driver; for vfio-pci from
+ * UPCIE_VFIO_MODE (auto|type1|iommufd)
  */
-static enum nvme_backend
-resolve_vfio_backend(void)
+static uint8_t
+aspace_kind(const char *driver)
 {
 	const char *mode = getenv("UPCIE_VFIO_MODE");
 
+	if (!strcmp(driver, "uio_pci_generic")) {
+		return UPCIE_IPC_ASPACE_KIND_NONE;
+	}
 	if (mode && !strcmp(mode, "type1")) {
-		return NVME_BACKEND_VFIO_TYPE1;
+		return UPCIE_IPC_ASPACE_KIND_TYPE1;
 	}
 	if (mode && !strcmp(mode, "iommufd")) {
-		return NVME_BACKEND_VFIO_IOMMUFD;
+		return UPCIE_IPC_ASPACE_KIND_IOMMUFD;
 	}
 	if (mode && *mode && strcmp(mode, "auto")) {
 		printf("WARN: UPCIE_VFIO_MODE='%s' unknown; using auto\n", mode);
 	}
-	return iommufd_available() ? NVME_BACKEND_VFIO_IOMMUFD : NVME_BACKEND_VFIO_TYPE1;
+	return 0;
 }
 
 /**
- * Everything the driver holds, whichever backend opened the controller
+ * Everything the driver holds for a controller, in an address space it may share with others
  */
 struct nvme {
-	enum nvme_backend backend;
-
-	struct hostmem_config config; ///< uio and type1 only
-	struct hostmem_hugepage hp;
-	struct iommufd iommufd; ///< iommufd only
-
-	struct dmamem dmem;
+	struct upcie_aspace *aspace;
+	struct upcie_aspace_mem mem;
 	struct dmamem_heap heap;
 	struct nvme_controller ctrlr;
-
-	struct {
-		struct vfio_container container;
-		struct vfio_group group;
-	} type1;
 
 	struct nvme_qpair ioq;
 	size_t ioq_sq, ioq_cq, ioq_prp;
 
-	int hp_alive, iommufd_alive, ioas_alive, container_alive, group_alive;
-	int dmem_alive, heap_alive, dev_alive, ctrlr_alive, ioq_alive;
+	int dev_alive, mem_alive, heap_alive, ctrlr_alive, ioq_alive;
 };
 
 /**
@@ -98,8 +71,7 @@ nvme_keep_memory(struct nvme *nvme)
 {
 	printf("# the controller may still DMA into the admin queue; keeping its memory\n");
 	nvme->heap_alive = 0;
-	nvme->dmem_alive = 0;
-	nvme->hp_alive = 0;
+	nvme->mem_alive = 0;
 }
 
 static void
@@ -110,266 +82,69 @@ nvme_term(struct nvme *nvme)
 						       nvme->ioq_sq, nvme->ioq_cq, nvme->ioq_prp);
 		nvme->ioq_alive = 0;
 	}
-
 	if (nvme->ctrlr_alive) {
 		if (nvme_controller_close_dmamem(&nvme->ctrlr, &nvme->heap) == -EBUSY) {
 			nvme_keep_memory(nvme);
 		}
 		nvme->ctrlr_alive = 0;
 	}
-	if (nvme->dev_alive) {
-		upcie_device_close(&nvme->ctrlr.dev);
-		nvme->dev_alive = 0;
-	}
-
 	if (nvme->heap_alive) {
 		dmamem_heap_term(&nvme->heap);
 		nvme->heap_alive = 0;
 	}
-	if (nvme->dmem_alive) {
-		dmamem_destroy(&nvme->dmem);
-		nvme->dmem_alive = 0;
+	if (nvme->mem_alive) {
+		upcie_aspace_mem_free(&nvme->mem);
+		nvme->mem_alive = 0;
 	}
-	if (nvme->group_alive) {
-		vfio_group_close(&nvme->type1.group);
-		nvme->group_alive = 0;
-	}
-	if (nvme->container_alive) {
-		vfio_container_close(&nvme->type1.container);
-		nvme->container_alive = 0;
-	}
-	if (nvme->hp_alive) {
-		hostmem_hugepage_free(&nvme->hp);
-		nvme->hp_alive = 0;
-	}
-	if (nvme->ioas_alive) {
-		iommufd_destroy(&nvme->iommufd, nvme->iommufd.ioas_id);
-		nvme->ioas_alive = 0;
-	}
-	if (nvme->iommufd_alive) {
-		iommufd_close(&nvme->iommufd);
-		nvme->iommufd_alive = 0;
+	if (nvme->dev_alive) {
+		upcie_aspace_device_close(nvme->aspace, &nvme->ctrlr.dev);
+		nvme->dev_alive = 0;
 	}
 }
 
 /**
- * Open the device through what the backend set up, then the controller on it, with its admin
- * queue in the heap
+ * Open the function into the address space, memory there for the heap, and the controller with
+ * its admin queue in the heap
  */
 static int
-nvme_ctrlr_open(struct nvme *nvme, const struct pci_func *func)
+nvme_open(struct nvme *nvme, struct upcie_aspace *aspace, const char *bdf)
 {
 	int err;
 
-	err = upcie_device_open_func(&nvme->ctrlr.dev, func,
-				     nvme->iommufd_alive ? &nvme->iommufd : NULL,
-				     nvme->group_alive ? &nvme->type1.group : NULL);
+	nvme->aspace = aspace;
+	err = upcie_aspace_device_open(aspace, &nvme->ctrlr.dev, bdf);
 	if (err) {
-		printf("FAILED: upcie_device_open_func(%s, %s); err(%d)\n", func->bdf,
-		       func->driver, err);
+		printf("FAILED: upcie_aspace_device_open(%s); err(%d)\n", bdf, err);
 		return err;
 	}
 	nvme->dev_alive = 1;
+
+	err = upcie_aspace_mem_alloc(aspace, &nvme->mem, HEAP_NBYTES);
+	if (err) {
+		printf("FAILED: upcie_aspace_mem_alloc(); err(%d); are hugepages reserved?\n",
+		       err);
+		return err;
+	}
+	nvme->mem_alive = 1;
+
+	err = dmamem_heap_init(&nvme->heap, &nvme->mem.dmem, 4096);
+	if (err) {
+		printf("FAILED: dmamem_heap_init(); err(%d)\n", err);
+		return err;
+	}
+	nvme->heap_alive = 1;
 
 	err = nvme_controller_open_dmamem(&nvme->ctrlr, &nvme->heap);
 	if (err == -EBUSY) {
 		nvme_keep_memory(nvme);
 	}
 	if (err) {
-		printf("FAILED: nvme_controller_open_dmamem(%s); err(%d)\n",
-		       nvme->ctrlr.dev.func.bdf, err);
+		printf("FAILED: nvme_controller_open_dmamem(%s); err(%d)\n", bdf, err);
 		return err;
 	}
 	nvme->ctrlr_alive = 1;
 
 	return 0;
-}
-
-/**
- * Allocate the hugepage backing the heap under uio and type1
- */
-static int
-hugepage_init(struct nvme *nvme)
-{
-	int err;
-
-	err = hostmem_config_init(&nvme->config);
-	if (err) {
-		printf("FAILED: hostmem_config_init(); err(%d)\n", err);
-		return err;
-	}
-
-	err = hostmem_hugepage_alloc(HEAP_NBYTES, &nvme->hp, &nvme->config);
-	if (err) {
-		printf("FAILED: hostmem_hugepage_alloc(); err(%d); are hugepages reserved?\n",
-		       err);
-		return err;
-	}
-	nvme->hp_alive = 1;
-
-	return 0;
-}
-
-/**
- * uio_pci_generic: DMA by physical address, read from pagemap
- */
-static int
-nvme_open_uio(struct nvme *nvme, const struct pci_func *func)
-{
-	int err;
-
-	err = hugepage_init(nvme);
-	if (err) {
-		return err;
-	}
-
-	err = dmamem_from_hostmem_registry(&nvme->dmem, &nvme->hp, 0);
-	if (err) {
-		printf("FAILED: dmamem_from_hostmem_registry(); err(%d); missing CAP_SYS_ADMIN?\n",
-		       err);
-		return err;
-	}
-	nvme->dmem_alive = 1;
-
-	err = dmamem_heap_init(&nvme->heap, &nvme->dmem, 4096);
-	if (err) {
-		printf("FAILED: dmamem_heap_init(); err(%d)\n", err);
-		return err;
-	}
-	nvme->heap_alive = 1;
-
-	return nvme_ctrlr_open(nvme, func);
-}
-
-/**
- * vfio-pci with a type1 container: one VFIO_IOMMU_MAP_DMA over the hugepage, at IOVA 0
- */
-static int
-nvme_open_type1(struct nvme *nvme, const struct pci_func *func)
-{
-	struct vfio_container *container = &nvme->type1.container;
-	struct vfio_group *group = &nvme->type1.group;
-	int api_version = 0;
-	int group_id = -1;
-	int err;
-
-	err = hugepage_init(nvme);
-	if (err) {
-		return err;
-	}
-
-	err = vfio_container_open(container);
-	if (err) {
-		printf("FAILED: vfio_container_open(); err(%d)\n", err);
-		return err;
-	}
-	nvme->container_alive = 1;
-
-	err = vfio_device_get_iommu_group_id(func->bdf, &group_id);
-	if (err) {
-		printf("FAILED: vfio_device_get_iommu_group_id(%s); err(%d)\n", func->bdf, err);
-		return err;
-	}
-
-	err = vfio_group_open(group_id, group);
-	if (err) {
-		printf("FAILED: vfio_group_open(%d); err(%d)\n", group_id, err);
-		return err;
-	}
-	nvme->group_alive = 1;
-
-	err = vfio_group_get_status(group);
-	if (err < 0) {
-		printf("FAILED: vfio_group_get_status(); errno(%d)\n", errno);
-		return -errno;
-	}
-	if (!(group->status.flags & VFIO_GROUP_FLAGS_VIABLE)) {
-		printf("FAILED: iommu group %d is not viable; is every device in it bound to "
-		       "vfio-pci?\n",
-		       group_id);
-		return -EBUSY;
-	}
-
-	err = vfio_group_set_container(group, container);
-	if (err < 0) {
-		printf("FAILED: vfio_group_set_container(); errno(%d)\n", errno);
-		return -errno;
-	}
-
-	err = vfio_get_api_version(container, &api_version);
-	if (err) {
-		printf("FAILED: vfio_get_api_version(); err(%d)\n", err);
-		return err;
-	}
-	if (api_version != VFIO_API_VERSION) {
-		printf("FAILED: VFIO_API_VERSION(%d) != %d\n", api_version, VFIO_API_VERSION);
-		return -EINVAL;
-	}
-	if (!vfio_check_extension(container, VFIO_TYPE1_IOMMU)) {
-		printf("FAILED: VFIO_TYPE1_IOMMU is not supported\n");
-		return -ENOTSUP;
-	}
-
-	err = vfio_set_iommu(container, VFIO_TYPE1_IOMMU);
-	if (err < 0) {
-		printf("FAILED: vfio_set_iommu(TYPE1); errno(%d)\n", errno);
-		return -errno;
-	}
-
-	err = dmamem_from_hostmem_type1(&nvme->dmem, container, 0, &nvme->hp);
-	if (err) {
-		printf("FAILED: dmamem_from_hostmem_type1(); err(%d)\n", err);
-		return err;
-	}
-	nvme->dmem_alive = 1;
-
-	err = dmamem_heap_init(&nvme->heap, &nvme->dmem, 4096);
-	if (err) {
-		printf("FAILED: dmamem_heap_init(); err(%d)\n", err);
-		return err;
-	}
-	nvme->heap_alive = 1;
-
-	return nvme_ctrlr_open(nvme, func);
-}
-
-/**
- * vfio-pci with iommufd: a hugepage memfd mapped into the controller's IOAS
- */
-static int
-nvme_open_iommufd(struct nvme *nvme, const struct pci_func *func)
-{
-	int err;
-
-	err = iommufd_open(&nvme->iommufd);
-	if (err) {
-		printf("FAILED: iommufd_open(); err(%d)\n", err);
-		return err;
-	}
-	nvme->iommufd_alive = 1;
-
-	err = iommufd_ioas_alloc(&nvme->iommufd);
-	if (err) {
-		printf("FAILED: iommufd_ioas_alloc(); err(%d)\n", err);
-		return err;
-	}
-	nvme->ioas_alive = 1;
-
-	err = dmamem_from_memfd(&nvme->dmem, &nvme->iommufd, HEAP_NBYTES, HUGEPGSZ);
-	if (err) {
-		printf("FAILED: dmamem_from_memfd(); err(%d); are hugepages reserved?\n", err);
-		return err;
-	}
-	nvme->dmem_alive = 1;
-
-	err = dmamem_heap_init(&nvme->heap, &nvme->dmem, 4096);
-	if (err) {
-		printf("FAILED: dmamem_heap_init(); err(%d)\n", err);
-		return err;
-	}
-	nvme->heap_alive = 1;
-
-	return nvme_ctrlr_open(nvme, func);
 }
 
 /**
@@ -426,28 +201,11 @@ exit:
 }
 
 static int
-nvme_init(struct nvme *nvme, const char *bdf)
+nvme_init(struct nvme *nvme, struct upcie_aspace *aspace, const char *bdf)
 {
-	struct pci_func func;
 	int err;
 
-	err = pci_func_open(bdf, &func);
-	if (err) {
-		printf("FAILED: pci_func_open(%s); err(%d)\n", bdf, err);
-		return err;
-	}
-
-	if (!strcmp(func.driver, "uio_pci_generic")) {
-		nvme->backend = NVME_BACKEND_UIO;
-		err = nvme_open_uio(nvme, &func);
-	} else if (!strcmp(func.driver, "vfio-pci")) {
-		nvme->backend = resolve_vfio_backend();
-		err = (nvme->backend == NVME_BACKEND_VFIO_IOMMUFD) ? nvme_open_iommufd(nvme, &func)
-								   : nvme_open_type1(nvme, &func);
-	} else {
-		printf("FAILED: unsupported driver '%s'\n", func.driver);
-		return -ENOTSUP;
-	}
+	err = nvme_open(nvme, aspace, bdf);
 	if (err) {
 		return err;
 	}
@@ -471,7 +229,9 @@ nvme_init(struct nvme *nvme, const char *bdf)
 int
 main(int argc, char **argv)
 {
+	struct upcie_aspace aspace;
 	struct nvme nvme = {0};
+	char driver[32];
 	int err;
 
 	if (argc != 2) {
@@ -479,12 +239,24 @@ main(int argc, char **argv)
 		return 1;
 	}
 
-	err = nvme_init(&nvme, argv[1]);
+	err = pci_func_driver(argv[1], driver, sizeof(driver));
+	if (err) {
+		printf("FAILED: pci_func_driver(%s); err(%d)\n", argv[1], err);
+		return 1;
+	}
+	err = upcie_aspace_open(&aspace, aspace_kind(driver));
+	if (err) {
+		printf("FAILED: upcie_aspace_open(); err(%d)\n", err);
+		return 1;
+	}
+
+	err = nvme_init(&nvme, &aspace, argv[1]);
 	if (err) {
 		printf("FAILED: nvme_init(); err(%d)\n", err);
 	}
 
 	nvme_term(&nvme);
+	upcie_aspace_close(&aspace);
 
 	return err ? 1 : 0;
 }

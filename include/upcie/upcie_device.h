@@ -26,6 +26,7 @@
 
 struct upcie_device {
 	struct pci_func func;    ///< The function's identity and its BARs
+	int iommu_group;         ///< The IOMMU group it is in; -1 when there is none
 	uint8_t backend;         ///< An enum upcie_ipc_backend, 0 when not open
 	int device_fd;           ///< vfio: the device's descriptor; -1 otherwise
 	int config_fd;           ///< Where the configuration space is read and written
@@ -39,6 +40,7 @@ static inline void
 upcie_device_init(struct upcie_device *dev)
 {
 	memset(dev, 0, sizeof(*dev));
+	dev->iommu_group = -1;
 	dev->device_fd = -1;
 	dev->config_fd = -1;
 	dev->cdev.fd = -1;
@@ -85,6 +87,20 @@ upcie_device_close(struct upcie_device *dev)
 	upcie_device_init(dev);
 }
 
+/**
+ * Fill func, and the IOMMU group, of the function at bdf
+ */
+static inline int
+upcie_device_func_open(struct upcie_device *dev, const char *bdf)
+{
+	int err = pci_func_open(bdf, &dev->func);
+
+	if (!err && vfio_device_get_iommu_group_id(dev->func.bdf, &dev->iommu_group)) {
+		dev->iommu_group = -1;
+	}
+	return err;
+}
+
 static inline int
 upcie_device_vfio_config(struct upcie_device *dev)
 {
@@ -112,7 +128,7 @@ upcie_device_open_uio(struct upcie_device *dev, const char *bdf)
 	int err;
 
 	upcie_device_init(dev);
-	err = pci_func_open(bdf, &dev->func);
+	err = upcie_device_func_open(dev, bdf);
 	if (err) {
 		return err;
 	}
@@ -204,7 +220,7 @@ upcie_device_open_vfio_cdev(struct upcie_device *dev, const char *bdf, struct io
 		}
 	}
 	if (!err) {
-		err = pci_func_open(bdf, &dev->func);
+		err = upcie_device_func_open(dev, bdf);
 	}
 	if (!err && (path[0] != '/')) {
 		err = upcie_device_vfio_cdev_path(dev->func.bdf, path, sizeof(path));
@@ -247,7 +263,7 @@ upcie_device_open_vfio_type1(struct upcie_device *dev, const char *bdf, struct v
 	int err;
 
 	upcie_device_init(dev);
-	err = pci_func_open(bdf, &dev->func);
+	err = upcie_device_func_open(dev, bdf);
 	if (err) {
 		return err;
 	}
@@ -274,33 +290,39 @@ upcie_device_open_vfio_type1(struct upcie_device *dev, const char *bdf, struct v
  * otherwise; one bound to uio_pci_generic opens through sysfs. The group is the
  * caller's, as every function in an IOMMU group shares it.
  *
- * @param func    The function, as pci_func_open() or pci_scan() gives it
+ * @param bdf     The function, as in "0000:01:00.0"
  * @param iommufd For vfio-pci through a cdev; NULL for none
  * @param group   For vfio-pci through type1, a group the caller set a container
  *                and an IOMMU on; NULL for none
  *
- * @return 0 on success; -ENODEV for a function bound to no driver, -EBUSY for
- *         one bound to another kernel driver, -EINVAL for vfio-pci with neither
- *         an iommufd and a cdev nor a group; otherwise as the open it chose
+ * @return 0 on success; -ENODEV for a function bound to no driver, or absent;
+ *         -EBUSY for one bound to another kernel driver; -EINVAL for vfio-pci
+ *         with neither an iommufd and a cdev nor a group; otherwise as the open
+ *         it chose
  */
 static inline int
-upcie_device_open_func(struct upcie_device *dev, const struct pci_func *func,
-		       struct iommufd *iommufd, struct vfio_group *group)
+upcie_device_open_bdf(struct upcie_device *dev, const char *bdf, struct iommufd *iommufd,
+		      struct vfio_group *group)
 {
-	char path[256];
+	char driver[32], path[256];
+	int err;
 
 	upcie_device_init(dev);
-	if (!strcmp(func->driver, "uio_pci_generic")) {
-		return upcie_device_open_uio(dev, func->bdf);
+	err = pci_func_driver(bdf, driver, sizeof(driver));
+	if (err) {
+		return err;
 	}
-	if (strcmp(func->driver, "vfio-pci")) {
-		return func->driver[0] ? -EBUSY : -ENODEV;
+	if (!strcmp(driver, "uio_pci_generic")) {
+		return upcie_device_open_uio(dev, bdf);
 	}
-	if (iommufd && !upcie_device_vfio_cdev_path(func->bdf, path, sizeof(path))) {
-		return upcie_device_open_vfio_cdev(dev, func->bdf, iommufd);
+	if (strcmp(driver, "vfio-pci")) {
+		return driver[0] ? -EBUSY : -ENODEV;
+	}
+	if (iommufd && !upcie_device_vfio_cdev_path(bdf, path, sizeof(path))) {
+		return upcie_device_open_vfio_cdev(dev, bdf, iommufd);
 	}
 	if (group) {
-		return upcie_device_open_vfio_type1(dev, func->bdf, group);
+		return upcie_device_open_vfio_type1(dev, bdf, group);
 	}
 	return -EINVAL;
 }
