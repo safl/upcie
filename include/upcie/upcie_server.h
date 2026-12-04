@@ -479,6 +479,20 @@ struct upcie_server_domain {
 		      uint32_t *reply_nfds);
 
 	/**
+	 * Allocate from the server's heap for UPCIE_IPC_OP_HEAP_ALLOC: nbytes,
+	 * aligned to align, which is 0 for the domain's own alignment. Set
+	 * *offset and *alloc_nbytes, what the allocation took, and return 0 or a
+	 * negative errno. NULL allocates from heap with the base's allocator.
+	 * Set it and heap_free together. Both are called with the server's lock
+	 * held; a domain that allocates from the heap for itself takes the same
+	 * lock, so that one lock guards the heap
+	 */
+	int (*heap_alloc)(void *arg, struct upcie_server_conn *conn, uint64_t nbytes,
+			  uint64_t align, uint64_t *offset, uint64_t *alloc_nbytes);
+	/** Free what heap_alloc gave, at offset */
+	void (*heap_free)(void *arg, struct upcie_server_conn *conn, uint64_t offset);
+
+	/**
 	 * Fill a region's information, info_nbytes of room, as
 	 * VFIO_DEVICE_GET_REGION_INFO; return the bytes of info filled, or a
 	 * negative errno; set *fd to the region's descriptor, which is sent
@@ -969,6 +983,49 @@ upcie_server_out_send(struct upcie_server *srv, struct upcie_server_conn *conn,
 	return 0;
 }
 
+static inline int
+upcie_server_heap_alloc(struct upcie_server *srv, struct upcie_server_conn *conn, uint64_t nbytes,
+			uint64_t align, uint64_t *offset, uint64_t *alloc_nbytes)
+{
+	size_t at = 0;
+	int err;
+
+	if (srv->domain.heap_alloc && !srv->domain.heap_free) {
+		return -ENOSYS;
+	}
+	if (srv->domain.heap_alloc) {
+		err = srv->domain.heap_alloc(srv->domain.arg, conn, nbytes, align, offset,
+					     alloc_nbytes);
+		if (!err && ((*offset >= srv->heap->dmem->size) ||
+			     (align && (*offset & (align - 1))) || (*alloc_nbytes < nbytes) ||
+			     (*alloc_nbytes > srv->heap->dmem->size - *offset))) {
+			srv->domain.heap_free(srv->domain.arg, conn, *offset);
+			return -EIO;
+		}
+		return err;
+	}
+	err = dmamem_heap_alloc_aligned(srv->heap, nbytes, align ? align : srv->heap->alignment,
+					&at);
+	if (err) {
+		return err;
+	}
+	*offset = at;
+	*alloc_nbytes = ((nbytes + srv->heap->alignment - 1) / srv->heap->alignment) *
+			srv->heap->alignment;
+
+	return 0;
+}
+
+static inline void
+upcie_server_heap_free(struct upcie_server *srv, struct upcie_server_conn *conn, uint64_t offset)
+{
+	if (srv->domain.heap_alloc) {
+		srv->domain.heap_free(srv->domain.arg, conn, offset);
+		return;
+	}
+	dmamem_heap_free(srv->heap, offset);
+}
+
 static inline struct upcie_server_map *
 upcie_server_map_add(struct upcie_server_conn *conn, uint8_t kind, uint64_t iova,
 		     uint64_t nbytes)
@@ -1391,7 +1448,7 @@ upcie_server_release_finish(struct upcie_server *srv, struct upcie_server_conn *
 			}
 			break;
 		case UPCIE_IPC_MAP_KIND_HEAP:
-			dmamem_heap_free(srv->heap, map->heap_offset);
+			upcie_server_heap_free(srv, conn, map->heap_offset);
 			break;
 		default:
 			break;
@@ -2205,7 +2262,7 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 					if (upcie_server_region_retire(map)) {
 						return -EBUSY;
 					}
-					dmamem_heap_free(srv->heap, map->heap_offset);
+					upcie_server_heap_free(srv, conn, map->heap_offset);
 					map->used = 0;
 					return sizeof(*msg);
 				}
@@ -2213,7 +2270,7 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 			return -ENOENT;
 		}
 		{
-			size_t offset = 0, nbytes;
+			uint64_t offset = 0, nbytes = 0;
 			int err;
 
 			if (!alloc->nbytes || (alloc->align & (alloc->align - 1))) {
@@ -2222,19 +2279,15 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 			if (alloc->nbytes > srv->heap->dmem->size) {
 				return -ENOMEM;
 			}
-			err = dmamem_heap_alloc_aligned(
-				srv->heap, alloc->nbytes,
-				alloc->align ? alloc->align : srv->heap->alignment, &offset);
+			err = upcie_server_heap_alloc(srv, conn, alloc->nbytes, alloc->align,
+						      &offset, &nbytes);
 			if (err) {
 				return err;
 			}
-			nbytes = ((alloc->nbytes + srv->heap->alignment - 1) /
-				  srv->heap->alignment) *
-				 srv->heap->alignment;
 			map = upcie_server_map_add(conn, UPCIE_IPC_MAP_KIND_HEAP,
 						   dmamem_heap_at_iova(srv->heap, offset), nbytes);
 			if (!map) {
-				dmamem_heap_free(srv->heap, offset);
+				upcie_server_heap_free(srv, conn, offset);
 				return -ENOSPC;
 			}
 			map->heap_offset = offset;
