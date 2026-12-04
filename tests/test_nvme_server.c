@@ -1,0 +1,356 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Copyright (c) Simon Andreas Frimann Lund <os@safl.dk>
+
+/**
+ * The NVMe domain of nvme_server.h, where no controller is touched
+ *
+ * A controller that was never opened stands in for one: the checks of each
+ * command, the status blob, and a reset with the queue pairs it drops, the
+ * qids it keeps and the notice it sends, by calling the domain's callbacks as
+ * the base does. tests/test_upcie_server_nvme.c serves a real controller.
+ */
+#define _UPCIE_WITH_NVME
+#include <upcie/upcie.h>
+
+static int g_resets;    ///< Calls of fake_reset()
+static int g_reset_err; ///< What fake_reset() returns
+
+static int
+fake_reset(void *UPCIE_UNUSED(arg), uint32_t UPCIE_UNUSED(dev_index),
+	   struct nvme_controller *UPCIE_UNUSED(ctrlr))
+{
+	g_resets += 1;
+	return g_reset_err;
+}
+
+struct fixture {
+	struct upcie_server srv;
+	struct nvme_server ns;
+	struct nvme_controller ctrlr;
+	struct upcie_server_conn *a, *b; ///< a is attached to the controller, b is not
+	int sv_a[2], sv_b[2];
+};
+
+static struct upcie_server_conn *
+conn_of(struct upcie_server *srv, int sock)
+{
+	for (int i = 0; i < UPCIE_SERVER_CONNS_MAX; ++i) {
+		if (srv->conns[i].sock == sock) {
+			return &srv->conns[i];
+		}
+	}
+	return NULL;
+}
+
+static int
+fixture_init(struct fixture *f)
+{
+	memset(f, 0, sizeof(*f));
+	if (upcie_server_init(&f->srv) || socketpair(AF_UNIX, SOCK_SEQPACKET, 0, f->sv_a) ||
+	    upcie_server_adopt(&f->srv, f->sv_a[0]) ||
+	    socketpair(AF_UNIX, SOCK_SEQPACKET, 0, f->sv_b) ||
+	    upcie_server_adopt(&f->srv, f->sv_b[0])) {
+		return -1;
+	}
+	f->srv.ndevs = 1;
+	f->ctrlr.base.nsqa = 8;
+	f->ctrlr.base.ncqa = 8;
+	nvme_qid_bitmap_init(f->ctrlr.qids);
+	nvme_server_init(&f->ns, &f->srv, NULL);
+	if (nvme_server_ctrlr_add(&f->ns, &f->ctrlr) != 0) {
+		return -1;
+	}
+	f->a = conn_of(&f->srv, f->sv_a[0]);
+	f->b = conn_of(&f->srv, f->sv_b[0]);
+	f->a->devs = 1;
+
+	return (f->a && f->b) ? 0 : -1;
+}
+
+static void
+fixture_term(struct fixture *f)
+{
+	upcie_server_term(&f->srv);
+	nvme_server_term(&f->ns);
+	close(f->sv_a[1]);
+	close(f->sv_b[1]);
+}
+
+/**
+ * Send a domain command as the base gives it to handle, in a buffer of
+ * buf_nbytes
+ */
+static int
+domain(struct fixture *f, struct upcie_server_conn *conn, void *msg, uint32_t op, uint32_t nbytes,
+       uint32_t dev_index)
+{
+	struct nvme_ipc_hdr *hdr = msg;
+
+	hdr->hdr.op = UPCIE_IPC_OP_DOMAIN;
+	hdr->hdr.nbytes = nbytes;
+	hdr->hdr.dev_index = dev_index;
+	hdr->op = op;
+
+	return nvme_server_handle(&f->ns, conn, &hdr->hdr, 256, NULL, 0, NULL, NULL);
+}
+
+/**
+ * Commands are checked before the controller is touched
+ */
+static int
+test_commands_are_checked(void)
+{
+	static struct fixture f;
+	union {
+		struct nvme_ipc_hdr hdr;
+		struct nvme_ipc_ctrlr ctrlr;
+		struct nvme_ipc_admin_cmd admin;
+		struct nvme_ipc_qpair_alloc alloc;
+		struct nvme_ipc_qpair_free free;
+		uint8_t buf[256];
+	} m;
+	int ret = -1, err;
+
+	if (fixture_init(&f)) {
+		return -1;
+	}
+	if (strcmp(f.srv.domain.name, "nvme 1")) {
+		printf("# FAILED: domain name(%s)\n", f.srv.domain.name);
+		goto out;
+	}
+
+	memset(&m, 0, sizeof(m));
+	f.ctrlr.base.cap = 0x1234;
+	err = domain(&f, f.a, &m, NVME_IPC_OP_CTRLR, sizeof(m.hdr), 0);
+	if ((err != (int)sizeof(m.ctrlr)) || (m.ctrlr.base.cap != 0x1234) ||
+	    (m.ctrlr.base.nsqa != 8)) {
+		printf("# FAILED: CTRLR; err(%d)\n", err);
+		goto out;
+	}
+
+	struct {
+		const char *what;
+		struct upcie_server_conn *conn;
+		uint32_t op, nbytes, dev_index;
+		uint8_t opc;
+		uint16_t depth, qid;
+		int mediated, want;
+	} cases[] = {
+		{"short", f.a, NVME_IPC_OP_CTRLR, sizeof(struct upcie_ipc_hdr), 0, 0, 0, 0, 0,
+		 -EINVAL},
+		{"unknown op", f.a, 99, sizeof(m.hdr), 0, 0, 0, 0, 0, -ENOSYS},
+		{"no such controller", f.a, NVME_IPC_OP_CTRLR, sizeof(m.hdr), 1, 0, 0, 0, 0,
+		 -ENODEV},
+		{"not attached", f.b, NVME_IPC_OP_CTRLR, sizeof(m.hdr), 0, 0, 0, 0, 0, -EPERM},
+		{"short admin", f.a, NVME_IPC_OP_ADMIN_CMD, sizeof(m.hdr), 0, 0x06, 0, 0, 0,
+		 -EINVAL},
+		{"create cq", f.a, NVME_IPC_OP_ADMIN_CMD, sizeof(m.admin), 0, 0x05, 0, 0, 0,
+		 -EPERM},
+		{"delete sq", f.a, NVME_IPC_OP_ADMIN_CMD, sizeof(m.admin), 0, 0x00, 0, 0, 0,
+		 -EPERM},
+		{"doorbell buffer", f.a, NVME_IPC_OP_ADMIN_CMD, sizeof(m.admin), 0, 0x7C, 0, 0, 0,
+		 -EPERM},
+		{"mediated admin", f.a, NVME_IPC_OP_ADMIN_CMD, sizeof(m.admin), 0, 0x06, 0, 0, 1,
+		 -EPERM},
+		{"mediated qpair", f.a, NVME_IPC_OP_QPAIR_ALLOC, sizeof(m.alloc), 0, 0, 64, 0, 1,
+		 -EPERM},
+		{"depth 1", f.a, NVME_IPC_OP_QPAIR_ALLOC, sizeof(m.alloc), 0, 0, 1, 0, 0, -EINVAL},
+		{"short alloc", f.a, NVME_IPC_OP_QPAIR_ALLOC, sizeof(m.hdr), 0, 0, 64, 0, 0,
+		 -EINVAL},
+		{"free qid 0", f.a, NVME_IPC_OP_QPAIR_FREE, sizeof(m.free), 0, 0, 0, 0, 0,
+		 -ENOENT},
+		{"free unheld", f.a, NVME_IPC_OP_QPAIR_FREE, sizeof(m.free), 0, 0, 0, 3, 0,
+		 -ENOENT},
+		{"free beyond", f.a, NVME_IPC_OP_QPAIR_FREE, sizeof(m.free), 0, 0, 0, 9, 0,
+		 -ENOENT},
+	};
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+		memset(&m, 0, sizeof(m));
+		m.admin.cmd.opc = cases[i].opc;
+		if (cases[i].op == NVME_IPC_OP_QPAIR_ALLOC) {
+			m.alloc.depth = cases[i].depth;
+		}
+		if (cases[i].op == NVME_IPC_OP_QPAIR_FREE) {
+			m.free.qid = cases[i].qid;
+		}
+		cases[i].conn->mediated = cases[i].mediated;
+		err = domain(&f, cases[i].conn, &m, cases[i].op, cases[i].nbytes,
+			     cases[i].dev_index);
+		cases[i].conn->mediated = 0;
+		if (err != cases[i].want) {
+			printf("# FAILED: %s; err(%d) want(%d)\n", cases[i].what, err,
+			       cases[i].want);
+			goto out;
+		}
+	}
+
+	// A mediated client may read what the controller was opened with
+	f.a->mediated = 1;
+	err = domain(&f, f.a, &m, NVME_IPC_OP_CTRLR, sizeof(m.hdr), 0);
+	f.a->mediated = 0;
+	if (err != (int)sizeof(m.ctrlr)) {
+		printf("# FAILED: mediated CTRLR; err(%d)\n", err);
+		goto out;
+	}
+	ret = 0;
+out:
+	fixture_term(&f);
+	return ret;
+}
+
+/**
+ * Plant a queue pair at qid as though the client had allocated it
+ */
+static struct nvme_server_qpair *
+plant(struct fixture *f, struct upcie_server_conn *conn, uint16_t qid)
+{
+	struct nvme_server_qpair *e = &f->ns.ctrlrs[0].qpairs[qid];
+
+	memset(e, 0, sizeof(*e));
+	e->conn = conn;
+	e->qp.qid = qid;
+	e->qp.depth = 64;
+	nvme_qid_alloc(f->ctrlr.qids, qid);
+
+	return e;
+}
+
+static int
+status_nqpairs(struct fixture *f)
+{
+	uint8_t buf[64] = {0};
+	struct nvme_ipc_status *st = (void *)buf;
+	struct nvme_ipc_status_ctrlr *c = (void *)(st + 1);
+	int n = nvme_server_status(&f->ns, buf, f->srv.domain.status_nbytes);
+
+	if ((n != (int)f->srv.domain.status_nbytes) || (st->nctrlrs != 1) ||
+	    (st->ctrlr_nbytes != sizeof(*c)) || (c->nsqa != 8)) {
+		return -1;
+	}
+	return (int)c->nqpairs;
+}
+
+/**
+ * A reset drops every queue pair, keeps the qids the clients hold until they
+ * free them or go, forgets those whose client went, and tells each client of
+ * the controller
+ */
+static int
+test_a_reset_tells_the_clients(void)
+{
+	static struct fixture f;
+	struct nvme_ipc_ctrlr_reset notice;
+	struct nvme_ipc_qpair_free fr;
+	struct nvme_server_qpair *held, *orphan;
+	ssize_t got;
+	int ret = -1, err;
+
+	if (fixture_init(&f)) {
+		return -1;
+	}
+	if (nvme_server_reset(&f.ns, 0) != -ENOSYS) {
+		printf("# FAILED: a reset without ctrlr_reset\n");
+		goto out;
+	}
+	f.ns.ctrlr_reset = fake_reset;
+	g_resets = 0;
+	g_reset_err = -EIO;
+	if ((nvme_server_reset(&f.ns, 0) != -EIO) || (f.ns.ctrlrs[0].generation != 0)) {
+		printf("# FAILED: a failed reset\n");
+		goto out;
+	}
+	g_reset_err = 0;
+
+	held = plant(&f, f.a, 3);
+	orphan = plant(&f, NULL, 5);
+	orphan->stuck = 1;
+	if ((status_nqpairs(&f) != 1) || (nvme_server_stop(&f.ns, f.a, 0) != 0)) {
+		printf("# FAILED: before the reset\n");
+		goto out;
+	}
+	held->stuck = 1;
+	if (nvme_server_stop(&f.ns, f.a, 0) != -EIO) {
+		printf("# FAILED: stop with a stuck queue pair\n");
+		goto out;
+	}
+	held->stuck = 0;
+
+	err = nvme_server_reset(&f.ns, 0);
+	if (err || (g_resets != 2) || (f.ns.ctrlrs[0].generation != 1) || !held->lost ||
+	    (held->conn != f.a) || !nvme_qid_is_allocated(f.ctrlr.qids, 3) || orphan->stuck ||
+	    nvme_qid_is_allocated(f.ctrlr.qids, 5)) {
+		printf("# FAILED: reset; err(%d) lost(%d) orphan(%d)\n", err, held->lost,
+		       orphan->stuck);
+		goto out;
+	}
+
+	memset(&notice, 0, sizeof(notice));
+	got = recv(f.sv_a[1], &notice, sizeof(notice), MSG_DONTWAIT);
+	if ((got != (ssize_t)sizeof(notice)) || (notice.hdr.hdr.op != UPCIE_IPC_OP_DOMAIN) ||
+	    !(notice.hdr.hdr.flags & UPCIE_IPC_HDR_FLAG_NO_REPLY) ||
+	    (notice.hdr.op != NVME_IPC_OP_CTRLR_RESET) || (notice.generation != 1) ||
+	    (notice.hdr.hdr.dev_index != 0)) {
+		printf("# FAILED: the notice; got(%zd) op(%u) generation(%u)\n", got,
+		       notice.hdr.op, notice.generation);
+		goto out;
+	}
+	if (recv(f.sv_b[1], &notice, sizeof(notice), MSG_DONTWAIT) >= 0) {
+		printf("# FAILED: a client not attached was told\n");
+		goto out;
+	}
+	if ((status_nqpairs(&f) != 1) || nvme_server_stop(&f.ns, f.a, 0)) {
+		printf("# FAILED: after the reset\n");
+		goto out;
+	}
+
+	// Only the client that held it frees a lost queue pair, without a delete
+	memset(&fr, 0, sizeof(fr));
+	fr.qid = 3;
+	f.b->devs = 1;
+	err = domain(&f, f.b, &fr, NVME_IPC_OP_QPAIR_FREE, sizeof(fr), 0);
+	if (err != -ENOENT) {
+		printf("# FAILED: another client freed it; err(%d)\n", err);
+		goto out;
+	}
+	err = domain(&f, f.a, &fr, NVME_IPC_OP_QPAIR_FREE, sizeof(fr), 0);
+	if ((err != (int)sizeof(fr.hdr)) || held->conn || nvme_qid_is_allocated(f.ctrlr.qids, 3)) {
+		printf("# FAILED: free of a lost queue pair; err(%d)\n", err);
+		goto out;
+	}
+
+	// The release of a client frees its lost queue pairs too
+	held = plant(&f, f.a, 4);
+	held->lost = 1;
+	if (nvme_server_release(&f.ns, f.a) || held->conn ||
+	    nvme_qid_is_allocated(f.ctrlr.qids, 4) || status_nqpairs(&f)) {
+		printf("# FAILED: release of a lost queue pair\n");
+		goto out;
+	}
+	ret = 0;
+out:
+	fixture_term(&f);
+	return ret;
+}
+
+int
+main(void)
+{
+	struct {
+		const char *name;
+		int (*fn)(void);
+	} tests[] = {
+		{"commands_are_checked", test_commands_are_checked},
+		{"a_reset_tells_the_clients", test_a_reset_tells_the_clients},
+	};
+	int failed = 0;
+
+	printf("1..%zu\n", sizeof(tests) / sizeof(tests[0]));
+	for (size_t i = 0; i < sizeof(tests) / sizeof(tests[0]); ++i) {
+		int err = tests[i].fn();
+
+		printf("%s - %s\n", err ? "not ok" : "ok", tests[i].name);
+		failed += err ? 1 : 0;
+	}
+
+	return failed ? 1 : 0;
+}
