@@ -39,7 +39,6 @@ struct rte {
 
 struct nvme {
 	struct nvme_controller ctrlr;
-	struct nvme_dmamem_uio_ctx ctx;
 	struct nvme_qpair_cuda **ioqs;    ///< Host array of device queue-pair pointers
 	struct nvme_qpair_cuda **cu_ioqs; ///< Device array of queue-pair pointers
 	int num_queues;
@@ -156,7 +155,8 @@ nvme_term(struct nvme *nvme, struct rte *rte)
 	cuMemFree((CUdeviceptr)nvme->cu_ioqs);
 	free(nvme->ioqs);
 	if (nvme->ctrlr_alive) {
-		nvme_controller_close_dmamem_uio(&nvme->ctrlr, &nvme->ctx, &rte->host_heap);
+		nvme_controller_close_dmamem(&nvme->ctrlr, &rte->host_heap);
+		upcie_device_close(&nvme->ctrlr.dev);
 	}
 }
 
@@ -168,10 +168,16 @@ nvme_init(struct nvme *nvme, const char *bdf, struct rte *rte, int num_queues, i
 	nvme->num_queues = 0;
 	nvme->queue_depth = queue_depth;
 
-	nvme_dmamem_uio_ctx_init(&nvme->ctx);
-	err = nvme_controller_open_dmamem_uio(&nvme->ctrlr, &nvme->ctx, &rte->host_heap, bdf);
+	err = upcie_device_open_uio(&nvme->ctrlr.dev, bdf);
 	if (err) {
-		printf("FAILED: nvme_controller_open_dmamem_uio(); err(%d)\n", err);
+		printf("FAILED: upcie_device_open_uio(); err(%d)\n", err);
+		return err;
+	}
+
+	err = nvme_controller_open_dmamem(&nvme->ctrlr, &rte->host_heap);
+	if (err) {
+		printf("FAILED: nvme_controller_open_dmamem(); err(%d)\n", err);
+		upcie_device_close(&nvme->ctrlr.dev);
 		return err;
 	}
 	nvme->ctrlr_alive = 1;

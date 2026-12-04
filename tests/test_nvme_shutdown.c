@@ -6,9 +6,9 @@
  * ==========================================================
  *
  * Opens a controller on a BAR0 in host memory that a thread plays the controller behind, and
- * expects nvme_controller_shutdown_via_bar0() to write CC.SHN and wait for CSTS.SHST, and the
- * three close functions to do so before they clear CC.EN. A controller reading all ones, as a
- * removed one does, or reporting CSTS.RDY=0 is expected to be left alone without a wait.
+ * expects nvme_controller_shutdown_via_bar0() to write CC.SHN and wait for CSTS.SHST, and
+ * nvme_controller_close_dmamem() to do so before it clears CC.EN. A controller reading all ones,
+ * as a removed one does, or reporting CSTS.RDY=0 is expected to be left alone without a wait.
  *
  * No device is needed: the registers are host memory.
  */
@@ -107,6 +107,7 @@ setup(struct nvme_controller *ctrlr, struct emu *emu, pthread_t *thread, int ans
 	int err;
 
 	memset(ctrlr, 0, sizeof(*ctrlr));
+	upcie_device_init(&ctrlr->dev);
 	memset(emu, 0, sizeof(*emu));
 	emu->bar0 = bar0_map();
 	emu->cc = nvme_mmio_cc_read(emu->bar0);
@@ -437,9 +438,8 @@ check_close(const char *name, struct emu *emu, int err, int expected_err)
 }
 
 static int
-test_close_uio(void)
+test_close(void)
 {
-	struct nvme_dmamem_uio_ctx ctx = {0};
 	struct nvme_controller ctrlr;
 	struct emu emu;
 	pthread_t thread;
@@ -447,38 +447,15 @@ test_close_uio(void)
 
 	setup(&ctrlr, &emu, &thread, 1);
 
-	// pci_func_close() munmaps the region and close()s the fd; close(-1) fails with EBADF,
-	// which it ignores
-	ctx.bar0_mapped = 1;
-	ctrlr.func.bars[0].region = emu.bar0;
-	ctrlr.func.bars[0].size = 0x1000;
-	ctrlr.func.bars[0].fd = -1;
+	ctrlr.dev.func.bars[0].region = emu.bar0;
+	ctrlr.dev.func.bars[0].size = 0x1000;
+	ctrlr.dev.func.bars[0].fd = -1;
 
-	err = nvme_controller_close_dmamem_uio(&ctrlr, &ctx, NULL);
+	err = nvme_controller_close_dmamem(&ctrlr, NULL);
+	upcie_device_close(&ctrlr.dev);
 	pthread_join(thread, NULL);
 
-	return check_close("nvme_controller_close_dmamem_uio", &emu, err, 0);
-}
-
-static int
-test_close_vfio(void)
-{
-	struct nvme_dmamem_vfio_ctx ctx;
-	struct nvme_controller ctrlr;
-	struct emu emu;
-	pthread_t thread;
-	int err;
-
-	setup(&ctrlr, &emu, &thread, 1);
-
-	nvme_dmamem_vfio_ctx_init(&ctx);
-	ctx.bar0 = emu.bar0;
-	ctx.bar0_size = 0x1000;
-
-	err = nvme_controller_close_dmamem_vfio(&ctrlr, &ctx, NULL);
-	pthread_join(thread, NULL);
-
-	return check_close("nvme_controller_close_dmamem_vfio", &emu, err, 0);
+	return check_close("nvme_controller_close_dmamem", &emu, err, 0);
 }
 
 /**
@@ -486,9 +463,8 @@ test_close_vfio(void)
  * -ETIMEDOUT as nothing after the shutdown fails
  */
 static int
-test_close_vfio_unanswered(void)
+test_close_unanswered(void)
 {
-	struct nvme_dmamem_vfio_ctx ctx;
 	struct nvme_controller ctrlr;
 	struct emu emu;
 	pthread_t thread;
@@ -497,36 +473,15 @@ test_close_vfio_unanswered(void)
 	setup(&ctrlr, &emu, &thread, 0);
 	ctrlr.shutdown_timeout_ms = 50;
 
-	nvme_dmamem_vfio_ctx_init(&ctx);
-	ctx.bar0 = emu.bar0;
-	ctx.bar0_size = 0x1000;
+	ctrlr.dev.func.bars[0].region = emu.bar0;
+	ctrlr.dev.func.bars[0].size = 0x1000;
+	ctrlr.dev.func.bars[0].fd = -1;
 
-	err = nvme_controller_close_dmamem_vfio(&ctrlr, &ctx, NULL);
+	err = nvme_controller_close_dmamem(&ctrlr, NULL);
+	upcie_device_close(&ctrlr.dev);
 	pthread_join(thread, NULL);
 
-	return check_close("nvme_controller_close_dmamem_vfio (unanswered)", &emu, err,
-			   -ETIMEDOUT);
-}
-
-static int
-test_close_type1(void)
-{
-	struct nvme_dmamem_type1_ctx ctx;
-	struct nvme_controller ctrlr;
-	struct emu emu;
-	pthread_t thread;
-	int err;
-
-	setup(&ctrlr, &emu, &thread, 1);
-
-	nvme_dmamem_type1_ctx_init(&ctx);
-	ctx.bar0 = emu.bar0;
-	ctx.bar0_size = 0x1000;
-
-	err = nvme_controller_close_dmamem_type1(&ctrlr, &ctx, NULL);
-	pthread_join(thread, NULL);
-
-	return check_close("nvme_controller_close_dmamem_type1", &emu, err, 0);
+	return check_close("nvme_controller_close_dmamem (unanswered)", &emu, err, -ETIMEDOUT);
 }
 
 int
@@ -544,10 +499,8 @@ main(void)
 	failed += test_shutdown_timeout_zero();
 	failed += test_shutdown_removed();
 	failed += test_shutdown_not_ready();
-	failed += test_close_uio();
-	failed += test_close_vfio();
-	failed += test_close_vfio_unanswered();
-	failed += test_close_type1();
+	failed += test_close();
+	failed += test_close_unanswered();
 
 	return failed ? 1 : 0;
 }

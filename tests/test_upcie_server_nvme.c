@@ -77,10 +77,6 @@ struct runtime {
 	struct dmamem dmem;
 	struct dmamem_heap heap;
 	struct nvme_controller ctrlr;
-	union {
-		struct nvme_dmamem_uio_ctx uio;
-		struct nvme_dmamem_vfio_ctx vfio;
-	} attach;
 	size_t desc_off;
 	int hp_alive, iommufd_alive, ioas_alive, dmem_alive, heap_alive, ctrlr_alive, desc_alive;
 	int quit;
@@ -93,12 +89,9 @@ runtime_term(struct runtime *rt)
 		dmamem_heap_free(&rt->heap, rt->desc_off);
 	}
 	if (rt->ctrlr_alive) {
-		if (rt->vfio) {
-			nvme_controller_close_dmamem_vfio(&rt->ctrlr, &rt->attach.vfio, &rt->heap);
-		} else {
-			nvme_controller_close_dmamem_uio(&rt->ctrlr, &rt->attach.uio, &rt->heap);
-		}
+		nvme_controller_close_dmamem(&rt->ctrlr, &rt->heap);
 	}
+	upcie_device_close(&rt->ctrlr.dev);
 	if (rt->heap_alive) {
 		dmamem_heap_term(&rt->heap);
 	}
@@ -163,16 +156,17 @@ runtime_init(struct runtime *rt, const char *bdf, int vfio)
 		}
 		rt->heap_alive = 1;
 
-		nvme_dmamem_vfio_ctx_init(&rt->attach.vfio);
-		err = nvme_controller_open_dmamem_vfio(&rt->ctrlr, &rt->attach.vfio, &rt->iommufd,
-						       &rt->heap, cdev);
+		err = upcie_device_open_vfio_cdev(&rt->ctrlr.dev, cdev, &rt->iommufd);
 		if (err) {
-			printf("# FAILED: nvme_controller_open_dmamem_vfio(%s); err(%d)\n", cdev,
-			       err);
+			printf("# FAILED: upcie_device_open_vfio_cdev(%s); err(%d)\n", cdev, err);
+			return err;
+		}
+		err = nvme_controller_open_dmamem(&rt->ctrlr, &rt->heap);
+		if (err) {
+			printf("# FAILED: nvme_controller_open_dmamem(%s); err(%d)\n", cdev, err);
 			return err;
 		}
 		rt->ctrlr_alive = 1;
-		snprintf(rt->ctrlr.func.bdf, sizeof(rt->ctrlr.func.bdf), "%.12s", bdf);
 	} else {
 		if (hostmem_config_init(&rt->config) ||
 		    hostmem_hugepage_alloc(HEAP_NBYTES, &rt->hp, &rt->config)) {
@@ -194,11 +188,14 @@ runtime_init(struct runtime *rt, const char *bdf, int vfio)
 		}
 		rt->heap_alive = 1;
 
-		nvme_dmamem_uio_ctx_init(&rt->attach.uio);
-		err = nvme_controller_open_dmamem_uio(&rt->ctrlr, &rt->attach.uio, &rt->heap, bdf);
+		err = upcie_device_open_uio(&rt->ctrlr.dev, bdf);
 		if (err) {
-			printf("# FAILED: nvme_controller_open_dmamem_uio(%s); err(%d)\n", bdf,
-			       err);
+			printf("# FAILED: upcie_device_open_uio(%s); err(%d)\n", bdf, err);
+			return err;
+		}
+		err = nvme_controller_open_dmamem(&rt->ctrlr, &rt->heap);
+		if (err) {
+			printf("# FAILED: nvme_controller_open_dmamem(%s); err(%d)\n", bdf, err);
 			return err;
 		}
 		rt->ctrlr_alive = 1;
@@ -258,8 +255,7 @@ domain_handle(void *arg, struct upcie_server_conn *UPCIE_UNUSED(conn), struct up
 }
 
 /**
- * BAR0: under vfio as vfio reports it, through the device's descriptor; under
- * uio through the sysfs resource file, which holds BAR0 alone
+ * BAR0, as upcie_device_region_info() describes it
  */
 static int
 domain_region_info(void *arg, uint32_t UPCIE_UNUSED(dev_index), struct vfio_region_info *info,
@@ -268,27 +264,10 @@ domain_region_info(void *arg, uint32_t UPCIE_UNUSED(dev_index), struct vfio_regi
 	struct runtime *rt = arg;
 
 	if (info->index != VFIO_PCI_BAR0_REGION_INDEX) {
+		*fd = -1;
 		return -EINVAL;
 	}
-	*fd = rt->ctrlr.func.bars[0].fd;
-
-	if (rt->vfio) {
-		info->argsz = (uint32_t)info_nbytes;
-		if (ioctl(*fd, VFIO_DEVICE_GET_REGION_INFO, info)) {
-			*fd = -1;
-			return -errno;
-		}
-		return (info->argsz > info_nbytes) ? (int)sizeof(*info) : (int)info->argsz;
-	}
-
-	memset(info, 0, sizeof(*info));
-	info->argsz = sizeof(*info);
-	info->index = VFIO_PCI_BAR0_REGION_INDEX;
-	info->flags = VFIO_REGION_INFO_FLAG_READ | VFIO_REGION_INFO_FLAG_WRITE |
-		      VFIO_REGION_INFO_FLAG_MMAP;
-	info->size = rt->ctrlr.func.bars[0].size;
-
-	return sizeof(*info);
+	return upcie_device_region_info(&rt->ctrlr.dev, info, info_nbytes, fd);
 }
 
 static int
@@ -312,22 +291,17 @@ server(const char *bdf, const char *path, int vfio)
 	}
 	dev = &srv.devs[0];
 	snprintf(dev->status.bdf, sizeof(dev->status.bdf), "%s", bdf);
-	dev->status.vendor_id = rt.ctrlr.func.ident.vendor_id;
-	dev->status.device_id = rt.ctrlr.func.ident.device_id;
+	dev->status.vendor_id = rt.ctrlr.dev.func.ident.vendor_id;
+	dev->status.device_id = rt.ctrlr.dev.func.ident.device_id;
 	dev->status.iommu_group = -1;
 	dev->status.backend = vfio ? UPCIE_IPC_BACKEND_VFIO_CDEV : UPCIE_IPC_BACKEND_UIO;
-	dev->status.bars[0].nbytes = rt.ctrlr.func.bars[0].size;
+	dev->status.bars[0].nbytes = rt.ctrlr.dev.func.bars[0].size;
 	dev->status.bars[0].mapped = 1;
-	dev->info.argsz = sizeof(dev->info);
-	if (vfio) {
-		if (ioctl(rt.ctrlr.func.bars[0].fd, VFIO_DEVICE_GET_INFO, &dev->info)) {
-			printf("# FAILED: VFIO_DEVICE_GET_INFO; errno(%d)\n", errno);
-			runtime_term(&rt);
-			return -errno;
-		}
-	} else {
-		dev->info.flags = VFIO_DEVICE_FLAGS_PCI;
-		dev->info.num_regions = VFIO_PCI_NUM_REGIONS;
+	err = upcie_device_info(&rt.ctrlr.dev, &dev->info);
+	if (err) {
+		printf("# FAILED: upcie_device_info(); err(%d)\n", err);
+		runtime_term(&rt);
+		return err;
 	}
 	srv.ndevs = 1;
 
