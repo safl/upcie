@@ -153,7 +153,7 @@ cdev attaches a PASID to an IOAS with `VFIO_DEVICE_ATTACH_IOMMUFD_PT` and the
 flag `VFIO_DEVICE_ATTACH_PASID`. The device keeps the partitions' queues and
 doorbells apart, and the client submits to the device directly. The server
 creates the partitions and assigns them. This is the only arrangement that is
-both direct and safe, and it depends on the device.
+both delegated and safe, and it depends on the device.
 
 In the mediated arrangement the server owns the queues, the doorbells and the
 PRP lists, in memory no client maps. A client places requests in a submission
@@ -222,7 +222,7 @@ reads measure the command rate. One controller gave 4.0M IOPS, directly and
 mediated alike. Four controllers gave 12.6M to 13.7M IOPS to four or eight
 clients submitting directly, which spent 242 to 273 ns of their own cores per
 I/O, and 13.1M to 15.2M IOPS through one mediating server core, which was
-fully occupied at 66 to 76 ns per I/O. Direct clients that waited 10 to 20 us
+fully occupied at 66 to 76 ns per I/O. Clients submitting directly that waited 10 to 20 us
 after each pass reached 16.0M IOPS, the four controllers' 4.0M each, at 41
 to 49 ns per I/O, so one mediating core, not the controllers, set the 15M.
 
