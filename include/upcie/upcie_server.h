@@ -3094,6 +3094,26 @@ upcie_server_step(struct upcie_server *srv, int fd, short revents)
  *         -EDEADLK when called from inside a callback, negative errno when
  *         sending failed
  */
+/**
+ * Do what the owed command does once answered with err: a reset that
+ * succeeded clears the device's failure, and a destroy frees its channel only
+ * when it succeeded, as when answered at once
+ */
+static inline void
+upcie_server_owed_answered(struct upcie_server *srv, struct upcie_server_conn *conn, int err)
+{
+	if (conn->owed_channel) {
+		if (!err) {
+			upcie_server_channel_free(conn->owed_channel);
+		}
+		conn->owed_channel = NULL;
+	}
+	if (!err && !conn->closing && (conn->owed_cmd.op == UPCIE_IPC_OP_DEVICE_RESET) &&
+	    (conn->owed_cmd.dev_index < srv->ndevs)) {
+		srv->devs[conn->owed_cmd.dev_index].status.flags &= ~UPCIE_IPC_DEV_FLAG_FAILED;
+	}
+}
+
 static inline int
 upcie_server_send(struct upcie_server *srv, struct upcie_server_conn *conn,
 		  struct upcie_ipc_hdr *reply, uint32_t nbytes, const int *fds, uint32_t nfds)
@@ -3109,15 +3129,12 @@ upcie_server_send(struct upcie_server *srv, struct upcie_server_conn *conn,
 		pthread_mutex_unlock(&srv->lock);
 		return -EINVAL;
 	}
+	upcie_server_owed_answered(srv, conn, 0);
 	if (conn->owed_cmd.flags & UPCIE_IPC_HDR_FLAG_NO_REPLY) {
 		conn->owed = 0;
 		upcie_server_wake(srv);
 		pthread_mutex_unlock(&srv->lock);
 		return 0;
-	}
-	if (conn->owed_channel) {
-		upcie_server_channel_free(conn->owed_channel);
-		conn->owed_channel = NULL;
 	}
 	if ((nbytes < sizeof(*reply)) || (nbytes > conn->msg_nbytes_max) ||
 	    (nfds > conn->fds_max)) {
@@ -3174,10 +3191,7 @@ upcie_server_done(struct upcie_server *srv, struct upcie_server_conn *conn, int 
 		pthread_mutex_unlock(&srv->lock);
 		return -EINVAL;
 	}
-	if (conn->owed_channel) {
-		upcie_server_channel_free(conn->owed_channel);
-		conn->owed_channel = NULL;
-	}
+	upcie_server_owed_answered(srv, conn, err);
 	if (conn->closing) {
 		upcie_server_release_finish(srv, conn);
 	} else if (conn->owed_cmd.flags & UPCIE_IPC_HDR_FLAG_NO_REPLY) {
