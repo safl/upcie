@@ -121,7 +121,10 @@ connection.
 
 A server MUST admit a connection by the peer's credentials (`SO_PEERCRED`)
 before it reads from it. A server SHOULD admit, by default, only peers of its
-own user id.
+own user id. A server refuses a peer either by closing the connection before
+it reads from it, or by answering the peer's `UPCIE_IPC_OP_VERSION` with
+`EACCES` and a reason text, as section 4 describes, and closing the
+connection after it.
 
 Before `UPCIE_IPC_OP_VERSION` has been answered, a message MUST NOT be longer
 than `UPCIE_IPC_MSG_NBYTES_BASE` nor carry more than `UPCIE_IPC_FDS_BASE`
@@ -161,6 +164,10 @@ in the reply. A reply MUST have `UPCIE_IPC_HDR_TYPE_REPLY`.
 A failed command is answered with `UPCIE_IPC_HDR_FLAG_ERROR` and a positive
 errno in `error`. A failed command's reply MUST NOT carry a payload, unless its
 operation says that it does; `UPCIE_IPC_OP_VERSION` is the only one that does.
+After that payload, a failed reply MAY carry a reason text for a person to
+read, terminated, of at most `UPCIE_IPC_ERROR_TEXT_NBYTES` bytes with its
+NUL. A client MUST NOT act on the text, takes the errno as the outcome, and
+MUST accept a failed reply up to that much longer than the reply it expects.
 
 A server MUST answer a connection's commands in the order it received them. It
 MAY take as long as it needs to answer one, and MUST NOT read the
@@ -288,6 +295,8 @@ Its own statuses:
   the server closes the connection.
 * `EPROTONOSUPPORT`: the server does not speak the proposed major version; the
   reply carries the version it speaks, and the server closes the connection.
+* `EACCES`: the server does not admit the peer, as section 3 says; the server
+  closes the connection.
 
 ### UPCIE_IPC_OP_DEVICE_GET_INFO
 
@@ -392,9 +401,7 @@ reply carries no descriptor.
 
 A server MUST refuse an IOVA the client chose that overlaps a mapping, and one
 the address space does not allow. A client that chooses IOVAs learns the
-allowed ranges only from that refusal. A server MAY back the mappings of two
-clients that pass the same memory with one mapping in the address space, and
-give both the same IOVA. The reply names the mapping's description in the
+allowed ranges only from that refusal. The reply names the mapping's description in the
 heap, which without an IOMMU is a table of physical addresses, one per
 granule, or `UPCIE_IPC_DMA_MAP_NO_DESC` when the IOVA is all a client needs.
 The reply also gives the mapping's region handle, as section 11 describes.
@@ -515,7 +522,9 @@ Its own statuses:
   server does not give that arrangement, as a server without an IOMMU does
   not.
 
-The server's domain MAY refuse the attachment with an errno of its own, such
+An `UPCIE_IPC_OP_ATTACH` of a device the client is attached to answers as
+the first one did, and changes nothing. The server's domain MAY refuse the
+first attachment to a device with an errno of its own, such
 as `EBUSY` when the device takes one client at a time, or `EDQUOT` when the
 client's user holds as much as the domain lets it. A refused
 `UPCIE_IPC_OP_ATTACH` changes nothing of the client's.
@@ -597,8 +606,9 @@ mapping it reported; it reports the removal instead, and the server unmaps
 the mapping and forgets it. When the client goes, the server unmaps what the
 client reported and did not remove, since the client cannot any more. A
 server MUST refuse a report that overlaps a mapping, and MUST NOT unmap a
-reported mapping at the client's release when its range overlaps a mapping
-made after the report, so that the unmap reaches no other mapping. Neither the command nor the reply carries a descriptor.
+reported mapping, at a removal or at the client's release, when its range
+overlaps a mapping made after the report, so that the unmap reaches no other
+mapping. Neither the command nor the reply carries a descriptor.
 
 ```{literalinclude} ../../include/upcie/upcie_ipc_msg.h
 :language: c
@@ -621,10 +631,12 @@ Its own statuses:
   than `UPCIE_IPC_MAP_KIND_HOST` and `UPCIE_IPC_MAP_KIND_DMABUF`.
 * `ENOENT`: a removal names a mapping the client did not report.
 * `EEXIST`: the range overlaps a mapping.
+* `EBUSY`: a removal names a mapping whose range overlaps a mapping made after
+  the report.
+* `ENOSPC`: the server holds as many mappings as it can.
 
 A server that fails to unmap a removed mapping answers with that errno and
 keeps listing the mapping.
-* `ENOSPC`: the server holds as many mappings as it can.
 
 ### UPCIE_IPC_OP_STATUS
 
@@ -775,8 +787,7 @@ given". The domain's blob follows the entries, at
 of them and sets `UPCIE_IPC_STATUS_FLAG_MAPS_CUT`.
 
 The mappings include the regions of memory of the server's own that its domain
-gave a client, as `UPCIE_IPC_MAP_KIND_DOMAIN`. Two clients list the same IOVA
-when the server backs their mappings with one.
+gave a client, as `UPCIE_IPC_MAP_KIND_DOMAIN`.
 
 ```{literalinclude} ../../include/upcie/upcie_ipc_msg.h
 :language: c
