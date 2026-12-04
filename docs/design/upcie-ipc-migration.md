@@ -75,9 +75,11 @@ order of xNVMe pull requests:
    there would hold every client of every controller for its duration. The
    library starts no thread either way. A test runs a long admin command on
    one controller while a client of a second does `HEAP_ALLOC` and
-   `DMA_MAP`. HOMI's
-   stop returns 0 only when both deletes of the client's queues succeeded or
-   an abort was confirmed, and `UPCIE_SERVER_STOPPED` or an errno when a
+   `DMA_MAP`. HOMI's release returns an errno when a delete of a queue in
+   the heap failed or timed out, which has the base call stop before it
+   frees the client's heap memory; queues in client memory are held as
+   regions instead. HOMI's stop returns 0 only when both deletes of the
+   client's queues succeeded or an abort was confirmed, and `UPCIE_SERVER_STOPPED` or an errno when a
    delete timed out, which fails the controller for every client. A reset of
    a failed controller no longer waits for its other clients, so HOMI needs a
    path that sets the controller up again after the reset: a new admin
