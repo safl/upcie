@@ -64,7 +64,7 @@ runtime_term(struct runtime *rt)
 		dmamem_heap_free(&rt->heap, rt->desc_off);
 	}
 	if (rt->ctrlr_alive) {
-		nvme_controller_close_dmamem(&rt->ctrlr, &rt->heap);
+		nvme_controller_close(&rt->ctrlr, &rt->heap);
 	}
 	if (rt->heap_alive) {
 		dmamem_heap_term(&rt->heap);
@@ -117,9 +117,9 @@ runtime_init(struct runtime *rt, const char *bdf, uint8_t kind, uint8_t where)
 		return err;
 	}
 	rt->heap_alive = 1;
-	err = nvme_controller_open_dmamem(&rt->ctrlr, &rt->heap);
+	err = nvme_controller_open(&rt->ctrlr, &rt->heap);
 	if (err) {
-		printf("# FAILED: nvme_controller_open_dmamem(%s); err(%d)\n", bdf, err);
+		printf("# FAILED: nvme_controller_open(%s); err(%d)\n", bdf, err);
 		return err;
 	}
 	rt->ctrlr_alive = 1;

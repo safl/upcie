@@ -6,14 +6,14 @@
  * =============================================
  *
  * Opens a controller on a BAR0 in host memory with CAP.TO of 500 ms, submits an admin command
- * whose completion a thread posts after one second, and expects nvme_admin_sync_dmamem() to
+ * whose completion a thread posts after one second, and expects nvme_admin_sync() to
  * collect it.
  *
  * An admin command that does not complete: nvme_qpair_submit_sync() is expected to return
  * -EAGAIN once its timeout is up, the negative errno it documents.
  *
  * A command that timed out and completes later: the next nvme_qpair_submit_sync() or
- * nvme_admin_sync_dmamem() on the queue is expected to pass over its completion, wait for its
+ * nvme_admin_sync() on the queue is expected to pass over its completion, wait for its
  * own, and free the request of the timed-out command, so the pool does not run dry and a cid in
  * flight is not handed out again. The completion of a cid not given up on is passed over without
  * freeing it.
@@ -89,7 +89,7 @@ test_late(void)
 	assert(!err);
 
 	cmd.opc = 0x80; ///< Format NVM
-	err = nvme_admin_sync_dmamem(&ctrlr, &cmd, CID, &cpl);
+	err = nvme_admin_sync(&ctrlr, &cmd, CID, &cpl);
 
 	pthread_join(thread, NULL);
 	free(ctrlr.aq.sq);
@@ -394,20 +394,20 @@ test_admin_sync_skips(void)
 
 	memset(&cmd, 0, sizeof(cmd));
 	cmd.opc = 0x5; ///< Create I/O CQ
-	err = nvme_admin_sync_dmamem(&f.ctrlr, &cmd, CID, &cpl);
+	err = nvme_admin_sync(&f.ctrlr, &cmd, CID, &cpl);
 	top = f.ctrlr.aq.rpool->top;
 
 	fakeq_term(&f);
 
 	if (err || cpl.cid != CID || cpl.cdw0 != 0xB || top != top0) {
-		printf("FAILED: nvme_admin_sync_dmamem() after a timed-out command returned "
+		printf("FAILED: nvme_admin_sync() after a timed-out command returned "
 		       "err(%d), "
 		       "cpl.cid(%u), pool top(%zu); expected err(0), cid(%d), top(%zu)\n",
 		       err, cpl.cid, top, CID, top0);
 		return 1;
 	}
 
-	printf("PASSED: nvme_admin_sync_dmamem() frees a timed-out request and takes its own\n");
+	printf("PASSED: nvme_admin_sync() frees a timed-out request and takes its own\n");
 	return 0;
 }
 
@@ -450,7 +450,7 @@ test_free_clears_mark(void)
 
 	memset(&cmd, 0, sizeof(cmd));
 	cmd.opc = 0x5; ///< Create I/O CQ
-	err = nvme_admin_sync_dmamem(&f.ctrlr, &cmd, CID, &cpl);
+	err = nvme_admin_sync(&f.ctrlr, &cmd, CID, &cpl);
 	top = f.ctrlr.aq.rpool->top;
 
 	fakeq_term(&f);

@@ -130,10 +130,9 @@ main(int argc, char *argv[])
 		goto out_heap;
 	}
 
-	err = nvme_controller_open_dmamem(&ctrlr, &heap);
+	err = nvme_controller_open(&ctrlr, &heap);
 	if (err) {
-		fprintf(stderr, "FAIL: nvme_controller_open_dmamem() err(%d): %s\n", err,
-			strerror(-err));
+		fprintf(stderr, "FAIL: nvme_controller_open() err(%d): %s\n", err, strerror(-err));
 		goto out_dev;
 	}
 
@@ -144,37 +143,37 @@ main(int argc, char *argv[])
 		goto out_close;
 	}
 
-	err = nvme_controller_create_io_qpair_dmamem(&ctrlr, &ioq, QDEPTH + 1, &heap, &sq_offset,
-						     &cq_offset, &prp_offset);
+	err = nvme_controller_create_io_qpair(&ctrlr, &ioq, QDEPTH + 1, &heap, &sq_offset,
+					      &cq_offset, &prp_offset);
 	if (err != -ERANGE) {
 		fprintf(stderr,
 			"FAIL: depth(%d) past the request pool gave err(%d), not -ERANGE\n",
 			QDEPTH + 1, err);
 		if (!err) {
-			nvme_controller_delete_io_qpair_dmamem(&ctrlr, &ioq, &heap, sq_offset,
-							       cq_offset, prp_offset);
+			nvme_controller_delete_io_qpair(&ctrlr, &ioq, &heap, sq_offset, cq_offset,
+							prp_offset);
 		}
 		err = -EIO;
 		goto out_close;
 	}
 
-	err = nvme_controller_create_io_qpair_dmamem(&ctrlr, &ioq, QDEPTH, &heap, &sq_offset,
-						     &cq_offset, &prp_offset);
+	err = nvme_controller_create_io_qpair(&ctrlr, &ioq, QDEPTH, &heap, &sq_offset, &cq_offset,
+					      &prp_offset);
 	if (err) {
-		fprintf(stderr, "FAIL: nvme_controller_create_io_qpair_dmamem() err(%d)\n", err);
+		fprintf(stderr, "FAIL: nvme_controller_create_io_qpair() err(%d)\n", err);
 		goto out_close;
 	}
 
 	err = run_reads(&ctrlr, &ioq, &heap);
 
-	if (nvme_controller_delete_io_qpair_dmamem(&ctrlr, &ioq, &heap, sq_offset, cq_offset,
-						   prp_offset)) {
-		fprintf(stderr, "FAIL: nvme_controller_delete_io_qpair_dmamem()\n");
+	if (nvme_controller_delete_io_qpair(&ctrlr, &ioq, &heap, sq_offset, cq_offset,
+					    prp_offset)) {
+		fprintf(stderr, "FAIL: nvme_controller_delete_io_qpair()\n");
 		err = err ? err : -EIO;
 	}
 
 out_close:
-	nvme_controller_close_dmamem(&ctrlr, &heap);
+	nvme_controller_close(&ctrlr, &heap);
 out_dev:
 	upcie_device_close(&ctrlr.dev);
 out_heap:

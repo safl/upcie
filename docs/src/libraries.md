@@ -194,7 +194,7 @@ basic NVMe over PCIe.
 `nvme_controller_dmamem.h`
 : Opening and closing a controller with its queues on a `dmamem_heap`,
   whatever the backend of its device: the admin queue,
-  `nvme_admin_sync_dmamem()`, and creating and deleting I/O queue pairs.
+  `nvme_admin_sync()`, and creating and deleting I/O queue pairs.
 
 `nvme_controller_vfio_pci.h`
 : The CC.EN and CSTS.RDY enable sequence, and the CC.SHN and CSTS.SHST
@@ -204,7 +204,7 @@ basic NVMe over PCIe.
 `nvme_qpair.h`
 : A `struct nvme_qpair` for a submission and completion queue pair: enqueue,
   doorbell update, reaping completions and synchronous submission. Its memory
-  comes from `nvme_qpair_dmamem_init()`.
+  comes from `nvme_qpair_init()`.
 
 `nvme_command.h`
 : The NVMe command format and helpers for initializing common admin and I/O

@@ -155,7 +155,7 @@ nvme_term(struct nvme *nvme, struct rte *rte)
 	cuMemFree((CUdeviceptr)nvme->cu_ioqs);
 	free(nvme->ioqs);
 	if (nvme->ctrlr_alive) {
-		nvme_controller_close_dmamem(&nvme->ctrlr, &rte->host_heap);
+		nvme_controller_close(&nvme->ctrlr, &rte->host_heap);
 		upcie_device_close(&nvme->ctrlr.dev);
 	}
 }
@@ -174,9 +174,9 @@ nvme_init(struct nvme *nvme, const char *bdf, struct rte *rte, int num_queues, i
 		return err;
 	}
 
-	err = nvme_controller_open_dmamem(&nvme->ctrlr, &rte->host_heap);
+	err = nvme_controller_open(&nvme->ctrlr, &rte->host_heap);
 	if (err) {
-		printf("FAILED: nvme_controller_open_dmamem(); err(%d)\n", err);
+		printf("FAILED: nvme_controller_open(); err(%d)\n", err);
 		upcie_device_close(&nvme->ctrlr.dev);
 		return err;
 	}
