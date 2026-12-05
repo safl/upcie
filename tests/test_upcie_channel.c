@@ -4866,14 +4866,15 @@ test_a_device_the_server_opened_serves_itself(void)
 	upcie_server_use_aspace(&srv, &aspace, UPCIE_IPC_IOVA_POLICY_ALLOC, 0);
 	if ((srv.aspaces[0].kind != UPCIE_IPC_ASPACE_KIND_TYPE1) ||
 	    (srv.aspaces[0].iova_policy != UPCIE_IPC_IOVA_POLICY_VA) || (srv.aspace_fd != -1) ||
-	    srv.ops.dma_map) {
+	    (srv.ops.dma_map != upcie_server_type1_dma_map) || !srv.ops.holds_pages ||
+	    (srv.container != &aspace.container)) {
 		printf("# FAILED: use_aspace(TYPE1)\n");
 		goto out;
 	}
 	aspace.kind = UPCIE_IPC_ASPACE_KIND_NONE;
 	upcie_server_use_aspace(&srv, &aspace, UPCIE_IPC_IOVA_POLICY_ALLOC, 0);
 	if ((srv.aspaces[0].kind != UPCIE_IPC_ASPACE_KIND_NONE) ||
-	    (srv.aspaces[0].iova_policy != UPCIE_IPC_IOVA_POLICY_PHYS)) {
+	    (srv.aspaces[0].iova_policy != UPCIE_IPC_IOVA_POLICY_PHYS) || srv.ops.dma_map) {
 		printf("# FAILED: use_aspace(NONE)\n");
 		goto out;
 	}
@@ -4894,6 +4895,72 @@ out:
 	close(sv[1]);
 	upcie_device_close(&dev);
 	return ret;
+}
+
+/**
+ * The type1 mapper maps a memfd through a mapping of the server's, and answers
+ * a dma-buf with -EOPNOTSUPP; the iommufd mapper hands both to the kernel. A
+ * memfd stands in for the container and the iommufd, so the kernel's answer is
+ * -ENOTTY.
+ */
+static int
+test_the_mappers_of_an_address_space(void)
+{
+	static struct upcie_server srv;
+	struct vfio_container container = {.fd = memfd_create("container", MFD_CLOEXEC)};
+	struct iommufd iommufd = {.fd = container.fd};
+	struct upcie_ipc_dma_map cmd = {.flags = UPCIE_IPC_DMA_MAP_FLAG_READ, .size = 8192};
+	int fd = memfd_create("client", MFD_CLOEXEC);
+	uint64_t iova = 0, desc = 0, cookie = 0;
+	const struct {
+		const char *name;
+		uint32_t flags;
+		uint64_t offset;
+		int want;
+	} cases[] = {
+		{"a dma-buf", UPCIE_IPC_DMA_MAP_FLAG_READ | UPCIE_IPC_DMA_MAP_FLAG_DMABUF, 0,
+		 -EOPNOTSUPP},
+		{"no access", 0, 0, -EINVAL},
+		{"an offset within a page", UPCIE_IPC_DMA_MAP_FLAG_READ, 512, -EINVAL},
+		{"a memfd", UPCIE_IPC_DMA_MAP_FLAG_READ | UPCIE_IPC_DMA_MAP_FLAG_WRITE, 0,
+		 -ENOTTY},
+	};
+	int err;
+
+	if ((container.fd < 0) || (fd < 0) || ftruncate(fd, 8192)) {
+		return -1;
+	}
+	srv.container = &container;
+	srv.iommufd = &iommufd;
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+		cmd.flags = cases[i].flags;
+		cmd.offset = cases[i].offset;
+		err = upcie_server_type1_dma_map(&srv, fd, &cmd, 0, UPCIE_IPC_IOVA_POLICY_VA,
+						 &iova, &desc, &cookie);
+		if ((err != cases[i].want) || cookie) {
+			printf("# FAILED: type1, %s; err(%d) want(%d)\n", cases[i].name, err,
+			       cases[i].want);
+			return -1;
+		}
+	}
+
+	cmd.flags = UPCIE_IPC_DMA_MAP_FLAG_READ | UPCIE_IPC_DMA_MAP_FLAG_DMABUF;
+	cmd.offset = 0;
+	err = upcie_server_iommufd_dma_map(&srv, fd, &cmd, 0, UPCIE_IPC_IOVA_POLICY_ALLOC, &iova,
+					   &desc, &cookie);
+#ifdef IOMMU_IOAS_MAP_FILE
+	if ((err == -EOPNOTSUPP) || !err) {
+#else
+	// Headers without the ioctl give iommufd_ioas_map_file() a stub that returns -ENOTSUP
+	if (err != -ENOTSUP) {
+#endif
+		printf("# FAILED: iommufd, a dma-buf; err(%d)\n", err);
+		return -1;
+	}
+	close(fd);
+	close(container.fd);
+
+	return 0;
 }
 
 int
@@ -4971,6 +5038,7 @@ main(void)
 		{"maps_give_way_to_the_domains_blob", test_maps_give_way_to_the_domains_blob},
 		{"a_device_the_server_opened_serves_itself",
 		 test_a_device_the_server_opened_serves_itself},
+		{"the_mappers_of_an_address_space", test_the_mappers_of_an_address_space},
 		{"a_waiting_client_is_woken_once", test_a_waiting_client_is_woken_once},
 		{"a_failed_release_stops_the_device", test_a_failed_release_stops_the_device},
 		{"dma_map_arguments_are_checked", test_dma_map_arguments_are_checked},
