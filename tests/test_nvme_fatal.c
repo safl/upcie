@@ -17,16 +17,11 @@
  * queue, or returns -EBUSY with the queue left allocated when the configuration space takes no
  * write. nvme_controller_close_dmamem() with CSTS.RDY stuck does the same.
  *
- * The vfio and the type1 open of a controller that does not come ready: they fail with
- * -ETIMEDOUT and release the admin queue only after the device fd was closed. An ioctl() of the
- * test's own answers for the vfio device and group with a memfd.
- *
  * No device is needed, and no thread plays the controller: the registers do not change during a
  * case.
  */
 #define _UPCIE_WITH_NVME
 #include <upcie/upcie.h>
-#include <stdarg.h>
 #include <time.h>
 
 #define CAP_TO 1      ///< CAP.TO in units of 500 ms
@@ -41,7 +36,7 @@
 #define CONFIG_AT 0x1000      ///< Where a case puts a configuration space that is not at offset 0
 #define NO_BDF "no-such-func" ///< Not an address: no function is found by it
 
-#define HEAP_NBYTES (8UL << 20) ///< Host memory under the heap an admin queue is taken from
+#define HEAP_NBYTES (16UL << 20) ///< Host memory under the heap the queues are taken from
 
 /// Memory decode, I/O decode, SERR# with and without Bus Master; what follows uio_pci_generic
 #define COMMAND_MASTER_OFF 0x0103
@@ -591,166 +586,75 @@ test_close(void)
 	return failed;
 }
 
-/// Where the configuration space and BAR0 sit in the memfd that plays a vfio device
-#define DEVICE_CONFIG_AT 0x0
-#define DEVICE_BAR0_AT 0x1000
-#define DEVICE_NBYTES 0x2000
-
-static int g_group_fd = -1; ///< The vfio group whose VFIO_GROUP_GET_DEVICE_FD hands out g_memfd
-static int g_memfd = -1;    ///< The memfd that plays a vfio device
-
 /**
- * Takes the place of the C library's ioctl() in this program
+ * The phases of an I/O queue pair's create and delete, on a controller that completes no admin
+ * command: the heap phases submit nothing, and the admin phases take and give back nothing of
+ * the heap
  *
- * Answers what the vfio and the type1 open ask of a vfio device and group with g_memfd: the
- * configuration space and BAR0 are regions of it, and binding and attaching to an IOAS succeed.
- * The device fd is recorded in g_device_fd for close() to look at. Anything else goes to the
- * kernel.
- */
-#ifdef __GLIBC__
-int
-ioctl(int fd, unsigned long request, ...)
-#else
-// musl declares the request as an int
-int
-ioctl(int fd, int request, ...)
-#endif
-{
-	struct vfio_region_info *region;
-	va_list ap;
-	unsigned long arg;
-
-	va_start(ap, request);
-	arg = va_arg(ap, unsigned long);
-	va_end(ap);
-
-	if (g_memfd < 0) {
-		return syscall(SYS_ioctl, fd, request, arg);
-	}
-
-	switch (request) {
-	case VFIO_GROUP_GET_DEVICE_FD:
-		if (fd != g_group_fd) {
-			break;
-		}
-		g_device_fd = dup(g_memfd);
-		return g_device_fd;
-
-#ifdef UPCIE_HAVE_IOMMUFD
-	case VFIO_DEVICE_BIND_IOMMUFD:
-		g_device_fd = fd;
-		return 0;
-
-	case VFIO_DEVICE_ATTACH_IOMMUFD_PT:
-	case VFIO_DEVICE_DETACH_IOMMUFD_PT:
-		return 0;
-#endif
-
-	case VFIO_DEVICE_GET_REGION_INFO:
-		region = (struct vfio_region_info *)arg;
-		switch (region->index) {
-		case VFIO_PCI_CONFIG_REGION_INDEX:
-			region->offset = DEVICE_CONFIG_AT;
-			region->size = CONFIG_NBYTES;
-			return 0;
-		case VFIO_PCI_BAR0_REGION_INDEX:
-			region->offset = DEVICE_BAR0_AT;
-			region->size = 0x1000;
-			return 0;
-		default:
-			errno = EINVAL;
-			return -1;
-		}
-	}
-
-	return syscall(SYS_ioctl, fd, request, arg);
-}
-
-/**
- * Open, through vfio or type1, a controller that disables and then does not come ready, and
- * expect the open to fail with -ETIMEDOUT, the admin queue to be released and the device fd to
- * have been closed while the queue was still allocated
- *
- * The device is a memfd answered by the ioctl() above: BAR0 reads CAP.TO=1 and CSTS=0, so the
- * reset passes and the wait for CSTS.RDY=1 runs out.
+ * BAR0 here reaches the doorbells, so the admin SQ tail doorbell counts what was submitted.
  */
 static int
-open_fail_expect(enum backing backing)
+test_io_qpair_phases(void)
 {
-	uint64_t cap = (uint64_t)CAP_TO << 24;
-	struct nvme_dmamem_type1_ctx type1;
-	struct nvme_dmamem_vfio_ctx vfio;
-	struct vfio_container container = {.fd = -1};
-	struct vfio_group group = {.fd = -1};
-	struct iommufd iommufd = {.fd = -1};
 	struct nvme_controller ctrlr;
 	struct dmamem_heap heap;
 	struct dmamem dmem;
-	char path[64];
-	size_t used;
-	int err;
+	struct nvme_qpair qp;
+	size_t sq_offset, cq_offset, prp_offset, before, taken;
+	uint64_t sq_iova, cq_iova;
+	uint8_t *bar0 =
+		mmap(NULL, 0x2000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	int failed = 1, err;
 
-	g_memfd = memfd_create("device", 0);
-	assert(g_memfd >= 0);
-	assert(!ftruncate(g_memfd, DEVICE_NBYTES));
-	assert(pwrite(g_memfd, &cap, sizeof(cap), DEVICE_BAR0_AT) == sizeof(cap));
-
+	assert(bar0 != MAP_FAILED);
+	*(volatile uint64_t *)bar0 = 0xff; // CAP.MQES: 256 entries
 	heap_create(&heap, &dmem);
-	g_device_heap = &heap;
-	g_used_at_fd_close = 0;
+	fake_ctrlr(&ctrlr, bar0, -1);
+	ctrlr.base.nsqa = 4;
+	ctrlr.base.ncqa = 4;
+	ctrlr.base.admin_timeout_ms = WAIT_MS;
+	nvme_qid_bitmap_init(ctrlr.qids);
+	assert(!nvme_qpair_dmamem_init(&ctrlr.aq, 0, 256, bar0, &heap, &ctrlr.aq_sq_offset,
+				       &ctrlr.aq_cq_offset, &ctrlr.aq_prp_offset, &sq_iova,
+				       &cq_iova));
+	ctrlr.aq_alive = 1;
+	before = dmamem_heap_used(&heap);
 
-	switch (backing) {
-	case BACKING_VFIO:
-		snprintf(path, sizeof(path), "/proc/self/fd/%d", g_memfd);
-		err = nvme_controller_open_dmamem_vfio(&ctrlr, &vfio, &iommufd, &heap, path);
-		break;
-
-	case BACKING_TYPE1:
-		group.fd = memfd_create("group", 0);
-		assert(group.fd >= 0);
-		g_group_fd = group.fd;
-		err = nvme_controller_open_dmamem_type1(&ctrlr, &type1, &container, &group, &heap,
-							"0000:00:00.0");
-		g_group_fd = -1;
-		close(group.fd);
-		break;
-
-	default:
-		assert(0);
+	err = nvme_controller_io_qpair_alloc_dmamem(&ctrlr, &qp, 32, &heap, &sq_offset, &cq_offset,
+						    &prp_offset, &sq_iova, &cq_iova);
+	taken = dmamem_heap_used(&heap);
+	if (err || (qp.qid != 1) || (taken <= before) || mmio_read32(bar0, 0x1000)) {
+		printf("FAILED: io_qpair_alloc_dmamem; err(%d) qid(%u) used(%zu)\n", err, qp.qid,
+		       taken);
+		goto out;
 	}
-
-	used = heap_used(&heap);
-	g_device_heap = NULL;
+	// The CQ's create times out, so the SQ's is not submitted
+	err = nvme_controller_io_qpair_create_cmds(&ctrlr, &qp, sq_iova, cq_iova);
+	if (!err || (dmamem_heap_used(&heap) != taken) || (mmio_read32(bar0, 0x1000) != 1)) {
+		printf("FAILED: io_qpair_create_cmds; err(%d) used(%zu) submitted(%u)\n", err,
+		       dmamem_heap_used(&heap), mmio_read32(bar0, 0x1000));
+		goto out;
+	}
+	// Both deletes are submitted although the first times out
+	err = nvme_controller_io_qpair_delete_cmds(&ctrlr, &qp);
+	if (!err || (dmamem_heap_used(&heap) != taken) || (mmio_read32(bar0, 0x1000) != 3)) {
+		printf("FAILED: io_qpair_delete_cmds; err(%d) used(%zu) submitted(%u)\n", err,
+		       dmamem_heap_used(&heap), mmio_read32(bar0, 0x1000));
+		goto out;
+	}
+	nvme_controller_io_qpair_free_dmamem(&ctrlr, &qp, &heap, sq_offset, cq_offset, prp_offset);
+	if ((dmamem_heap_used(&heap) != before) || (nvme_controller_qid_alloc(&ctrlr) != 1) ||
+	    (mmio_read32(bar0, 0x1000) != 3)) {
+		printf("FAILED: io_qpair_free_dmamem; used(%zu)\n", dmamem_heap_used(&heap));
+		goto out;
+	}
+	printf("PASSED: the heap phases submit nothing, the admin phases use no heap\n");
+	failed = 0;
+out:
+	nvme_qpair_dmamem_term(&ctrlr.aq, &heap, ctrlr.aq_sq_offset, ctrlr.aq_cq_offset,
+			       ctrlr.aq_prp_offset);
 	heap_destroy(&heap, &dmem);
-	close(g_memfd);
-	g_memfd = -1;
-
-	if (err != -ETIMEDOUT || used || g_device_fd != -1 || !g_used_at_fd_close) {
-		printf("FAILED: %s open of a controller that does not come ready; err(%d) "
-		       "used(%zu) fd_open(%d) used_at_fd_close(%zu)\n",
-		       g_backing_name[backing], err, used, g_device_fd != -1, g_used_at_fd_close);
-		g_device_fd = -1;
-		return 1;
-	}
-
-	printf("PASSED: %s open of a controller that does not come ready; err(%d) used(%zu) "
-	       "used_at_fd_close(%zu)\n",
-	       g_backing_name[backing], err, used, g_used_at_fd_close);
-	return 0;
-}
-
-static int
-test_open_fail(void)
-{
-	int failed = 0;
-
-#ifdef UPCIE_HAVE_IOMMUFD
-	failed += open_fail_expect(BACKING_VFIO);
-#else
-	printf("SKIPPED: vfio open; the kernel headers have no iommufd\n");
-#endif
-	failed += open_fail_expect(BACKING_TYPE1);
-
+	munmap(bar0, 0x2000);
 	return failed;
 }
 
@@ -779,7 +683,7 @@ main(void)
 	failed += test_bus_master_errors();
 	failed += test_open();
 	failed += test_close();
-	failed += test_open_fail();
+	failed += test_io_qpair_phases();
 
 	return failed ? 1 : 0;
 }

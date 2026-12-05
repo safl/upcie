@@ -343,6 +343,160 @@ nvme_admin_sync_dmamem(struct nvme_controller *ctrlr, struct nvme_command *cmd, 
 }
 
 /**
+ * Take a qid and the heap memory of an I/O queue pair, without telling the
+ * controller
+ *
+ * The first of the four phases that nvme_controller_create_io_qpair_dmamem_at()
+ * and nvme_controller_delete_io_qpair_dmamem() run in order. The two phases
+ * that use the heap, this one and nvme_controller_io_qpair_free_dmamem(),
+ * submit no admin command, and the two that submit admin commands,
+ * nvme_controller_io_qpair_create_cmds() and
+ * nvme_controller_io_qpair_delete_cmds(), use no heap. A caller that runs admin
+ * commands on a thread of its own thereby guards the heap with a lock that no
+ * admin command holds.
+ *
+ * @param ctrlr An opened controller; its qid comes from ctrlr->qids
+ * @param qp Queue pair to populate; fully memset before use
+ * @param sq_iova_out On success, the IOVA of the dmamem SQ
+ * @param cq_iova_out On success, the IOVA of the dmamem CQ
+ *
+ * @return 0 on success; -ENOMEM when no queue identifier is free; as
+ *         nvme_qpair_dmamem_init() otherwise, with nothing taken
+ */
+static inline int
+nvme_controller_io_qpair_alloc_dmamem(struct nvme_controller *ctrlr, struct nvme_qpair *qp,
+				      uint16_t depth, struct dmamem_heap *heap,
+				      size_t *sq_offset_out, size_t *cq_offset_out,
+				      size_t *prp_offset_out, uint64_t *sq_iova_out,
+				      uint64_t *cq_iova_out)
+{
+	uint16_t qid;
+	int err;
+
+	err = nvme_controller_qid_alloc(ctrlr);
+	if (err < 0) {
+		return err;
+	}
+	qid = err;
+
+	err = nvme_qpair_dmamem_init(qp, qid, depth, ctrlr->dev.func.bars[0].region, heap,
+				     sq_offset_out, cq_offset_out, prp_offset_out, sq_iova_out,
+				     cq_iova_out);
+	if (err) {
+		UPCIE_DEBUG("FAILED: nvme_qpair_dmamem_init(io); err(%d)", err);
+		nvme_qid_free(ctrlr->qids, qid);
+		return err;
+	}
+
+	return 0;
+}
+
+/**
+ * Give back the qid and the heap memory of nvme_controller_io_qpair_alloc_dmamem()
+ *
+ * Only once the controller no longer reaches the queues: before
+ * nvme_controller_io_qpair_create_cmds(), after it failed, or after
+ * nvme_controller_io_qpair_delete_cmds() succeeded.
+ */
+static inline void
+nvme_controller_io_qpair_free_dmamem(struct nvme_controller *ctrlr, struct nvme_qpair *qp,
+				     struct dmamem_heap *heap, size_t sq_offset, size_t cq_offset,
+				     size_t prp_offset)
+{
+	uint16_t qid = qp->qid;
+
+	nvme_qpair_dmamem_term(qp, heap, sq_offset, cq_offset, prp_offset);
+	nvme_qid_free(ctrlr->qids, qid);
+}
+
+/**
+ * Submit Create I/O Completion Queue and Create I/O Submission Queue for qp
+ *
+ * The controller reads submissions from sq_iova and completes into cq_iova.
+ * When the SQ's create fails, the CQ is deleted again. Uses no heap.
+ *
+ * @return 0 on success; -EIO when the controller refused a create; as
+ *         nvme_admin_sync_dmamem() otherwise
+ */
+static inline int
+nvme_controller_io_qpair_create_cmds(struct nvme_controller *ctrlr, const struct nvme_qpair *qp,
+				     uint64_t sq_iova, uint64_t cq_iova)
+{
+	struct nvme_command cmd = {0};
+	struct nvme_completion cpl = {0};
+	int err;
+
+	cmd.opc = 0x5; /* Create I/O Completion Queue */
+	cmd.prp1 = cq_iova;
+	cmd.cdw10 = ((uint32_t)(qp->depth - 1) << 16) | qp->qid;
+	cmd.cdw11 = 0x1; /* Physically contiguous, no interrupts */
+	err = nvme_admin_sync_dmamem(ctrlr, &cmd, 2, &cpl);
+	if (err) {
+		UPCIE_DEBUG("FAILED: CREATE_IO_CQ(qid=%u); err(%d)", qp->qid, err);
+		return err;
+	}
+
+	memset(&cmd, 0, sizeof(cmd));
+	memset(&cpl, 0, sizeof(cpl));
+	cmd.opc = 0x1; /* Create I/O Submission Queue */
+	cmd.prp1 = sq_iova;
+	cmd.cdw10 = ((uint32_t)(qp->depth - 1) << 16) | qp->qid;
+	cmd.cdw11 = ((uint32_t)qp->qid << 16) | 0x1; /* CQID | physically contiguous */
+	err = nvme_admin_sync_dmamem(ctrlr, &cmd, 3, &cpl);
+	if (err) {
+		struct nvme_command drop = {0};
+		struct nvme_completion drop_cpl = {0};
+
+		UPCIE_DEBUG("FAILED: CREATE_IO_SQ(qid=%u); err(%d)", qp->qid, err);
+		drop.opc = 0x4; /* Delete I/O Completion Queue */
+		drop.cdw10 = qp->qid;
+		(void)nvme_admin_sync_dmamem(ctrlr, &drop, 4, &drop_cpl);
+		return err;
+	}
+
+	return 0;
+}
+
+/**
+ * Submit Delete I/O Submission Queue and Delete I/O Completion Queue for qp
+ *
+ * Both are submitted, also when the first fails. Uses no heap. After an error
+ * the controller may still reach the queues, so their memory and qid are kept
+ * for the life of the runtime rather than given back.
+ *
+ * @return 0 when the controller let go, the first delete's error otherwise
+ */
+static inline int
+nvme_controller_io_qpair_delete_cmds(struct nvme_controller *ctrlr, const struct nvme_qpair *qp)
+{
+	struct nvme_command cmd = {0};
+	struct nvme_completion cpl = {0};
+	int first_err = 0;
+	int err;
+
+	cmd.opc = 0x0; /* Delete I/O Submission Queue */
+	cmd.cdw10 = qp->qid;
+	err = nvme_admin_sync_dmamem(ctrlr, &cmd, 5, &cpl);
+	if (err) {
+		first_err = err;
+	}
+
+	memset(&cmd, 0, sizeof(cmd));
+	memset(&cpl, 0, sizeof(cpl));
+	cmd.opc = 0x4; /* Delete I/O Completion Queue */
+	cmd.cdw10 = qp->qid;
+	err = nvme_admin_sync_dmamem(ctrlr, &cmd, 6, &cpl);
+	if (err && !first_err) {
+		first_err = err;
+	}
+	if (first_err) {
+		UPCIE_DEBUG("FAILED: delete(qid=%u); err(%d)", qp->qid, first_err);
+	}
+
+	return first_err;
+}
+
+/**
  * Create an I/O queue pair on the dmamem path, with the SQ and CQ where the caller says
  *
  * As nvme_controller_create_io_qpair_dmamem(), but the controller reads
@@ -375,68 +529,24 @@ nvme_controller_create_io_qpair_dmamem_at(struct nvme_controller *ctrlr, struct 
 					  size_t *prp_offset_out, uint64_t sq_iova,
 					  uint64_t cq_iova)
 {
-	struct nvme_command cmd = {0};
-	struct nvme_completion cpl = {0};
 	uint64_t sq_dmamem_iova = 0, cq_dmamem_iova = 0;
-	uint16_t qid;
 	int err;
 
-	err = nvme_controller_qid_alloc(ctrlr);
-	if (err < 0) {
+	err = nvme_controller_io_qpair_alloc_dmamem(ctrlr, qp, depth, heap, sq_offset_out,
+						    cq_offset_out, prp_offset_out, &sq_dmamem_iova,
+						    &cq_dmamem_iova);
+	if (err) {
 		return err;
 	}
-	qid = err;
-
-	err = nvme_qpair_dmamem_init(qp, qid, depth, ctrlr->dev.func.bars[0].region, heap,
-				     sq_offset_out, cq_offset_out, prp_offset_out, &sq_dmamem_iova,
-				     &cq_dmamem_iova);
+	err = nvme_controller_io_qpair_create_cmds(ctrlr, qp, sq_iova ? sq_iova : sq_dmamem_iova,
+						   cq_iova ? cq_iova : cq_dmamem_iova);
 	if (err) {
-		UPCIE_DEBUG("FAILED: nvme_qpair_dmamem_init(io); err(%d)", err);
-		nvme_qid_free(ctrlr->qids, qid);
+		nvme_controller_io_qpair_free_dmamem(ctrlr, qp, heap, *sq_offset_out,
+						     *cq_offset_out, *prp_offset_out);
 		return err;
-	}
-	if (!sq_iova) {
-		sq_iova = sq_dmamem_iova;
-	}
-	if (!cq_iova) {
-		cq_iova = cq_dmamem_iova;
-	}
-
-	memset(&cmd, 0, sizeof(cmd));
-	cmd.opc = 0x5; /* Create I/O Completion Queue */
-	cmd.prp1 = cq_iova;
-	cmd.cdw10 = ((uint32_t)(depth - 1) << 16) | qid;
-	cmd.cdw11 = 0x1; /* Physically contiguous, no interrupts */
-	err = nvme_admin_sync_dmamem(ctrlr, &cmd, 2, &cpl);
-	if (err) {
-		UPCIE_DEBUG("FAILED: CREATE_IO_CQ(qid=%u); err(%d)", qid, err);
-		goto rollback_qpair;
-	}
-
-	memset(&cmd, 0, sizeof(cmd));
-	memset(&cpl, 0, sizeof(cpl));
-	cmd.opc = 0x1; /* Create I/O Submission Queue */
-	cmd.prp1 = sq_iova;
-	cmd.cdw10 = ((uint32_t)(depth - 1) << 16) | qid;
-	cmd.cdw11 = ((uint32_t)qid << 16) | 0x1; /* CQID | physically contiguous */
-	err = nvme_admin_sync_dmamem(ctrlr, &cmd, 3, &cpl);
-	if (err) {
-		struct nvme_command drop = {0};
-		struct nvme_completion drop_cpl = {0};
-
-		UPCIE_DEBUG("FAILED: CREATE_IO_SQ(qid=%u); err(%d)", qid, err);
-		drop.opc = 0x4; /* Delete I/O Completion Queue */
-		drop.cdw10 = qid;
-		(void)nvme_admin_sync_dmamem(ctrlr, &drop, 4, &drop_cpl);
-		goto rollback_qpair;
 	}
 
 	return 0;
-
-rollback_qpair:
-	nvme_qpair_dmamem_term(qp, heap, *sq_offset_out, *cq_offset_out, *prp_offset_out);
-	nvme_qid_free(ctrlr->qids, qid);
-	return err;
 }
 
 /**
@@ -520,37 +630,15 @@ nvme_controller_delete_io_qpair_dmamem(struct nvme_controller *ctrlr, struct nvm
 				       struct dmamem_heap *heap, size_t sq_offset,
 				       size_t cq_offset, size_t prp_offset)
 {
-	struct nvme_command cmd = {0};
-	struct nvme_completion cpl = {0};
-	uint16_t qid = qp->qid;
-	int first_err = 0;
 	int err;
 
-	cmd.opc = 0x0; /* Delete I/O Submission Queue */
-	cmd.cdw10 = qid;
-	err = nvme_admin_sync_dmamem(ctrlr, &cmd, 5, &cpl);
-	if (err && !first_err) {
-		first_err = err;
+	err = nvme_controller_io_qpair_delete_cmds(ctrlr, qp);
+	if (err) {
+		UPCIE_DEBUG("FAILED: delete(qid=%u); err(%d), keeping its memory and its id",
+			    qp->qid, err);
+		return err;
 	}
-
-	memset(&cmd, 0, sizeof(cmd));
-	memset(&cpl, 0, sizeof(cpl));
-	cmd.opc = 0x4; /* Delete I/O Completion Queue */
-	cmd.cdw10 = qid;
-	err = nvme_admin_sync_dmamem(ctrlr, &cmd, 6, &cpl);
-	if (err && !first_err) {
-		first_err = err;
-	}
-
-	if (first_err) {
-		UPCIE_DEBUG("FAILED: delete(qid=%u); err(%d), keeping its memory and its id", qid,
-			    first_err);
-
-		return first_err;
-	}
-
-	nvme_qpair_dmamem_term(qp, heap, sq_offset, cq_offset, prp_offset);
-	nvme_qid_free(ctrlr->qids, qid);
+	nvme_controller_io_qpair_free_dmamem(ctrlr, qp, heap, sq_offset, cq_offset, prp_offset);
 
 	return 0;
 }
