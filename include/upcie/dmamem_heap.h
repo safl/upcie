@@ -374,6 +374,21 @@ dmamem_heap_free(struct dmamem_heap *heap, size_t offset)
 }
 
 /**
+ * Return the bytes of the heap's allocations, alignment padding included
+ */
+static inline size_t
+dmamem_heap_used(const struct dmamem_heap *heap)
+{
+	size_t used = 0;
+
+	for (const struct dmamem_heap_block *b = heap ? heap->freelist : NULL; b; b = b->next) {
+		used += b->free ? 0 : b->size;
+	}
+
+	return used;
+}
+
+/**
  * Return the address of an allocation in the space the dmamem describes.
  *
  * A CPU pointer for host-backed dmamems, a device pointer for GPU-backed
