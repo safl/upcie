@@ -81,6 +81,7 @@ thread_test_sources = files(
   'test_nvme_admin_timeout.c',
   'test_upcie_channel.c',
   'test_upcie_server.c',
+  'test_upcie_ipc_conform.c',
   'test_nvme_shutdown.c',
 )
 foreach src : thread_test_sources

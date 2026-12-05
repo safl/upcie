@@ -51,6 +51,7 @@ extern "C" {
 #include <fcntl.h>
 #include <inttypes.h>
 #include <linux/memfd.h>
+#include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -115,6 +116,7 @@ extern "C" {
 #include <upcie/upcie_ipc.h>
 #include <upcie/upcie_ipc_mem.h>
 #include <upcie/upcie_server.h>
+#include <upcie/upcie_ipc_conform.h>
 
 // uPCIe NVMe libraries
 #ifdef _UPCIE_WITH_NVME
