@@ -8,10 +8,12 @@ only its mappers have run against an IOMMU and a device.
 
 ## 1. What the protocol must settle before 0.1
 
-A release of uPCIe that carries upcie_ipc is the first step of both
-migrations, as protocol version 0.1. A version 0.x is not stable, and both
-ends must speak the same one, so each change of the wire format costs every
-project a coordinated update. The items below change the wire format or the
+A release of uPCIe that carries upcie_ipc, as protocol version 0.1, comes
+after both migrations: xNVMe with HOMI and oXIO work end to end on the
+protocol first, built against the unreleased `wip`, so that what they find
+changes the wire format before anything is released. A version 0.x is not
+stable, and both ends must speak the same one, so each change of the wire
+format after a release costs every project a coordinated update. The items below change the wire format or the
 server base, so they are settled before 0.1. Each names who
 needs it and a proposal; the ones marked as a decision are for the
 maintainer.
@@ -51,8 +53,8 @@ xNVMe ships its client and server together, and serves the old socket beside
 the new one for one release, as section 3 of `device-servers.md` says. The
 order of xNVMe pull requests:
 
-1. Bump `subprojects/upcie.wrap` to the uPCIe release of section 1. The
-   NVMe backend opens a `struct upcie_aspace` with the heap's memory, opens
+1. Build against uPCIe's `wip`, and bump `subprojects/upcie.wrap` to the
+   release of section 1 once it exists. The NVMe backend opens a `struct upcie_aspace` with the heap's memory, opens
    each device into it with `upcie_aspace_device_open()`, into `ctrlr->dev`,
    and then opens the controller with `nvme_controller_open_dmamem()`;
    the three `nvme_controller_open_dmamem_*()` functions and their context
