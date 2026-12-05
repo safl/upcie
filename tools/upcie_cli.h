@@ -18,4 +18,15 @@
 int
 upcie_perf(int argc, char **argv);
 
+/**
+ * Runs 'upcie conform'
+ *
+ * @param argc The number of arguments after 'conform'
+ * @param argv The arguments after 'conform'
+ *
+ * @return The exit status of the command
+ */
+int
+upcie_conform(int argc, char **argv);
+
 #endif

@@ -8,10 +8,12 @@ Usage: test_frontend.py <upcie> <builtin>...
 The built-ins are those tools/meson.build lists, in the order of g_cli_builtins in tools/upcie.c.
 """
 import os
+import socket
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 
 
 def run(upcie, args, env):
@@ -36,6 +38,24 @@ def check(what, cond, proc=None):
     if proc is not None:
         print(f"  exit {proc.returncode}\n  stdout: {proc.stdout!r}\n  stderr: {proc.stderr!r}")
     return 1
+
+
+def closing_server(path):
+    """A SOCK_SEQPACKET server that closes every connection unanswered"""
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    sock.bind(path)
+    sock.listen(16)
+
+    def serve():
+        while True:
+            try:
+                conn, _ = sock.accept()
+            except OSError:
+                return
+            conn.close()
+
+    threading.Thread(target=serve, daemon=True).start()
+    return sock
 
 
 def main():
@@ -133,6 +153,13 @@ def main():
             (["perf", "--reps", "0"], "'upcie perf' refuses --reps 0"),
             (["perf", "--section", "nosuch"], "'upcie perf' refuses an unknown section"),
             (["perf", "a", "b"], "'upcie perf' takes one device"),
+            (["conform"], "'upcie conform' needs a socket"),
+            (["conform", "a", "b"], "'upcie conform' takes one socket"),
+            (["conform", "a", "--timeout-ms", "0"], "'upcie conform' refuses --timeout-ms 0"),
+            (
+                ["conform", os.path.join(tmp, "nosuch.sock")],
+                "'upcie conform' fails without a server",
+            ),
         ]:
             proc = run(upcie, args, env)
             fails += check(what, proc.returncode == 1, proc)
@@ -150,6 +177,40 @@ def main():
             proc.returncode == 0 and proc.stdout.startswith("Usage: upcie perf"),
             proc,
         )
+
+        proc = run(upcie, ["conform", "--help"], env)
+        fails += check(
+            "'upcie conform --help' prints the usage",
+            proc.returncode == 0 and proc.stdout.startswith("Usage: upcie conform"),
+            proc,
+        )
+
+        # Against a server that closes every connection, "version" fails and
+        # "posted_before_version" passes, as a posted command ends the connection
+        sock_path = os.path.join(tmp, "closing.sock")
+        server = closing_server(sock_path)
+        conform = ["conform", sock_path, "--timeout-ms", "200"]
+        proc = run(upcie, conform + ["--expect-fail", "version"], env)
+        fails += check(
+            "'upcie conform --expect-fail' marks the expected failure TODO",
+            proc.returncode == 1
+            and "\nnot ok 1 - version # TODO " in "\n" + proc.stdout
+            and "posted_before_version\n" in proc.stdout,
+            proc,
+        )
+        proc = run(upcie, conform + ["--expect-fail", "posted_before_version"], env)
+        fails += check(
+            "'upcie conform --expect-fail' on a check that passes fails",
+            proc.returncode == 1 and "posted_before_version # TODO passed" in proc.stdout,
+            proc,
+        )
+        proc = run(upcie, conform + ["--expect-fail", "nosuch"], env)
+        fails += check(
+            "'upcie conform --expect-fail' of an unknown check fails",
+            proc.returncode == 1 and "no check named 'nosuch'" in proc.stderr,
+            proc,
+        )
+        server.close()
 
         proc = run(upcie, ["perf", "--section", "lookup", "--reps", "1"], env)
         ok = proc.returncode == 0

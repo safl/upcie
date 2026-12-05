@@ -48,6 +48,7 @@ cli_test(int argc, char **argv);
  * prints these in this order
  */
 static const struct cli_builtin g_cli_builtins[] = {
+	{"conform", "Check a device server against the protocol", upcie_conform},
 	{"perf", "Time IOMMU mappings, heaps and address lookups", upcie_perf},
 	{"test", "Run an installed test program, or list them", cli_test},
 };
