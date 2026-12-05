@@ -136,8 +136,17 @@ order of xNVMe pull requests:
    xNVMe's perf-buf results with that `maps_max`, for register, heap and
    lookup, before and after, with more than one thread, so that the cost is
    known before it is merged.
-6. The GPU paths: a dma-buf mapped per controller, and queues placed in it.
-   Only HIP has a CI job; served CUDA stays uncovered.
+6. The removal of the upcie-cuda and upcie-hip backends, decided on
+   2026-12-05. It lands before step 5, so that the host client of step 5
+   has no GPU backend to carry. The upcie backend keeps the setup that
+   names no GPU vendor: `xnvme_buf_register_dmabuf()` for memory,
+   `xnvme_queue_desc_create()` and `xnvme_queue_desc_doorbells()` for I/O
+   that an accelerator initiates, and `xnvme_queue_init_mirrored()` for
+   I/O that an accelerator assists. The CUDA and HIP code becomes one
+   library of GPU kernels per vendor, outside libxnvme, built on uPCIe's
+   `cudamem_*` and `hipmem_*` helpers. In the served case a GPU client
+   still needs a way to reach the controller's doorbells, which the
+   protocol does not give yet.
 7. `libxnvme_cplane.h` over the observer STATUS, with its signatures
    unchanged. It can land before step 5.
 8. One release later, the removal of the `nvme_cplane` listener, the
