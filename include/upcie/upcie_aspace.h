@@ -19,7 +19,7 @@
  * another iommufd, or attached to another IOAS.
  *
  * In both IOMMU kinds memory is mapped at an IOVA equal to its address, as
- * UPCIE_IPC_IOVA_POLICY_VA describes, unless upcie_aspace_open_opts() places
+ * UPCIE_IPC_IOVA_POLICY_VA describes, unless upcie_aspace_open() places
  * the memory of the open at an IOVA base: where the IOMMU rejects the address,
  * or where the driver keeps that range of IOVAs for other memory. A type1 container takes mappings
  * only while a group is in it, so there the memory of the open is mapped when the first device
@@ -71,7 +71,7 @@ enum upcie_aspace_iova {
 };
 
 /**
- * Options of upcie_aspace_open_opts(); zeroed, they open an address space of
+ * Options of upcie_aspace_open(); zeroed, they open an address space of
  * upcie_aspace_kind_auto() without memory
  */
 struct upcie_aspace_opts {
@@ -263,7 +263,11 @@ upcie_aspace_mem_init(struct upcie_aspace *aspace, struct upcie_aspace_mem *mem,
 }
 
 /**
- * Open an address space as upcie_aspace_open() does, with the options of opts
+ * Open an address space with opts->nbytes of hugepage memory its devices reach
+ *
+ * opts->nbytes is a multiple of the hugepage size, or 0 for no memory. Without
+ * an IOMMU the physical addresses come from pagemap, which needs
+ * CAP_SYS_ADMIN.
  *
  * An IOMMU rejects an IOVA above its aperture or in a reserved range, and a
  * driver may keep a range of IOVAs for memory of its own. Under
@@ -277,11 +281,13 @@ upcie_aspace_mem_init(struct upcie_aspace *aspace, struct upcie_aspace_mem *mem,
  *
  * @param opts NULL for the defaults
  *
- * @return As upcie_aspace_open(); -EINVAL also for another iova_where, or an
- *         iova_base that iova_where needs and that is 0 or not aligned
+ * @return 0 on success; -EINVAL for another kind or iova_where, or an
+ *         iova_base that iova_where needs and that is 0 or not aligned;
+ *         -ENOTSUP for a container without type1; negative errno otherwise,
+ *         with nothing left open
  */
 static inline int
-upcie_aspace_open_opts(struct upcie_aspace *aspace, const struct upcie_aspace_opts *opts)
+upcie_aspace_open(struct upcie_aspace *aspace, const struct upcie_aspace_opts *opts)
 {
 	const struct upcie_aspace_opts defaults = {0};
 	uint8_t kind, where;
@@ -387,26 +393,6 @@ upcie_aspace_mem_at_va(const struct upcie_aspace *aspace)
 	}
 
 	return !dmem->size || (dmem->base_iova == (uint64_t)(uintptr_t)dmem->base_va);
-}
-
-/**
- * Open an address space with nbytes of hugepage memory its devices reach
- *
- * nbytes is a multiple of the hugepage size, or 0 for no memory. Without an
- * IOMMU the physical addresses come from pagemap, which needs CAP_SYS_ADMIN.
- *
- * @param kind UPCIE_IPC_ASPACE_KIND_IOMMUFD, _TYPE1 or _NONE; 0 for
- *             upcie_aspace_kind_auto()
- *
- * @return 0 on success; -EINVAL for another kind, -ENOTSUP for a container
- *         without type1; negative errno otherwise, with nothing left open
- */
-static inline int
-upcie_aspace_open(struct upcie_aspace *aspace, uint8_t kind, size_t nbytes)
-{
-	const struct upcie_aspace_opts opts = {.kind = kind, .nbytes = nbytes};
-
-	return upcie_aspace_open_opts(aspace, &opts);
 }
 
 static inline void

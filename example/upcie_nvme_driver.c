@@ -234,7 +234,8 @@ main(int argc, char **argv)
 		printf("FAILED: pci_func_driver(%s); err(%d)\n", argv[1], err);
 		return 1;
 	}
-	err = upcie_aspace_open(&aspace, aspace_kind(driver), HEAP_NBYTES);
+	err = upcie_aspace_open(&aspace, &(struct upcie_aspace_opts){.kind = aspace_kind(driver),
+								     .nbytes = HEAP_NBYTES});
 	if (err) {
 		printf("FAILED: upcie_aspace_open(); err(%d); are hugepages reserved?\n", err);
 		return 1;
