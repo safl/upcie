@@ -47,7 +47,7 @@ UPCIE_STATIC_ASSERT(sizeof(struct nvme_controller_base) == 24,
  *
  * The caller opens dev with one of upcie_device_open_uio(),
  * upcie_device_open_vfio_cdev() and upcie_device_open_vfio_type1(), then
- * nvme_controller_open_dmamem(); after nvme_controller_close_dmamem() it closes
+ * nvme_controller_open(); after nvme_controller_close() it closes
  * dev with upcie_device_close().
  */
 struct nvme_controller {

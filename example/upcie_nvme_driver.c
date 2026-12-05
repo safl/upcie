@@ -80,12 +80,12 @@ static void
 nvme_term(struct nvme *nvme)
 {
 	if (nvme->ioq_alive) {
-		nvme_controller_delete_io_qpair_dmamem(&nvme->ctrlr, &nvme->ioq, &nvme->heap,
-						       nvme->ioq_sq, nvme->ioq_cq, nvme->ioq_prp);
+		nvme_controller_delete_io_qpair(&nvme->ctrlr, &nvme->ioq, &nvme->heap,
+						nvme->ioq_sq, nvme->ioq_cq, nvme->ioq_prp);
 		nvme->ioq_alive = 0;
 	}
 	if (nvme->ctrlr_alive) {
-		if (nvme_controller_close_dmamem(&nvme->ctrlr, &nvme->heap) == -EBUSY) {
+		if (nvme_controller_close(&nvme->ctrlr, &nvme->heap) == -EBUSY) {
 			nvme_keep_memory(nvme);
 		}
 		nvme->ctrlr_alive = 0;
@@ -124,12 +124,12 @@ nvme_open(struct nvme *nvme, struct upcie_aspace *aspace, struct dmamem *dmem, c
 	}
 	nvme->heap_alive = 1;
 
-	err = nvme_controller_open_dmamem(&nvme->ctrlr, &nvme->heap);
+	err = nvme_controller_open(&nvme->ctrlr, &nvme->heap);
 	if (err == -EBUSY) {
 		nvme_keep_memory(nvme);
 	}
 	if (err) {
-		printf("FAILED: nvme_controller_open_dmamem(%s); err(%d)\n", bdf, err);
+		printf("FAILED: nvme_controller_open(%s); err(%d)\n", bdf, err);
 		return err;
 	}
 	nvme->ctrlr_alive = 1;
@@ -205,10 +205,10 @@ nvme_init(struct nvme *nvme, struct upcie_aspace *aspace, const char *bdf)
 		return err;
 	}
 
-	err = nvme_controller_create_io_qpair_dmamem(&nvme->ctrlr, &nvme->ioq, 32, &nvme->heap,
-						     &nvme->ioq_sq, &nvme->ioq_cq, &nvme->ioq_prp);
+	err = nvme_controller_create_io_qpair(&nvme->ctrlr, &nvme->ioq, 32, &nvme->heap,
+					      &nvme->ioq_sq, &nvme->ioq_cq, &nvme->ioq_prp);
 	if (err) {
-		printf("FAILED: nvme_controller_create_io_qpair_dmamem(); err(%d)\n", err);
+		printf("FAILED: nvme_controller_create_io_qpair(); err(%d)\n", err);
 		return err;
 	}
 	nvme->ioq_alive = 1;

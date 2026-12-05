@@ -216,9 +216,9 @@ main(int argc, char *argv[])
 		fprintf(stderr, "FAIL: upcie_device_open_vfio_cdev err(%d)\n", err);
 		goto out_admin_heap;
 	}
-	err = nvme_controller_open_dmamem(&ctrlr, &admin_heap);
+	err = nvme_controller_open(&ctrlr, &admin_heap);
 	if (err) {
-		fprintf(stderr, "FAIL: nvme_controller_open_dmamem err(%d)\n", err);
+		fprintf(stderr, "FAIL: nvme_controller_open err(%d)\n", err);
 		goto out_dev;
 	}
 
@@ -283,7 +283,7 @@ main(int argc, char *argv[])
 	/*
 	 * WRITE from VRAM through an IO queue pair: the controller must *read*
 	 * GPU memory over PCIe (PRP1 in VRAM, data flowing device-inbound), the
-	 * more fragile peer direction. Create an IO qpair on the dmamem path,
+	 * more fragile peer direction. Create an IO qpair,
 	 * prime a VRAM offset with a known pattern, WRITE it to LBA 0, then read
 	 * LBA 0 back into host memory and confirm the pattern round-tripped.
 	 * This overwrites LBA 0 on the DUT.
@@ -313,11 +313,10 @@ main(int argc, char *argv[])
 		}
 		nblocks_m1 = WRITE_NBYTES / lba_bytes - 1;
 
-		err = nvme_controller_create_io_qpair_dmamem(&ctrlr, &ioq, 32, &admin_heap,
-							     &ioq_sq, &ioq_cq, &ioq_prp);
+		err = nvme_controller_create_io_qpair(&ctrlr, &ioq, 32, &admin_heap, &ioq_sq,
+						      &ioq_cq, &ioq_prp);
 		if (err) {
-			fprintf(stderr, "FAIL: nvme_controller_create_io_qpair_dmamem err(%d)\n",
-				err);
+			fprintf(stderr, "FAIL: nvme_controller_create_io_qpair err(%d)\n", err);
 			goto out_ctrlr;
 		}
 
@@ -370,16 +369,16 @@ main(int argc, char *argv[])
 
 io_done:
 		{
-			int derr = nvme_controller_delete_io_qpair_dmamem(
-				&ctrlr, &ioq, &admin_heap, ioq_sq, ioq_cq, ioq_prp);
-			if (derr && !err) {
-				err = derr;
-			}
+	int derr = nvme_controller_delete_io_qpair(&ctrlr, &ioq, &admin_heap, ioq_sq, ioq_cq,
+						   ioq_prp);
+	if (derr && !err) {
+		err = derr;
+	}
 		}
 	}
 
 out_ctrlr:
-	nvme_controller_close_dmamem(&ctrlr, &admin_heap);
+	nvme_controller_close(&ctrlr, &admin_heap);
 out_dev:
 	upcie_device_close(&ctrlr.dev);
 out_admin_heap:

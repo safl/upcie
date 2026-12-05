@@ -77,7 +77,7 @@ nvme_request_pool_alloc(void)
  *
  * When intending to use PRPs associated with the commands, then also use:
  *
- * - nvme_request_pool_{init,term}_prps_dmamem()
+ * - nvme_request_pool_{init,term}_prps()
  */
 static inline void
 nvme_request_pool_init(struct nvme_request_pool *pool)
@@ -90,15 +90,15 @@ nvme_request_pool_init(struct nvme_request_pool *pool)
 }
 
 /**
- * Release the PRP-list scratch region held by a dmamem-backed request pool.
+ * Release the PRP-list scratch region of a request pool.
  *
- * The counterpart to nvme_request_pool_init_prps_dmamem. The caller
+ * The counterpart to nvme_request_pool_init_prps. The caller
  * provides the same heap and the prp_offset returned by init; the pool
  * struct itself is caller-owned.
  */
 static inline void
-nvme_request_pool_term_prps_dmamem(struct nvme_request_pool *pool, struct dmamem_heap *heap,
-				   size_t prp_offset)
+nvme_request_pool_term_prps(struct nvme_request_pool *pool, struct dmamem_heap *heap,
+			    size_t prp_offset)
 {
 	if (!pool || !pool->prps) {
 		return;
@@ -126,8 +126,8 @@ nvme_request_pool_term_prps_dmamem(struct nvme_request_pool *pool, struct dmamem
  * @return 0 on success, negative errno on allocation failure.
  */
 static inline int
-nvme_request_pool_init_prps_dmamem(struct nvme_request_pool *pool, struct dmamem_heap *heap,
-				   size_t *prp_offset_out)
+nvme_request_pool_init_prps(struct nvme_request_pool *pool, struct dmamem_heap *heap,
+			    size_t *prp_offset_out)
 {
 	const size_t pagesize = 4096;
 	size_t prp_offset = 0;
@@ -256,9 +256,8 @@ nvme_request_get(struct nvme_request_pool *pool, uint16_t cid)
  *                     on.
  */
 static inline int
-nvme_request_prep_command_prps_contig_dmamem(struct nvme_request *request, struct dmamem *dmem,
-					     void *dbuf, size_t dbuf_nbytes,
-					     struct nvme_command *cmd)
+nvme_request_prep_command_prps_contig(struct nvme_request *request, struct dmamem *dmem,
+				      void *dbuf, size_t dbuf_nbytes, struct nvme_command *cmd)
 {
 	const uint64_t pagesize = 4096;
 	const int page_shift = 12;
@@ -363,9 +362,8 @@ nvme_request_prep_command_prps_contig_dmamem(struct nvme_request *request, struc
  * @param cmd       Command to populate prp1 (and prp2 / PRP list) on.
  */
 static inline int
-nvme_request_prep_command_prps_iov_dmamem(struct nvme_request *request, struct dmamem *dmem,
-					  struct iovec *dvec, size_t dvec_cnt,
-					  struct nvme_command *cmd)
+nvme_request_prep_command_prps_iov(struct nvme_request *request, struct dmamem *dmem,
+				   struct iovec *dvec, size_t dvec_cnt, struct nvme_command *cmd)
 {
 	const uint64_t pagesize = 4096;
 	uint64_t *prp_list = request->prp;

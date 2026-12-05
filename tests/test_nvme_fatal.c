@@ -12,10 +12,10 @@
  * for CSTS.RDY=1 or for CSTS.SHST=complete, and only once the time is up under the wait for
  * CSTS.RDY=0.
  *
- * Bus Master, in a configuration space held by a memfd: nvme_controller_open_dmamem() sets it
+ * Bus Master, in a configuration space held by a memfd: nvme_controller_open() sets it
  * only once CSTS.RDY=0 was seen; when the open fails later it clears it and releases the admin
  * queue, or returns -EBUSY with the queue left allocated when the configuration space takes no
- * write. nvme_controller_close_dmamem() with CSTS.RDY stuck does the same.
+ * write. nvme_controller_close() with CSTS.RDY stuck does the same.
  *
  * No device is needed, and no thread plays the controller: the registers do not change during a
  * case.
@@ -434,7 +434,7 @@ open_expect(const char *what, uint64_t cap, uint32_t csts, enum config config, u
 	heap_create(&heap, &dmem);
 	fake_ctrlr(&ctrlr, bar0, fd);
 
-	err = nvme_controller_open_dmamem(&ctrlr, &heap);
+	err = nvme_controller_open(&ctrlr, &heap);
 	used = dmamem_heap_used(&heap);
 	failed = err != expected || !used != !expect_kept || ctrlr.aq_alive ||
 		 ctrlr.dev.config_fd != fd || ctrlr.dev.func.bars[0].region != bar0 ||
@@ -517,9 +517,9 @@ close_expect(const char *what, uint32_t csts, enum config config, int with_aq, i
 	heap_create(&heap, &dmem);
 	fake_ctrlr(&ctrlr, unmapped ? NULL : bar0, fd);
 	if (with_aq) {
-		assert(!nvme_qpair_dmamem_init(&ctrlr.aq, 0, 256, bar0, &heap, &ctrlr.aq_sq_offset,
-					       &ctrlr.aq_cq_offset, &ctrlr.aq_prp_offset, &sq_iova,
-					       &cq_iova));
+		assert(!nvme_qpair_init(&ctrlr.aq, 0, 256, bar0, &heap, &ctrlr.aq_sq_offset,
+					&ctrlr.aq_cq_offset, &ctrlr.aq_prp_offset, &sq_iova,
+					&cq_iova));
 		ctrlr.aq_alive = 1;
 	}
 	ctrlr.base.timeout_ms = WAIT_MS;
@@ -531,7 +531,7 @@ close_expect(const char *what, uint32_t csts, enum config config, int with_aq, i
 		mmio_write32(bar0, NVME_REG_CSTS, csts);
 	}
 
-	err = nvme_controller_close_dmamem(&ctrlr, &heap);
+	err = nvme_controller_close(&ctrlr, &heap);
 	used = dmamem_heap_used(&heap);
 	failed = err != expected || !used != !expect_kept || ctrlr.aq_alive ||
 		 ctrlr.dev.config_fd != fd || ctrlr.dev.backend != UPCIE_IPC_BACKEND_UIO ||
@@ -614,14 +614,13 @@ test_io_qpair_phases(void)
 	ctrlr.base.ncqa = 4;
 	ctrlr.base.admin_timeout_ms = WAIT_MS;
 	nvme_qid_bitmap_init(ctrlr.qids);
-	assert(!nvme_qpair_dmamem_init(&ctrlr.aq, 0, 256, bar0, &heap, &ctrlr.aq_sq_offset,
-				       &ctrlr.aq_cq_offset, &ctrlr.aq_prp_offset, &sq_iova,
-				       &cq_iova));
+	assert(!nvme_qpair_init(&ctrlr.aq, 0, 256, bar0, &heap, &ctrlr.aq_sq_offset,
+				&ctrlr.aq_cq_offset, &ctrlr.aq_prp_offset, &sq_iova, &cq_iova));
 	ctrlr.aq_alive = 1;
 	before = dmamem_heap_used(&heap);
 
-	err = nvme_controller_io_qpair_alloc_dmamem(&ctrlr, &qp, 32, &heap, &sq_offset, &cq_offset,
-						    &prp_offset, &sq_iova, &cq_iova);
+	err = nvme_controller_io_qpair_alloc(&ctrlr, &qp, 32, &heap, &sq_offset, &cq_offset,
+					     &prp_offset, &sq_iova, &cq_iova);
 	taken = dmamem_heap_used(&heap);
 	if (err || (qp.qid != 1) || (taken <= before) || mmio_read32(bar0, 0x1000)) {
 		printf("FAILED: io_qpair_alloc_dmamem; err(%d) qid(%u) used(%zu)\n", err, qp.qid,
@@ -642,7 +641,7 @@ test_io_qpair_phases(void)
 		       dmamem_heap_used(&heap), mmio_read32(bar0, 0x1000));
 		goto out;
 	}
-	nvme_controller_io_qpair_free_dmamem(&ctrlr, &qp, &heap, sq_offset, cq_offset, prp_offset);
+	nvme_controller_io_qpair_free(&ctrlr, &qp, &heap, sq_offset, cq_offset, prp_offset);
 	if ((dmamem_heap_used(&heap) != before) || (nvme_controller_qid_alloc(&ctrlr) != 1) ||
 	    (mmio_read32(bar0, 0x1000) != 3)) {
 		printf("FAILED: io_qpair_free_dmamem; used(%zu)\n", dmamem_heap_used(&heap));
@@ -651,8 +650,8 @@ test_io_qpair_phases(void)
 	printf("PASSED: the heap phases submit nothing, the admin phases use no heap\n");
 	failed = 0;
 out:
-	nvme_qpair_dmamem_term(&ctrlr.aq, &heap, ctrlr.aq_sq_offset, ctrlr.aq_cq_offset,
-			       ctrlr.aq_prp_offset);
+	nvme_qpair_term(&ctrlr.aq, &heap, ctrlr.aq_sq_offset, ctrlr.aq_cq_offset,
+			ctrlr.aq_prp_offset);
 	heap_destroy(&heap, &dmem);
 	munmap(bar0, 0x2000);
 	return failed;

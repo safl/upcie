@@ -5,7 +5,7 @@
  * dmamem NVMe I/O qpair with the completion queue elsewhere
  * =========================================================
  *
- * Exercises nvme_controller_create_io_qpair_dmamem_cq_iova() with the CQ at a
+ * Exercises nvme_controller_create_io_qpair_cq_iova() with the CQ at a
  * second heap buffer, standing in for device memory. Fails when a completion
  * lands in qp->cq instead of the caller's buffer, or when
  * nvme_qpair_reap_cpl() reaps before the entry is copied into qp->cq.
@@ -166,10 +166,9 @@ main(int argc, char *argv[])
 		goto out_heap;
 	}
 
-	err = nvme_controller_open_dmamem(&ctrlr, &heap);
+	err = nvme_controller_open(&ctrlr, &heap);
 	if (err) {
-		fprintf(stderr, "FAIL: nvme_controller_open_dmamem() err(%d): %s\n", err,
-			strerror(-err));
+		fprintf(stderr, "FAIL: nvme_controller_open() err(%d): %s\n", err, strerror(-err));
 		goto out_dev;
 	}
 
@@ -180,27 +179,26 @@ main(int argc, char *argv[])
 	}
 	memset(dmamem_heap_at_va(&heap, cq_alt_offset), 0, 4096);
 
-	err = nvme_controller_create_io_qpair_dmamem_cq_iova(
-		&ctrlr, &ioq, QDEPTH, &heap, &sq_offset, &cq_offset, &prp_offset,
-		dmamem_heap_at_iova(&heap, cq_alt_offset));
+	err = nvme_controller_create_io_qpair_cq_iova(&ctrlr, &ioq, QDEPTH, &heap, &sq_offset,
+						      &cq_offset, &prp_offset,
+						      dmamem_heap_at_iova(&heap, cq_alt_offset));
 	if (err) {
-		fprintf(stderr, "FAIL: nvme_controller_create_io_qpair_dmamem_cq_iova() err(%d)\n",
-			err);
+		fprintf(stderr, "FAIL: nvme_controller_create_io_qpair_cq_iova() err(%d)\n", err);
 		goto out_cq_alt;
 	}
 
 	err = run_reads(&ctrlr, &ioq, &heap, cq_alt_offset);
 
-	if (nvme_controller_delete_io_qpair_dmamem(&ctrlr, &ioq, &heap, sq_offset, cq_offset,
-						   prp_offset)) {
-		fprintf(stderr, "FAIL: nvme_controller_delete_io_qpair_dmamem()\n");
+	if (nvme_controller_delete_io_qpair(&ctrlr, &ioq, &heap, sq_offset, cq_offset,
+					    prp_offset)) {
+		fprintf(stderr, "FAIL: nvme_controller_delete_io_qpair()\n");
 		err = err ? err : -EIO;
 	}
 
 out_cq_alt:
 	dmamem_heap_free(&heap, cq_alt_offset);
 out_close:
-	nvme_controller_close_dmamem(&ctrlr, &heap);
+	nvme_controller_close(&ctrlr, &heap);
 out_dev:
 	upcie_device_close(&ctrlr.dev);
 out_heap:

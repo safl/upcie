@@ -104,7 +104,7 @@ nvme_io(struct rte *rte, struct dmamem *dmem, uint8_t opc, void *buf, size_t nby
 	cmd.opc = opc;
 	cmd.cdw12 = (uint32_t)(nbytes / rte->lba_bytes) - 1;
 
-	err = nvme_request_prep_command_prps_contig_dmamem(req, dmem, buf, nbytes, &cmd);
+	err = nvme_request_prep_command_prps_contig(req, dmem, buf, nbytes, &cmd);
 	if (err) {
 		printf("FAILED: prps_contig_dmamem(%p); err(%d)\n", buf, err);
 		nvme_request_free(rte->ioq.rpool, req->cid);
@@ -307,9 +307,9 @@ rte_init(struct rte *rte, const char *bdf, const char *cdev)
 		printf("FAILED: upcie_device_open_vfio_cdev(%s); err(%d)\n", cdev, err);
 		return err;
 	}
-	err = nvme_controller_open_dmamem(&rte->ctrlr, &rte->host_heap);
+	err = nvme_controller_open(&rte->ctrlr, &rte->host_heap);
 	if (err) {
-		printf("FAILED: nvme_controller_open_dmamem(%s); err(%d)\n", cdev, err);
+		printf("FAILED: nvme_controller_open(%s); err(%d)\n", cdev, err);
 		upcie_device_close(&rte->ctrlr.dev);
 		return err;
 	}
@@ -350,10 +350,10 @@ rte_init(struct rte *rte, const char *bdf, const char *cdev)
 	}
 	rte->gpu_alive = 1;
 
-	err = nvme_controller_create_io_qpair_dmamem(&rte->ctrlr, &rte->ioq, 32, &rte->host_heap,
-						     &rte->ioq_sq, &rte->ioq_cq, &rte->ioq_prp);
+	err = nvme_controller_create_io_qpair(&rte->ctrlr, &rte->ioq, 32, &rte->host_heap,
+					      &rte->ioq_sq, &rte->ioq_cq, &rte->ioq_prp);
 	if (err) {
-		printf("FAILED: nvme_controller_create_io_qpair_dmamem(); err(%d)\n", err);
+		printf("FAILED: nvme_controller_create_io_qpair(); err(%d)\n", err);
 		return err;
 	}
 	rte->ioq_alive = 1;
@@ -365,8 +365,8 @@ static void
 rte_term(struct rte *rte)
 {
 	if (rte->ioq_alive) {
-		nvme_controller_delete_io_qpair_dmamem(&rte->ctrlr, &rte->ioq, &rte->host_heap,
-						       rte->ioq_sq, rte->ioq_cq, rte->ioq_prp);
+		nvme_controller_delete_io_qpair(&rte->ctrlr, &rte->ioq, &rte->host_heap,
+						rte->ioq_sq, rte->ioq_cq, rte->ioq_prp);
 	}
 	/* Unmap while the domain is still the controller's. */
 	if (rte->gpu_alive) {
@@ -376,7 +376,7 @@ rte_term(struct rte *rte)
 		dmamem_iommu_map_pa_close(&rte->imp);
 	}
 	if (rte->ctrlr.dev.device_fd > 0) {
-		nvme_controller_close_dmamem(&rte->ctrlr, &rte->host_heap);
+		nvme_controller_close(&rte->ctrlr, &rte->host_heap);
 		upcie_device_close(&rte->ctrlr.dev);
 	}
 

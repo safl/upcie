@@ -153,16 +153,15 @@ main(int argc, char *argv[])
 		goto out_heap;
 	}
 
-	err = nvme_controller_open_dmamem(&ctrlr, &heap);
+	err = nvme_controller_open(&ctrlr, &heap);
 	if (err) {
-		fprintf(stderr, "FAIL: nvme_controller_open_dmamem() err(%d): %s\n", err,
-			strerror(-err));
+		fprintf(stderr, "FAIL: nvme_controller_open() err(%d): %s\n", err, strerror(-err));
 		goto out_dev;
 	}
 
 	err = run_identify(&ctrlr, &heap);
 
-	nvme_controller_close_dmamem(&ctrlr, &heap);
+	nvme_controller_close(&ctrlr, &heap);
 out_dev:
 	upcie_device_close(&ctrlr.dev);
 out_heap:

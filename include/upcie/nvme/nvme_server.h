@@ -5,7 +5,7 @@
  * The NVMe domain of nvme_ipc_msg.h on the server base of upcie_server.h
  *
  * The application opens each controller on the server's heap, with the
- * dmamem admin queue, and hands it over with nvme_server_ctrlr_add(), which
+ * admin queue in that heap, and hands it over with nvme_server_ctrlr_add(), which
  * adds its device to the server; the controller's device index is the order
  * of the calls. nvme_server_init() sets the server's domain, and the base
  * answers region information from the controller's device. The domain serves
@@ -112,7 +112,7 @@ nvme_server_qpair_drop(struct nvme_server *ns, struct nvme_server_qpair *e)
 	if (e->cq_held) {
 		upcie_server_region_put(e->cq_held);
 	}
-	nvme_qpair_dmamem_term(&e->qp, ns->heap, e->sq_offset, e->cq_offset, e->prp_offset);
+	nvme_qpair_term(&e->qp, ns->heap, e->sq_offset, e->cq_offset, e->prp_offset);
 	memset(e, 0, sizeof(*e));
 }
 
@@ -128,8 +128,8 @@ nvme_server_qpair_delete(struct nvme_server *ns, struct nvme_server_ctrlr *c,
 	int err;
 
 	// On success the delete frees the queues' memory and the qid, and zeroes qp
-	err = nvme_controller_delete_io_qpair_dmamem(c->ctrlr, &e->qp, ns->heap, e->sq_offset,
-						     e->cq_offset, e->prp_offset);
+	err = nvme_controller_delete_io_qpair(c->ctrlr, &e->qp, ns->heap, e->sq_offset,
+					      e->cq_offset, e->prp_offset);
 	if (err) {
 		e->stuck = 1;
 		return err;
@@ -173,7 +173,7 @@ nvme_server_op_admin_cmd(struct nvme_server *ns, uint32_t dev_index, struct nvme
 		return -EPERM;
 	}
 	cmd = a->cmd;
-	err = nvme_admin_sync_dmamem(c->ctrlr, &cmd, NVME_SERVER_ADMIN_CID, &cpl);
+	err = nvme_admin_sync(c->ctrlr, &cmd, NVME_SERVER_ADMIN_CID, &cpl);
 	// An error status is the command's answer, not a failure to submit it
 	if ((err == -EIO) && ((cpl.status >> 1) & 0x7FF)) {
 		err = 0;
@@ -353,9 +353,9 @@ nvme_server_qpair_create(struct nvme_server *ns, struct upcie_server_conn *conn,
 	if (err) {
 		return err;
 	}
-	err = nvme_controller_create_io_qpair_dmamem_at(c->ctrlr, &qp, hold->depth, ns->heap,
-							&sq_offset, &cq_offset, &prp_offset,
-							hold->sq_iova, hold->cq_iova);
+	err = nvme_controller_create_io_qpair_at(c->ctrlr, &qp, hold->depth, ns->heap, &sq_offset,
+						 &cq_offset, &prp_offset, hold->sq_iova,
+						 hold->cq_iova);
 	if (err) {
 		return err;
 	}
