@@ -173,6 +173,63 @@ test_memory_needs_a_device_in_type1(void)
 	return 0;
 }
 
+/**
+ * open_iova() checks where and the base before it opens anything; only the
+ * memory of the open is placed, and only an IOMMU's rejection of the address
+ * moves it to the base
+ */
+static int
+test_the_iova_base_is_checked_and_scoped(void)
+{
+	struct upcie_aspace aspace;
+	struct upcie_aspace_mem other;
+	const struct {
+		uint8_t where;
+		uint64_t base;
+	} bad[] = {
+		{UPCIE_ASPACE_IOVA_BASE + 1, 1ULL << 32},
+		{UPCIE_ASPACE_IOVA_BASE, 0},
+		{UPCIE_ASPACE_IOVA_VA_OR_BASE, (1ULL << 32) + 4096},
+	};
+	int err;
+
+	memset(&other, 0, sizeof(other));
+	for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); ++i) {
+		err = upcie_aspace_open_iova(&aspace, UPCIE_IPC_ASPACE_KIND_TYPE1, 0, bad[i].where,
+					     bad[i].base);
+		if ((err != -EINVAL) || aspace.kind || (aspace.container.fd != -1)) {
+			printf("# FAILED: where(%u) base(0x%" PRIx64 "); err(%d)\n", bad[i].where,
+			       bad[i].base, err);
+			return -1;
+		}
+	}
+
+	err = upcie_aspace_open_iova(&aspace, UPCIE_IPC_ASPACE_KIND_NONE, 0,
+				     UPCIE_ASPACE_IOVA_BASE, 0);
+	if (err || (aspace.iova_where != UPCIE_ASPACE_IOVA_VA)) {
+		printf("# FAILED: no IOMMU ignores the base; err(%d)\n", err);
+		return -1;
+	}
+	upcie_aspace_close(&aspace);
+
+	aspace.iova_where = UPCIE_ASPACE_IOVA_BASE;
+	if ((upcie_aspace_iova_where(&aspace, &aspace.mem) != UPCIE_ASPACE_IOVA_BASE) ||
+	    (upcie_aspace_iova_where(&aspace, &other) != UPCIE_ASPACE_IOVA_VA)) {
+		printf("# FAILED: the base applies to the memory of the open only\n");
+		return -1;
+	}
+	if (!upcie_aspace_iova_fallback(UPCIE_ASPACE_IOVA_BASE, 0) ||
+	    !upcie_aspace_iova_fallback(UPCIE_ASPACE_IOVA_VA_OR_BASE, -EINVAL) ||
+	    !upcie_aspace_iova_fallback(UPCIE_ASPACE_IOVA_VA_OR_BASE, -EEXIST) ||
+	    upcie_aspace_iova_fallback(UPCIE_ASPACE_IOVA_VA_OR_BASE, -ENOMEM) ||
+	    upcie_aspace_iova_fallback(UPCIE_ASPACE_IOVA_VA, -EINVAL)) {
+		printf("# FAILED: when the map moves to the base\n");
+		return -1;
+	}
+
+	return 0;
+}
+
 static int
 is_mapped(void *va)
 {
@@ -302,6 +359,7 @@ main(void)
 		{"an_absent_function_opens_in_no_kind", test_an_absent_function_opens_in_no_kind},
 		{"type1_groups_are_shared", test_type1_groups_are_shared},
 		{"memory_needs_a_device_in_type1", test_memory_needs_a_device_in_type1},
+		{"the_iova_base_is_checked_and_scoped", test_the_iova_base_is_checked_and_scoped},
 		{"a_dmabuf_that_does_not_map_stays_with_the_caller",
 		 test_a_dmabuf_that_does_not_map_stays_with_the_caller},
 		{"a_dmabuf_is_freed_with_its_memory", test_a_dmabuf_is_freed_with_its_memory},
