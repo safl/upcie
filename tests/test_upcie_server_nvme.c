@@ -5,8 +5,9 @@
  * Serve an NVMe controller with the server base, with and without an IOMMU
  * =========================================================================
  *
- * A server opens a controller, under uio_pci_generic or under vfio-pci with
- * an iommufd, and serves it with the server base of upcie_server.h. Its
+ * A server opens an address space, a controller in it, under uio_pci_generic,
+ * or under vfio-pci with an iommufd or a type1 container, and serves both with
+ * the server base of upcie_server.h. Its
  * domain, "upcie-test-nvme 1", submits an admin command a client sends on the
  * controller's admin queue and returns the completion, and stops the server
  * on an empty message. The client is a separate process, so it reaches the
@@ -18,67 +19,35 @@
  *   gives, which without an IOMMU is a physical address;
  * - a memfd of its own passed in UPCIE_IPC_OP_DMA_MAP, behind an IOMMU, where
  *   without one the server refuses it;
- * - memory of its own that it maps through the iommufd passed in
- *   UPCIE_IPC_OP_ATTACH and reports with UPCIE_IPC_OP_MAP_REPORT.
+ * - with an iommufd, memory of its own that it maps through the iommufd
+ *   passed in UPCIE_IPC_OP_ATTACH and reports with UPCIE_IPC_OP_MAP_REPORT.
  *
  * It also maps BAR0 from the descriptor of UPCIE_IPC_OP_DEVICE_GET_REGION_INFO
  * and reads the version register, and checks that the status lists what a
  * second client held and drops it when that client goes.
  *
  * Usage:
- *   test_upcie_server_nvme server <bdf> <socket> [vfio]
+ *   test_upcie_server_nvme server <bdf> <socket> [vfio|type1]
  *   test_upcie_server_nvme client <socket>
  */
 #define _UPCIE_WITH_NVME
 #include <upcie/upcie.h>
 
-#include <linux/limits.h>
-
 #define HEAP_NBYTES (64ULL * 1024 * 1024)
-#define HUGEPGSZ (2ULL * 1024 * 1024)
 #define OWN_NBYTES (2ULL * 1024 * 1024)
 #define PAYLOAD_NBYTES 4096
 #define DOMAIN_NAME "upcie-test-nvme 1"
 
-static int
-resolve_vfio_cdev(const char *bdf, char *cdev_path, size_t cdev_path_len)
-{
-	char sysfs_path[PATH_MAX] = {0};
-	struct dirent *ent;
-	int found = 0;
-	DIR *dir;
-
-	snprintf(sysfs_path, sizeof(sysfs_path), "/sys/bus/pci/devices/%s/vfio-dev", bdf);
-	dir = opendir(sysfs_path);
-	if (!dir) {
-		return -errno;
-	}
-	while ((ent = readdir(dir))) {
-		if (strncmp(ent->d_name, "vfio", 4) != 0) {
-			continue;
-		}
-		snprintf(cdev_path, cdev_path_len, "/dev/vfio/devices/%s", ent->d_name);
-		found = 1;
-		break;
-	}
-	closedir(dir);
-
-	return found ? 0 : -ENOENT;
-}
-
 /**
- * What the server holds: the heap, the controller and the heap's description
+ * What the server holds: the address space with the heap's memory, the heap,
+ * the controller and the heap's description
  */
 struct runtime {
-	int vfio;
-	struct hostmem_config config;
-	struct hostmem_hugepage hp;
-	struct iommufd iommufd;
-	struct dmamem dmem;
+	struct upcie_aspace aspace;
 	struct dmamem_heap heap;
 	struct nvme_controller ctrlr;
 	size_t desc_off;
-	int hp_alive, iommufd_alive, ioas_alive, dmem_alive, heap_alive, ctrlr_alive, desc_alive;
+	int aspace_alive, dev_alive, heap_alive, ctrlr_alive, desc_alive;
 	int quit;
 };
 
@@ -91,118 +60,60 @@ runtime_term(struct runtime *rt)
 	if (rt->ctrlr_alive) {
 		nvme_controller_close_dmamem(&rt->ctrlr, &rt->heap);
 	}
-	upcie_device_close(&rt->ctrlr.dev);
 	if (rt->heap_alive) {
 		dmamem_heap_term(&rt->heap);
 	}
-	if (rt->dmem_alive) {
-		dmamem_destroy(&rt->dmem);
+	if (rt->dev_alive) {
+		upcie_aspace_device_close(&rt->aspace, &rt->ctrlr.dev);
 	}
-	if (rt->hp_alive) {
-		hostmem_hugepage_free(&rt->hp);
-	}
-	if (rt->ioas_alive) {
-		iommufd_destroy(&rt->iommufd, rt->iommufd.ioas_id);
-	}
-	if (rt->iommufd_alive) {
-		iommufd_close(&rt->iommufd);
+	if (rt->aspace_alive) {
+		upcie_aspace_close(&rt->aspace);
 	}
 }
 
 /**
- * Open the controller, and leave a description of the heap in the heap
+ * Open the address space, the controller in it, and leave a description of
+ * the heap in the heap
  *
- * Behind an IOMMU the heap is a memfd in an IOAS at an IOVA equal to its
- * address. Without one it is hugepages, described by a table of physical
- * addresses.
+ * Behind an IOMMU the heap is at an IOVA equal to its address. Without one it
+ * is hugepages, described by a table of physical addresses.
  */
 static int
-runtime_init(struct runtime *rt, const char *bdf, int vfio)
+runtime_init(struct runtime *rt, const char *bdf, uint8_t kind)
 {
 	struct hostmem_shared_desc *desc;
 	int err;
 
-	rt->vfio = vfio;
-
-	if (vfio) {
-		char cdev[PATH_MAX] = {0};
-
-		err = resolve_vfio_cdev(bdf, cdev, sizeof(cdev));
-		if (err) {
-			printf("# FAILED: resolve_vfio_cdev(%s); err(%d)\n", bdf, err);
-			return err;
-		}
-		if (iommufd_open(&rt->iommufd)) {
-			printf("# FAILED: iommufd_open(); errno(%d)\n", errno);
-			return -errno;
-		}
-		rt->iommufd_alive = 1;
-		if (iommufd_ioas_alloc(&rt->iommufd)) {
-			printf("# FAILED: iommufd_ioas_alloc(); errno(%d)\n", errno);
-			return -errno;
-		}
-		rt->ioas_alive = 1;
-
-		err = dmamem_from_memfd_at_va(&rt->dmem, &rt->iommufd, HEAP_NBYTES, HUGEPGSZ);
-		if (err) {
-			printf("# FAILED: dmamem_from_memfd_at_va(); err(%d)\n", err);
-			return err;
-		}
-		rt->dmem_alive = 1;
-		err = dmamem_heap_init(&rt->heap, &rt->dmem, 4096);
-		if (err) {
-			printf("# FAILED: dmamem_heap_init(); err(%d)\n", err);
-			return err;
-		}
-		rt->heap_alive = 1;
-
-		err = upcie_device_open_vfio_cdev(&rt->ctrlr.dev, cdev, &rt->iommufd);
-		if (err) {
-			printf("# FAILED: upcie_device_open_vfio_cdev(%s); err(%d)\n", cdev, err);
-			return err;
-		}
-		err = nvme_controller_open_dmamem(&rt->ctrlr, &rt->heap);
-		if (err) {
-			printf("# FAILED: nvme_controller_open_dmamem(%s); err(%d)\n", cdev, err);
-			return err;
-		}
-		rt->ctrlr_alive = 1;
-	} else {
-		if (hostmem_config_init(&rt->config) ||
-		    hostmem_hugepage_alloc(HEAP_NBYTES, &rt->hp, &rt->config)) {
-			printf("# FAILED: hostmem_hugepage_alloc(); are hugepages reserved?\n");
-			return -ENOMEM;
-		}
-		rt->hp_alive = 1;
-
-		err = dmamem_from_hostmem_registry(&rt->dmem, &rt->hp, 0);
-		if (err) {
-			printf("# FAILED: dmamem_from_hostmem_registry(); err(%d)\n", err);
-			return err;
-		}
-		rt->dmem_alive = 1;
-		err = dmamem_heap_init(&rt->heap, &rt->dmem, 4096);
-		if (err) {
-			printf("# FAILED: dmamem_heap_init(); err(%d)\n", err);
-			return err;
-		}
-		rt->heap_alive = 1;
-
-		err = upcie_device_open_uio(&rt->ctrlr.dev, bdf);
-		if (err) {
-			printf("# FAILED: upcie_device_open_uio(%s); err(%d)\n", bdf, err);
-			return err;
-		}
-		err = nvme_controller_open_dmamem(&rt->ctrlr, &rt->heap);
-		if (err) {
-			printf("# FAILED: nvme_controller_open_dmamem(%s); err(%d)\n", bdf, err);
-			return err;
-		}
-		rt->ctrlr_alive = 1;
+	err = upcie_aspace_open(&rt->aspace, kind, HEAP_NBYTES);
+	if (err) {
+		printf("# FAILED: upcie_aspace_open(%u); err(%d); are hugepages reserved?\n", kind,
+		       err);
+		return err;
 	}
+	rt->aspace_alive = 1;
+	err = upcie_aspace_device_open(&rt->aspace, &rt->ctrlr.dev, bdf);
+	if (err) {
+		printf("# FAILED: upcie_aspace_device_open(%s); err(%d)\n", bdf, err);
+		return err;
+	}
+	rt->dev_alive = 1;
+	err = dmamem_heap_init(&rt->heap, &rt->aspace.mem.dmem, 4096);
+	if (err) {
+		printf("# FAILED: dmamem_heap_init(); err(%d)\n", err);
+		return err;
+	}
+	rt->heap_alive = 1;
+	err = nvme_controller_open_dmamem(&rt->ctrlr, &rt->heap);
+	if (err) {
+		printf("# FAILED: nvme_controller_open_dmamem(%s); err(%d)\n", bdf, err);
+		return err;
+	}
+	rt->ctrlr_alive = 1;
 
 	err = dmamem_heap_alloc(&rt->heap,
-				vfio ? sizeof(*desc) : hostmem_shared_desc_nbytes(rt->hp.nphys),
+				(kind != UPCIE_IPC_ASPACE_KIND_NONE)
+					? sizeof(*desc)
+					: hostmem_shared_desc_nbytes(rt->aspace.mem.hp.nphys),
 				&rt->desc_off);
 	if (err) {
 		printf("# FAILED: dmamem_heap_alloc(desc); err(%d)\n", err);
@@ -211,8 +122,10 @@ runtime_init(struct runtime *rt, const char *bdf, int vfio)
 	rt->desc_alive = 1;
 
 	desc = dmamem_heap_at_va(&rt->heap, rt->desc_off);
-	err = vfio ? hostmem_shared_desc_fill_arithmetic(desc, rt->dmem.size, rt->dmem.base_iova)
-		   : hostmem_shared_desc_fill(desc, &rt->hp);
+	err = (kind != UPCIE_IPC_ASPACE_KIND_NONE)
+		      ? hostmem_shared_desc_fill_arithmetic(desc, rt->aspace.mem.dmem.size,
+							    rt->aspace.mem.dmem.base_iova)
+		      : hostmem_shared_desc_fill(desc, &rt->aspace.mem.hp);
 	if (err) {
 		printf("# FAILED: filling the heap's description; err(%d)\n", err);
 		return err;
@@ -254,31 +167,14 @@ domain_handle(void *arg, struct upcie_server_conn *UPCIE_UNUSED(conn), struct up
 	return sizeof(*msg) + sizeof(cpl);
 }
 
-/**
- * BAR0, as upcie_device_region_info() describes it
- */
 static int
-domain_region_info(void *arg, uint32_t UPCIE_UNUSED(dev_index), struct vfio_region_info *info,
-		   size_t info_nbytes, int *fd)
-{
-	struct runtime *rt = arg;
-
-	if (info->index != VFIO_PCI_BAR0_REGION_INDEX) {
-		*fd = -1;
-		return -EINVAL;
-	}
-	return upcie_device_region_info(&rt->ctrlr.dev, info, info_nbytes, fd);
-}
-
-static int
-server(const char *bdf, const char *path, int vfio)
+server(const char *bdf, const char *path, uint8_t kind)
 {
 	static struct upcie_server srv;
 	static struct runtime rt;
-	struct upcie_server_dev *dev;
 	int err;
 
-	err = runtime_init(&rt, bdf, vfio);
+	err = runtime_init(&rt, bdf, kind);
 	if (err) {
 		runtime_term(&rt);
 		return err;
@@ -289,32 +185,19 @@ server(const char *bdf, const char *path, int vfio)
 		runtime_term(&rt);
 		return -EIO;
 	}
-	dev = &srv.devs[0];
-	snprintf(dev->status.bdf, sizeof(dev->status.bdf), "%s", bdf);
-	dev->status.vendor_id = rt.ctrlr.dev.func.ident.vendor_id;
-	dev->status.device_id = rt.ctrlr.dev.func.ident.device_id;
-	dev->status.iommu_group = -1;
-	dev->status.backend = vfio ? UPCIE_IPC_BACKEND_VFIO_CDEV : UPCIE_IPC_BACKEND_UIO;
-	dev->status.bars[0].nbytes = rt.ctrlr.dev.func.bars[0].size;
-	dev->status.bars[0].mapped = 1;
-	err = upcie_device_info(&rt.ctrlr.dev, &dev->info);
+	err = upcie_server_dev_add(&srv, &rt.ctrlr.dev);
 	if (err) {
-		printf("# FAILED: upcie_device_info(); err(%d)\n", err);
+		printf("# FAILED: upcie_server_dev_add(); err(%d)\n", err);
 		runtime_term(&rt);
 		return err;
 	}
-	srv.ndevs = 1;
-
 	srv.heap = &rt.heap;
 	srv.heap_desc_offset = rt.desc_off;
-	if (vfio) {
-		upcie_server_use_iommufd(&srv, &rt.iommufd, UPCIE_IPC_IOVA_POLICY_VA, 1);
-	}
+	upcie_server_use_aspace(&srv, &rt.aspace, UPCIE_IPC_IOVA_POLICY_VA, 1);
 	srv.domain = (struct upcie_server_domain){
 		.name = DOMAIN_NAME,
 		.arg = &rt,
 		.handle = domain_handle,
-		.region_info = domain_region_info,
 	};
 
 	err = upcie_server_listen(&srv, path);
@@ -323,7 +206,7 @@ server(const char *bdf, const char *path, int vfio)
 		runtime_term(&rt);
 		return err;
 	}
-	printf("server: serving %s (%s)\n", bdf, vfio ? "vfio" : "uio");
+	printf("server: serving %s; aspace kind(%u)\n", bdf, kind);
 	fflush(stdout);
 
 	while (!rt.quit) {
@@ -594,7 +477,7 @@ client_own(struct upcie_ipc_conn *conn, const struct upcie_ipc_attach *attach, i
 
 	map.address = (uint64_t)va;
 	err = upcie_ipc_conn_dma_map(conn, &map, memfd);
-	if (attach->aspace_kind != UPCIE_IPC_ASPACE_KIND_IOMMUFD) {
+	if (attach->aspace_kind == UPCIE_IPC_ASPACE_KIND_NONE) {
 		munmap(va, OWN_NBYTES);
 		close(memfd);
 		if (err != -EOPNOTSUPP) {
@@ -629,6 +512,9 @@ client_own(struct upcie_ipc_conn *conn, const struct upcie_ipc_attach *attach, i
 	munmap(va, OWN_NBYTES);
 	close(memfd);
 
+	if ((attach->aspace_kind == UPCIE_IPC_ASPACE_KIND_TYPE1) && (aspace_fd < 0)) {
+		return 0;
+	}
 	if (aspace_fd < 0) {
 		printf("# FAILED: no iommufd was passed\n");
 		return -EIO;
@@ -721,7 +607,7 @@ client(const char *path)
 	}
 	if (!err) {
 		err = client_release(&conn, path,
-				     attach.aspace_kind == UPCIE_IPC_ASPACE_KIND_IOMMUFD);
+				     attach.aspace_kind != UPCIE_IPC_ASPACE_KIND_NONE);
 	}
 
 exit:
@@ -751,11 +637,19 @@ main(int argc, char *argv[])
 	setvbuf(stdout, NULL, _IOLBF, 0);
 
 	if ((argc >= 4) && !strcmp(argv[1], "server")) {
-		err = server(argv[2], argv[3], (argc >= 5) && !strcmp(argv[4], "vfio"));
+		uint8_t kind = UPCIE_IPC_ASPACE_KIND_NONE;
+
+		if ((argc >= 5) && !strcmp(argv[4], "vfio")) {
+			kind = UPCIE_IPC_ASPACE_KIND_IOMMUFD;
+		} else if ((argc >= 5) && !strcmp(argv[4], "type1")) {
+			kind = UPCIE_IPC_ASPACE_KIND_TYPE1;
+		}
+		err = server(argv[2], argv[3], kind);
 	} else if ((argc == 3) && !strcmp(argv[1], "client")) {
 		err = client(argv[2]);
 	} else {
-		printf("usage: %s server <bdf> <socket> [vfio] | client <socket>\n", argv[0]);
+		printf("usage: %s server <bdf> <socket> [vfio|type1] | client <socket>\n",
+		       argv[0]);
 		return EXIT_FAILURE;
 	}
 

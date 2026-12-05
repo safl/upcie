@@ -60,3 +60,21 @@ def test_server_base_vfio(cijoe, bdf):
 
     err, _ = server_session(cijoe, bdf, server_mode="vfio")
     assert not err
+
+
+@pytest.mark.skipif(
+    not iommu_available(), reason="guest exposes no IOMMU groups; vfio-pci unavailable"
+)
+@pytest.mark.parametrize("bdf", uio_devices())
+def test_server_base_type1(cijoe, bdf):
+    """The same in a type1 container, where the server maps a client's memfd.
+
+    No descriptor of the address space is passed, so the client maps nothing
+    itself.
+    """
+
+    err, _ = cijoe.run("devbind --bind vfio-pci")
+    assert not err
+
+    err, _ = server_session(cijoe, bdf, server_mode="type1")
+    assert not err
