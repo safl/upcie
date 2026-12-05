@@ -98,7 +98,7 @@ runtime_init(struct runtime *rt, const char *bdf, uint8_t kind, uint8_t where)
 	struct hostmem_shared_desc *desc;
 	int err;
 
-	err = upcie_aspace_open_opts(&rt->aspace, &opts);
+	err = upcie_aspace_open(&rt->aspace, &opts);
 	if (err) {
 		printf("# FAILED: upcie_aspace_open(%u); err(%d); are hugepages reserved?\n", kind,
 		       err);

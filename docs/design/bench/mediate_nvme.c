@@ -534,7 +534,8 @@ aspace_setup(void)
 {
 	int err;
 
-	err = upcie_aspace_open(&g_aspace, UPCIE_IPC_ASPACE_KIND_IOMMUFD, 0);
+	err = upcie_aspace_open(
+		&g_aspace, &(struct upcie_aspace_opts){.kind = UPCIE_IPC_ASPACE_KIND_IOMMUFD});
 	if (err) {
 		printf("FAILED: upcie_aspace_open(IOMMUFD); err(%d)\n", err);
 	}

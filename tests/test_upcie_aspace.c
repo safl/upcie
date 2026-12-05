@@ -27,12 +27,13 @@ test_open_and_close(void)
 	struct upcie_aspace aspace;
 	int err;
 
-	err = upcie_aspace_open(&aspace, 99, 0);
+	err = upcie_aspace_open(&aspace, &(struct upcie_aspace_opts){.kind = 99});
 	if ((err != -EINVAL) || aspace.kind) {
 		printf("# FAILED: an unknown kind; err(%d)\n", err);
 		return -1;
 	}
-	err = upcie_aspace_open(&aspace, UPCIE_IPC_ASPACE_KIND_NONE, 0);
+	err = upcie_aspace_open(&aspace,
+				&(struct upcie_aspace_opts){.kind = UPCIE_IPC_ASPACE_KIND_NONE});
 	if (err || (aspace.kind != UPCIE_IPC_ASPACE_KIND_NONE)) {
 		printf("# FAILED: kind NONE; err(%d)\n", err);
 		return -1;
@@ -174,7 +175,7 @@ test_memory_needs_a_device_in_type1(void)
 }
 
 /**
- * open_opts() checks where and the base before it opens anything; only the
+ * upcie_aspace_open() checks where and the base before it opens anything; only the
  * memory of the open is placed, and only an IOMMU's rejection of the address
  * moves it to the base. va_bits is kept for the registries of an address space
  * without an IOMMU.
@@ -200,7 +201,7 @@ test_the_iova_base_is_checked_and_scoped(void)
 						 .iova_where = bad[i].where,
 						 .iova_base = bad[i].base};
 
-		err = upcie_aspace_open_opts(&aspace, &opts);
+		err = upcie_aspace_open(&aspace, &opts);
 		if ((err != -EINVAL) || aspace.kind || (aspace.container.fd != -1)) {
 			printf("# FAILED: where(%u) base(0x%" PRIx64 "); err(%d)\n", bad[i].where,
 			       bad[i].base, err);
@@ -208,10 +209,10 @@ test_the_iova_base_is_checked_and_scoped(void)
 		}
 	}
 
-	err = upcie_aspace_open_opts(
-		&aspace, &(struct upcie_aspace_opts){.kind = UPCIE_IPC_ASPACE_KIND_NONE,
-						     .iova_where = UPCIE_ASPACE_IOVA_BASE,
-						     .va_bits = 39});
+	err = upcie_aspace_open(&aspace,
+				&(struct upcie_aspace_opts){.kind = UPCIE_IPC_ASPACE_KIND_NONE,
+							    .iova_where = UPCIE_ASPACE_IOVA_BASE,
+							    .va_bits = 39});
 	if (err || (aspace.iova_where != UPCIE_ASPACE_IOVA_VA) || (aspace.va_bits != 39)) {
 		printf("# FAILED: no IOMMU ignores the base and keeps va_bits; err(%d)\n", err);
 		return -1;
