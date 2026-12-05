@@ -224,7 +224,9 @@ A client that receives a text without its NUL, or a longer one, cuts it to
 
 A server MUST answer a connection's commands in the order it received them. It
 MAY take as long as it needs to answer one, and MUST NOT read the
-connection's next command until it has.
+connection's next command until it has. A client therefore cannot cancel a
+command with another one; a client that stops waiting for a reply closes the
+connection.
 
 `dev_index` names one of the server's devices, from zero. An operation about a
 device MUST be answered with `ENODEV` when no device has that index.
@@ -314,6 +316,11 @@ operation says so.
 | `ENOSYS` | no | the server does not know the operation |
 | `EMSGSIZE` | no | the reply would be longer, or carry more descriptors, than agreed |
 
+A server that knows an operation and does not serve it, as a server that maps
+no passed memory and `UPCIE_IPC_OP_DMA_MAP`, answers it with the status the
+operation lists for that case, in a failed reply, and keeps the connection.
+`ENOSYS` in this table is for an operation the server does not know.
+
 Where several statuses apply, a server SHOULD answer the first of them in
 this order: `EPROTO`; `EPERM` for an observer; `ENOSYS`; `EINVAL` for a short
 command;
@@ -333,7 +340,7 @@ the command nor the reply carries a descriptor.
 
 The server MUST answer with the same major version, a minor version no higher
 than the proposed one, the proposed minor version itself while the major
-version is 0, its own limits, its IOMMU's page sizes, and the name
+version is 0, its own limits, its IOMMU's page sizes in `pgsizes`, and the name
 and version of its domain in `domain_name`, terminated. Both ends then use the
 smaller of each limit. A client MUST fail with `EPROTO`, and close the
 connection, on a reply whose limits are below `UPCIE_IPC_MSG_NBYTES_BASE` or
@@ -347,6 +354,11 @@ observer, as a status query that must not become a client. The server MUST
 then make the connection an observer and say so in the reply, and a client
 whose reply does not say so MUST close the connection.
 A client MUST check `domain_name` before it sends `UPCIE_IPC_OP_DOMAIN`.
+
+A `pgsizes` of zero lists no page sizes: the server has no IOMMU, or
+maps no passed memory. A client MUST accept a zero `pgsizes`,
+and learns whether the server maps its memory from the reply to
+`UPCIE_IPC_OP_DMA_MAP`.
 
 ```{literalinclude} ../../include/upcie/upcie_ipc_msg.h
 :language: c
@@ -903,7 +915,8 @@ A client's commands MUST want a reply, with one exception: a client MAY post a
 domain defines it. A server MUST handle a posted command in order with the
 connection's other commands and MUST NOT reply to it. When a posted command
 fails, the domain MAY report the failure in a notice; otherwise the server
-MUST end the connection. A domain whose posted command carries several
+MUST end the connection. The domain makes that choice for each failure and
+defines it, so a client MUST NOT expect one domain to choose as another does. A domain whose posted command carries several
 requests defines whether the refusal of one fails the command, or is
 reported in that request's completion. A server MUST end the connection of a client that
 posts a command of another operation, that posts before
@@ -933,6 +946,13 @@ received.
 The reply to `UPCIE_IPC_OP_VERSION` names the server's domain and its
 version, as in `nvme 1`. uPCIe assigns no domain names. What two
 domains both need moves into the protocol in a minor version.
+
+A domain MAY need limits above `UPCIE_IPC_MSG_NBYTES_BASE` and
+`UPCIE_IPC_FDS_BASE`, and then defines them. Its server answers the domain's
+commands with `EMSGSIZE` while the agreed limits are below them, and MUST NOT
+refuse `UPCIE_IPC_OP_VERSION` for that reason, since an observer or a client
+that sends only the operations of section 6 needs no more than the base
+limits.
 
 ## 9. Status
 
