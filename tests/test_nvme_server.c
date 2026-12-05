@@ -201,6 +201,55 @@ out:
 }
 
 /**
+ * A queue placed off a memory page of the controller's is refused before the
+ * controller is touched, and its region is not left held
+ */
+static int
+test_a_placed_queue_starts_on_a_page(void)
+{
+	static struct fixture f;
+	struct nvme_ipc_qpair_alloc_at at;
+	struct upcie_server_map *map;
+	uint64_t region;
+	int ret = -1, err;
+	const struct {
+		const char *what;
+		uint64_t sq_offset, cq_offset;
+	} cases[] = {
+		{"cq within a page", NVME_IPC_QUEUE_IN_HEAP, 2048},
+		{"sq within a page", 512, 8192},
+	};
+
+	if (fixture_init(&f)) {
+		return -1;
+	}
+	map = upcie_server_map_add(f.a, UPCIE_IPC_MAP_KIND_HOST_FD, 0x10000000ULL, 1 << 20);
+	if (!map) {
+		goto out;
+	}
+	region = upcie_server_region_set(
+		f.a, map, UPCIE_IPC_DMA_MAP_FLAG_READ | UPCIE_IPC_DMA_MAP_FLAG_WRITE);
+
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+		memset(&at, 0, sizeof(at));
+		at.region = region;
+		at.sq_offset = cases[i].sq_offset;
+		at.cq_offset = cases[i].cq_offset;
+		at.depth = 32;
+		err = domain(&f, f.a, &at, NVME_IPC_OP_QPAIR_ALLOC_AT, sizeof(at), 0);
+		if ((err != -EINVAL) || (map->region_state & UPCIE_SERVER_REGION_HELD_MASK)) {
+			printf("# FAILED: %s; err(%d) state(0x%" PRIx64 ")\n", cases[i].what, err,
+			       map->region_state);
+			goto out;
+		}
+	}
+	ret = 0;
+out:
+	fixture_term(&f);
+	return ret;
+}
+
+/**
  * Plant a queue pair at qid as though the client had allocated it
  */
 static struct nvme_server_qpair *
@@ -382,6 +431,7 @@ main(void)
 		{"commands_are_checked", test_commands_are_checked},
 		{"a_reset_tells_the_clients", test_a_reset_tells_the_clients},
 		{"a_controller_is_its_device", test_a_controller_is_its_device},
+		{"a_placed_queue_starts_on_a_page", test_a_placed_queue_starts_on_a_page},
 	};
 	int failed = 0;
 

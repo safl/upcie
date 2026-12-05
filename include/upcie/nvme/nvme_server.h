@@ -228,6 +228,11 @@ nvme_server_queue_hold(struct nvme_server *ns, struct upcie_server_conn *conn, u
 		upcie_server_region_put(map);
 		return -EINVAL;
 	}
+	// A queue starts on a memory page of the controller's, 4 KiB as CC.MPS=0
+	if (*iova & (4096 - 1)) {
+		upcie_server_region_put(map);
+		return -EINVAL;
+	}
 	*held = map;
 
 	return 0;
