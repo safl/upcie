@@ -133,6 +133,13 @@ def main():
             (["perf", "--reps", "0"], "'upcie perf' refuses --reps 0"),
             (["perf", "--section", "nosuch"], "'upcie perf' refuses an unknown section"),
             (["perf", "a", "b"], "'upcie perf' takes one device"),
+            (["conform"], "'upcie conform' needs a socket"),
+            (["conform", "a", "b"], "'upcie conform' takes one socket"),
+            (["conform", "a", "--timeout-ms", "0"], "'upcie conform' refuses --timeout-ms 0"),
+            (
+                ["conform", os.path.join(tmp, "nosuch.sock")],
+                "'upcie conform' fails without a server",
+            ),
         ]:
             proc = run(upcie, args, env)
             fails += check(what, proc.returncode == 1, proc)
@@ -148,6 +155,13 @@ def main():
         fails += check(
             "'upcie perf --help' prints the usage",
             proc.returncode == 0 and proc.stdout.startswith("Usage: upcie perf"),
+            proc,
+        )
+
+        proc = run(upcie, ["conform", "--help"], env)
+        fails += check(
+            "'upcie conform --help' prints the usage",
+            proc.returncode == 0 and proc.stdout.startswith("Usage: upcie conform"),
             proc,
         )
 
