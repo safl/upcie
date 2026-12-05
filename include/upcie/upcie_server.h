@@ -3878,6 +3878,11 @@ upcie_server_use_iommufd(struct upcie_server *srv, struct iommufd *iommufd,
  * IOMMU, clients use the server's heap, and UPCIE_IPC_OP_DMA_MAP is refused, as
  * no mapper of their memory is set.
  *
+ * Under UPCIE_IPC_IOVA_POLICY_VA the heap's IOVA is its address, so an
+ * IOMMU address space whose memory upcie_aspace_open_iova() placed at another
+ * IOVA is served under UPCIE_IPC_IOVA_POLICY_ALLOC. Call this after the
+ * devices are open, by when a type1 container has mapped the memory.
+ *
  * @param iova_policy UPCIE_IPC_IOVA_POLICY_VA or UPCIE_IPC_IOVA_POLICY_ALLOC
  *                    for an iommufd; the others take theirs from the kind
  * @param pass_fd     For an iommufd, as upcie_server_use_iommufd() takes it
@@ -3886,13 +3891,19 @@ static inline void
 upcie_server_use_aspace(struct upcie_server *srv, struct upcie_aspace *aspace,
 			enum upcie_ipc_iova_policy iova_policy, int pass_fd)
 {
+	if (aspace->kind == UPCIE_IPC_ASPACE_KIND_TYPE1) {
+		iova_policy = UPCIE_IPC_IOVA_POLICY_VA;
+	}
+	if (!upcie_aspace_mem_at_va(aspace)) {
+		iova_policy = UPCIE_IPC_IOVA_POLICY_ALLOC;
+	}
 	if (aspace->kind == UPCIE_IPC_ASPACE_KIND_IOMMUFD) {
 		upcie_server_use_iommufd(srv, &aspace->iommufd, iova_policy, pass_fd);
 		return;
 	}
 	srv->aspaces[0].kind = aspace->kind;
 	srv->aspaces[0].iova_policy = (aspace->kind == UPCIE_IPC_ASPACE_KIND_TYPE1)
-					      ? UPCIE_IPC_IOVA_POLICY_VA
+					      ? iova_policy
 					      : UPCIE_IPC_IOVA_POLICY_PHYS;
 	srv->aspace_fd = -1;
 	memset(&srv->ops, 0, sizeof(srv->ops));

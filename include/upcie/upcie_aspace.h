@@ -19,11 +19,13 @@
  * another iommufd, or attached to another IOAS.
  *
  * In both IOMMU kinds memory is mapped at an IOVA equal to its address, as
- * UPCIE_IPC_IOVA_POLICY_VA describes. A type1 container takes mappings only
- * while a group is in it, so there the memory of the open is mapped when the
- * first device opens and unmapped when the last one closes; mem.dmem is valid
- * from the first device on. Without an IOMMU nothing restricts what a device
- * reaches, and the address space is the memory the driver hands it.
+ * UPCIE_IPC_IOVA_POLICY_VA describes, unless upcie_aspace_open_iova() places
+ * the memory of the open at an IOVA base: where the IOMMU rejects the address,
+ * or where the driver keeps that range of IOVAs for other memory. A type1 container takes mappings
+ * only while a group is in it, so there the memory of the open is mapped when the first device
+ * opens and unmapped when the last one closes; mem.dmem is valid from the first device on. Without
+ * an IOMMU nothing restricts what a device reaches, and the address space is the memory the driver
+ * hands it.
  *
  * Beyond the memory of the open, an address space grows by hugepage memory of
  * upcie_aspace_mem_alloc() and by dma-bufs of upcie_aspace_dmabuf_map(), the
@@ -59,8 +61,19 @@ struct upcie_aspace_mem {
 	size_t va_nbytes;             ///< Length of va
 };
 
+/**
+ * Where an IOMMU address space maps the memory of its open
+ */
+enum upcie_aspace_iova {
+	UPCIE_ASPACE_IOVA_VA = 0,         ///< At an IOVA equal to its address
+	UPCIE_ASPACE_IOVA_VA_OR_BASE = 1, ///< There, or at iova_base where the IOMMU rejects that
+	UPCIE_ASPACE_IOVA_BASE = 2,       ///< At iova_base
+};
+
 struct upcie_aspace {
 	uint8_t kind;                    ///< An enum upcie_ipc_aspace_kind; 0 when not open
+	uint8_t iova_where;              ///< An enum upcie_aspace_iova, for the memory of the open
+	uint64_t iova_base;              ///< The IOVA of UPCIE_ASPACE_IOVA_BASE and _VA_OR_BASE
 	struct iommufd iommufd;          ///< IOMMUFD: the iommufd and its IOAS
 	struct vfio_container container; ///< TYPE1: the container
 	int iommu_set;                   ///< TYPE1: whether VFIO_SET_IOMMU was done
@@ -143,6 +156,48 @@ upcie_aspace_close(struct upcie_aspace *aspace)
 }
 
 /**
+ * Where mem goes: the memory of the open as iova_where says, any other at its
+ * address
+ */
+static inline uint8_t
+upcie_aspace_iova_where(const struct upcie_aspace *aspace, const struct upcie_aspace_mem *mem)
+{
+	return (mem == &aspace->mem) ? aspace->iova_where : UPCIE_ASPACE_IOVA_VA;
+}
+
+/**
+ * Whether to map at iova_base after the map at the address returned err; an
+ * IOMMU rejects an IOVA it cannot hold with EINVAL, and one in use with EEXIST
+ */
+static inline int
+upcie_aspace_iova_fallback(uint8_t where, int err)
+{
+	return (where == UPCIE_ASPACE_IOVA_BASE) ||
+	       ((where == UPCIE_ASPACE_IOVA_VA_OR_BASE) && ((err == -EINVAL) || (err == -EEXIST)));
+}
+
+/**
+ * Map the hugepage memory of mem into the type1 container
+ */
+static inline int
+upcie_aspace_map_type1(struct upcie_aspace *aspace, struct upcie_aspace_mem *mem)
+{
+	uint8_t where = upcie_aspace_iova_where(aspace, mem);
+	int err = -EINVAL;
+
+	if (where != UPCIE_ASPACE_IOVA_BASE) {
+		err = dmamem_from_hostmem_type1(&mem->dmem, &aspace->container,
+						(uint64_t)(uintptr_t)mem->hp.virt, &mem->hp);
+	}
+	if (err && upcie_aspace_iova_fallback(where, err)) {
+		err = dmamem_from_hostmem_type1(&mem->dmem, &aspace->container, aspace->iova_base,
+						&mem->hp);
+	}
+
+	return err;
+}
+
+/**
  * Allocate nbytes of hugepage memory, mapped into a type1 container when map
  * is set
  */
@@ -159,8 +214,21 @@ upcie_aspace_mem_init(struct upcie_aspace *aspace, struct upcie_aspace_mem *mem,
 		return err;
 	}
 	if (aspace->kind == UPCIE_IPC_ASPACE_KIND_IOMMUFD) {
-		return dmamem_from_memfd_at_va(&mem->dmem, &aspace->iommufd, nbytes,
-					       (size_t)mem->config.hugepgsz);
+		uint8_t where = upcie_aspace_iova_where(aspace, mem);
+
+		err = -EINVAL;
+		if (where != UPCIE_ASPACE_IOVA_BASE) {
+			err = dmamem_from_memfd_at_va(&mem->dmem, &aspace->iommufd, nbytes,
+						      (size_t)mem->config.hugepgsz);
+		}
+		if (err && upcie_aspace_iova_fallback(where, err)) {
+			err = dmamem_from_memfd_at(
+				&mem->dmem, &aspace->iommufd, nbytes, (size_t)mem->config.hugepgsz,
+				IOMMU_IOAS_MAP_READABLE | IOMMU_IOAS_MAP_WRITEABLE |
+					IOMMU_IOAS_MAP_FIXED_IOVA,
+				aspace->iova_base);
+		}
+		return err;
 	}
 
 	err = hostmem_hugepage_alloc(nbytes, &mem->hp, &mem->config);
@@ -171,8 +239,7 @@ upcie_aspace_mem_init(struct upcie_aspace *aspace, struct upcie_aspace_mem *mem,
 	if (aspace->kind == UPCIE_IPC_ASPACE_KIND_NONE) {
 		err = dmamem_from_hostmem_registry(&mem->dmem, &mem->hp, 0);
 	} else if (map) {
-		err = dmamem_from_hostmem_type1(&mem->dmem, &aspace->container,
-						(uint64_t)(uintptr_t)mem->hp.virt, &mem->hp);
+		err = upcie_aspace_map_type1(aspace, mem);
 	}
 	if (err) {
 		hostmem_hugepage_free(&mem->hp);
@@ -183,19 +250,27 @@ upcie_aspace_mem_init(struct upcie_aspace *aspace, struct upcie_aspace_mem *mem,
 }
 
 /**
- * Open an address space with nbytes of hugepage memory its devices reach
+ * Open an address space as upcie_aspace_open() does, with its memory at an
+ * IOVA other than its address
  *
- * nbytes is a multiple of the hugepage size, or 0 for no memory. Without an
- * IOMMU the physical addresses come from pagemap, which needs CAP_SYS_ADMIN.
+ * An IOMMU rejects an IOVA above its aperture or in a reserved range, and a
+ * driver may keep a range of IOVAs for memory of its own. Under
+ * UPCIE_ASPACE_IOVA_BASE the memory of the open is mapped at iova_base, and
+ * under UPCIE_ASPACE_IOVA_VA_OR_BASE at its address where the IOMMU accepts
+ * that and at iova_base otherwise. mem.dmem.base_iova gives where it went.
+ * Without an IOMMU, where and iova_base are ignored. A type1 container maps the
+ * memory when the first device opens, so there the placement shows then.
  *
- * @param kind UPCIE_IPC_ASPACE_KIND_IOMMUFD, _TYPE1 or _NONE; 0 for
- *             upcie_aspace_kind_auto()
+ * @param where An enum upcie_aspace_iova
+ * @param iova_base A multiple of the hugepage size, other than 0, unless where
+ *                  is UPCIE_ASPACE_IOVA_VA
  *
- * @return 0 on success; -EINVAL for another kind, -ENOTSUP for a container
- *         without type1; negative errno otherwise, with nothing left open
+ * @return As upcie_aspace_open(); -EINVAL also for another where, or an
+ *         iova_base that where needs and that is 0 or not aligned
  */
 static inline int
-upcie_aspace_open(struct upcie_aspace *aspace, uint8_t kind, size_t nbytes)
+upcie_aspace_open_iova(struct upcie_aspace *aspace, uint8_t kind, size_t nbytes, uint8_t where,
+		       uint64_t iova_base)
 {
 	int version = 0;
 	int err = 0;
@@ -206,6 +281,22 @@ upcie_aspace_open(struct upcie_aspace *aspace, uint8_t kind, size_t nbytes)
 	aspace->mem.dmem.fd = -1;
 	if (!kind) {
 		kind = upcie_aspace_kind_auto();
+	}
+	if (where > UPCIE_ASPACE_IOVA_BASE) {
+		return -EINVAL;
+	}
+	if ((where != UPCIE_ASPACE_IOVA_VA) && (kind != UPCIE_IPC_ASPACE_KIND_NONE)) {
+		struct hostmem_config config;
+
+		err = hostmem_config_init(&config);
+		if (err) {
+			return err;
+		}
+		if (!iova_base || (iova_base & (config.hugepgsz - 1))) {
+			return -EINVAL;
+		}
+		aspace->iova_where = where;
+		aspace->iova_base = iova_base;
 	}
 
 	switch (kind) {
@@ -256,6 +347,40 @@ upcie_aspace_open(struct upcie_aspace *aspace, uint8_t kind, size_t nbytes)
 	}
 
 	return 0;
+}
+
+/**
+ * Whether the memory of the open is at an IOVA equal to its address, or will
+ * be: a type1 container maps it when the first device opens
+ */
+static inline int
+upcie_aspace_mem_at_va(const struct upcie_aspace *aspace)
+{
+	const struct dmamem *dmem = &aspace->mem.dmem;
+
+	if (aspace->iova_where == UPCIE_ASPACE_IOVA_BASE) {
+		return 0;
+	}
+
+	return !dmem->size || (dmem->base_iova == (uint64_t)(uintptr_t)dmem->base_va);
+}
+
+/**
+ * Open an address space with nbytes of hugepage memory its devices reach
+ *
+ * nbytes is a multiple of the hugepage size, or 0 for no memory. Without an
+ * IOMMU the physical addresses come from pagemap, which needs CAP_SYS_ADMIN.
+ *
+ * @param kind UPCIE_IPC_ASPACE_KIND_IOMMUFD, _TYPE1 or _NONE; 0 for
+ *             upcie_aspace_kind_auto()
+ *
+ * @return 0 on success; -EINVAL for another kind, -ENOTSUP for a container
+ *         without type1; negative errno otherwise, with nothing left open
+ */
+static inline int
+upcie_aspace_open(struct upcie_aspace *aspace, uint8_t kind, size_t nbytes)
+{
+	return upcie_aspace_open_iova(aspace, kind, nbytes, UPCIE_ASPACE_IOVA_VA, 0);
 }
 
 static inline void
@@ -325,9 +450,7 @@ upcie_aspace_group_get(struct upcie_aspace *aspace, int id, struct vfio_group **
 		if (vfio_set_iommu(&aspace->container, VFIO_TYPE1_IOMMU) < 0) {
 			err = -errno;
 		} else if (aspace->mem.hp_alive) {
-			err = dmamem_from_hostmem_type1(&aspace->mem.dmem, &aspace->container,
-							(uint64_t)(uintptr_t)aspace->mem.hp.virt,
-							&aspace->mem.hp);
+			err = upcie_aspace_map_type1(aspace, &aspace->mem);
 			aspace->mem_mapped = !err;
 		}
 	}

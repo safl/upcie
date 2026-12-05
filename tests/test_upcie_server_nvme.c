@@ -36,6 +36,8 @@
 #include <upcie/upcie.h>
 
 #define HEAP_NBYTES (64ULL * 1024 * 1024)
+/** Where the modes ending in "-base" place the heap, as xNVMe's default does */
+#define HEAP_IOVA_BASE (4ULL << 30)
 #define OWN_NBYTES (2ULL * 1024 * 1024)
 #define PAYLOAD_NBYTES 4096
 #define DOMAIN_NAME NVME_IPC_DOMAIN_NAME " 1"
@@ -79,16 +81,18 @@ runtime_term(struct runtime *rt)
  * Open the address space, the controller in it, and leave a description of
  * the heap in the heap
  *
- * Behind an IOMMU the heap is at an IOVA equal to its address. Without one it
+ * Behind an IOMMU the heap is at an IOVA equal to its address, or at
+ * HEAP_IOVA_BASE under UPCIE_ASPACE_IOVA_BASE, where the server serves the
+ * address space under UPCIE_IPC_IOVA_POLICY_ALLOC. Without an IOMMU it
  * is hugepages, described by a table of physical addresses.
  */
 static int
-runtime_init(struct runtime *rt, const char *bdf, uint8_t kind)
+runtime_init(struct runtime *rt, const char *bdf, uint8_t kind, uint8_t where)
 {
 	struct hostmem_shared_desc *desc;
 	int err;
 
-	err = upcie_aspace_open(&rt->aspace, kind, HEAP_NBYTES);
+	err = upcie_aspace_open_iova(&rt->aspace, kind, HEAP_NBYTES, where, HEAP_IOVA_BASE);
 	if (err) {
 		printf("# FAILED: upcie_aspace_open(%u); err(%d); are hugepages reserved?\n", kind,
 		       err);
@@ -157,14 +161,14 @@ domain_handle(void *arg, struct upcie_server_conn *conn, struct upcie_ipc_hdr *m
 }
 
 static int
-server(const char *bdf, const char *path, uint8_t kind)
+server(const char *bdf, const char *path, uint8_t kind, uint8_t where)
 {
 	static struct upcie_server srv;
 	static struct nvme_server ns;
 	static struct runtime rt;
 	int err;
 
-	err = runtime_init(&rt, bdf, kind);
+	err = runtime_init(&rt, bdf, kind, where);
 	if (err) {
 		runtime_term(&rt);
 		return err;
@@ -597,13 +601,14 @@ client_own(struct upcie_ipc_conn *conn, const struct upcie_ipc_attach *attach, i
 		printf("# LGTM: DMA_MAP without an IOMMU is refused\n");
 		return 0;
 	}
-	if (err || (map.address != (uint64_t)va) ||
+	if (err ||
+	    ((attach->iova_policy == UPCIE_IPC_IOVA_POLICY_VA) && (map.address != (uint64_t)va)) ||
 	    (map.desc_offset != UPCIE_IPC_DMA_MAP_NO_DESC)) {
 		printf("# FAILED: DMA_MAP; err(%d) address(0x%" PRIx64 ")\n", err, map.address);
 		return err ? err : -EIO;
 	}
 	region = map.region;
-	err = client_identify(conn, (uint64_t)va, va, "a memfd the server mapped");
+	err = client_identify(conn, map.address, va, "a memfd the server mapped");
 	if (err) {
 		return err;
 	}
@@ -619,7 +624,7 @@ client_own(struct upcie_ipc_conn *conn, const struct upcie_ipc_attach *attach, i
 		return -EIO;
 	}
 	err = client_read(bar0, &at.qpair, (uint8_t *)va + OWN_SQ_OFFSET,
-			  (uint8_t *)va + OWN_CQ_OFFSET, (uint64_t)va, va,
+			  (uint8_t *)va + OWN_CQ_OFFSET, map.address, va,
 			  "a memfd the server mapped, from queues placed there");
 	if (client_qpair_free(conn, at.qpair.qid)) {
 		err = err ? err : -EIO;
@@ -627,12 +632,15 @@ client_own(struct upcie_ipc_conn *conn, const struct upcie_ipc_attach *attach, i
 	if (err) {
 		return err;
 	}
-	map.address = (uint64_t)va + 4096;
-	map.size = 4096;
-	err = upcie_ipc_conn_dma_map(conn, &map, memfd);
-	if (err != -EEXIST) {
-		printf("# FAILED: an overlapping DMA_MAP; err(%d)\n", err);
-		return -EIO;
+	// Under ALLOC the server chooses the IOVA, so only VA can overlap
+	if (attach->iova_policy == UPCIE_IPC_IOVA_POLICY_VA) {
+		map.address = (uint64_t)va + 4096;
+		map.size = 4096;
+		err = upcie_ipc_conn_dma_map(conn, &map, memfd);
+		if (err != -EEXIST) {
+			printf("# FAILED: an overlapping DMA_MAP; err(%d)\n", err);
+			return -EIO;
+		}
 	}
 	err = upcie_ipc_conn_dma_unmap(conn, region);
 	if (err) {
@@ -774,18 +782,25 @@ main(int argc, char *argv[])
 	setvbuf(stdout, NULL, _IOLBF, 0);
 
 	if ((argc >= 4) && !strcmp(argv[1], "server")) {
+		const char *mode = (argc >= 5) ? argv[4] : "";
 		uint8_t kind = UPCIE_IPC_ASPACE_KIND_NONE;
+		uint8_t where = UPCIE_ASPACE_IOVA_VA;
 
-		if ((argc >= 5) && !strcmp(argv[4], "vfio")) {
+		if (!strncmp(mode, "vfio", 4)) {
 			kind = UPCIE_IPC_ASPACE_KIND_IOMMUFD;
-		} else if ((argc >= 5) && !strcmp(argv[4], "type1")) {
+		} else if (!strncmp(mode, "type1", 5)) {
 			kind = UPCIE_IPC_ASPACE_KIND_TYPE1;
 		}
-		err = server(argv[2], argv[3], kind);
+		if (strstr(mode, "-base")) {
+			where = UPCIE_ASPACE_IOVA_BASE;
+		}
+		err = server(argv[2], argv[3], kind, where);
 	} else if ((argc == 3) && !strcmp(argv[1], "client")) {
 		err = client(argv[2]);
 	} else {
-		printf("usage: %s server <bdf> <socket> [vfio|type1] | client <socket>\n",
+		printf("usage: %s server <bdf> <socket> [vfio|type1|vfio-base|type1-base] | "
+		       "client "
+		       "<socket>\n",
 		       argv[0]);
 		return EXIT_FAILURE;
 	}
