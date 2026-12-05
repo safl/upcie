@@ -395,7 +395,7 @@ nvme_cplane_msg_recv_flags(int sock, struct nvme_cplane_msg *msg, int *fds, uint
 		return -ENOTCONN;
 	}
 
-	for (cmsg = CMSG_FIRSTHDR(&hdr); cmsg; cmsg = CMSG_NXTHDR(&hdr, cmsg)) {
+	for (cmsg = CMSG_FIRSTHDR(&hdr); cmsg; cmsg = upcie_ipc_cmsg_next(&hdr, cmsg)) {
 		size_t n;
 
 		if ((cmsg->cmsg_level != SOL_SOCKET) || (cmsg->cmsg_type != SCM_RIGHTS)) {

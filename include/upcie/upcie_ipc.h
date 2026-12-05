@@ -383,6 +383,19 @@ upcie_ipc_fds_close(int *fds, uint32_t *nfds)
 #define UPCIE_IPC_RECV_FDS_MAX 253
 
 /**
+ * CMSG_NXTHDR(), with -Wsign-compare off: musl's macro compares a size_t with
+ * a pointer difference, which warns wherever this header is included
+ */
+static inline struct cmsghdr *
+upcie_ipc_cmsg_next(struct msghdr *hdr, struct cmsghdr *cmsg)
+{
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wsign-compare"
+	return CMSG_NXTHDR(hdr, cmsg);
+#pragma GCC diagnostic pop
+}
+
+/**
  * Receive one message and every descriptor that came with it, closing none
  *
  * close() of a peer's descriptor can wait on the peer: for a file of a FUSE
@@ -434,7 +447,7 @@ upcie_ipc_recv_all(int sock, struct upcie_ipc_hdr *buf, size_t buf_nbytes, int *
 		return -ENOTCONN;
 	}
 
-	for (cmsg = CMSG_FIRSTHDR(&hdr); cmsg; cmsg = CMSG_NXTHDR(&hdr, cmsg)) {
+	for (cmsg = CMSG_FIRSTHDR(&hdr); cmsg; cmsg = upcie_ipc_cmsg_next(&hdr, cmsg)) {
 		size_t n;
 
 		if ((cmsg->cmsg_level != SOL_SOCKET) || (cmsg->cmsg_type != SCM_RIGHTS)) {
