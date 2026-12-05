@@ -3,8 +3,9 @@
 This plan is kept out of `docs/src`, as `device-servers.md` is. It takes the
 protocol on `wip` as its base, and the inventories the xNVMe and oXIO
 sessions made of their code on 2026-12-04: xNVMe at b5bd6b989, oXIO at
-fb07cb80. Nothing in either project uses upcie_ipc yet. Of the server base,
-only its mappers have run against an IOMMU and a device.
+fb07cb80. On 2026-12-05 xNVMe has steps 1 to 3 of section 2 running on a lab
+host and step 4 built, and oXIO has step 1 of section 3 committed and step 2
+running locally; neither project has merged any of it.
 
 ## 1. What the protocol must settle before 0.1
 
@@ -21,7 +22,7 @@ maintainer.
 | # | Item | Needed by | Proposal |
 |---|---|---|---|
 | 1 | Payloads longer than 64 KiB: oXIO's status blob is 80672 bytes, its profile summary 64 KiB plus 296, its batches 128 KiB | oXIO | Decided: no. A message stays within the agreed length, at most `UPCIE_IPC_MSG_NBYTES_MAX`, 64 KiB. A domain returns a longer result in parts, over several `DOMAIN` commands, as oXIO's status blob and profile summary. Batches go to channels in step 5, and until then are posted `DOMAIN` commands split at 64 KiB. A payload in a memfd was built and dropped: it added a second framing rule and a second way for a client to make the server read a descriptor |
-| 2 | The domain decides how the heap is allocated, under one lock | HOMI (2 MiB granules, queue memory from the same heap) | `heap_alloc` and `heap_free` callbacks of the domain, called by the base under its lock; the base's allocator is the default |
+| 2 | The domain decides how the heap is allocated, under one lock | HOMI (2 MiB granules, queue memory from the same heap) | `heap_alloc` and `heap_free` callbacks of the domain, called by the base under its lock; the base's allocator is the default. Decided: `dmamem_heap` takes no lock of its own. A domain whose heap is also allocated from without a server guards it with a lock of its own, taken inside the base's, and reports the bytes allocated through `heap_used`. The queue-pair create and delete of `nvme_controller_dmamem.h` split into heap phases and admin phases, so that no admin command runs under the lock that guards the heap |
 | 3 | A domain command names a device that need not exist | HOMI | A base helper the domain calls, which answers `ENODEV`, `EPERM` and `EIO` as the base does for its own operations. No wire change |
 | 4 | Address spaces other than the IOMMU's: a GPU VA per context, and no IOMMU at all (oXIO's emulated card) | oXIO | Done: a server holds an address space per client besides its own at index 0, added and removed while it serves. `upcie_server_aspace_add()` adds one, of the new kind `UPCIE_IPC_ASPACE_KIND_DEVICE` for a device's own addresses or of an IOMMU kind, and says whether the server mapped the heap into it and whether an IOMMU translates the device's addresses; `upcie_server_dev_aspace()` puts a device in it, and the domain's attach puts one client's attachment in it with `upcie_server_conn_aspace()`, as a GPU context per client. ATTACH answers with the attachment's address space, and passes the heap and the address-space descriptor only where they hold. `DMA_MAP` lands there, with its IOVA policy, and the mapper is told which; overlaps are checked per address space. `upcie_server_region_enter()` takes the address space. `MAP_REPORT` applies to attachments in address space 0, whose descriptor alone is passed. A mediated client learns and names addresses in a device's own address space, and the emulated card is one. Decided: the mediated arrangement may run without an IOMMU, with a pin limit; in an address space of `UPCIE_IPC_ASPACE_KIND_NONE` the server checks every address a request names |
 | 5 | Channel entries longer than one slot (oXIO's operations run to 5704 bytes) | oXIO | Done: a request takes consecutive slots, `nslots` in `struct upcie_ipc_ring_req`, up to the channel's `sq_entry_slots_max`, which the domain sets; a request holds one credit whatever its slots |
@@ -84,7 +85,12 @@ order of xNVMe pull requests:
    Served HOMI returns `-EINPROGRESS` from `handle` and answers with
    `upcie_server_send()` from the controller's thread, as today, since
    `handle` runs under the base's lock and a Format NVM or Sanitize polled
-   there would hold every client of every controller for its duration. The
+   there would hold every client of every controller for its duration. Its
+   `handle` checks a queue pair's command and holds the client's regions
+   with `nvme_server_qpair_hold()`. The controller's thread allocates the
+   queues with `nvme_controller_io_qpair_alloc()` under the domain's lock that
+   guards the heap, and releases that lock before it submits their creation
+   with `nvme_controller_io_qpair_create_cmds()`. The
    library starts no thread either way. A test runs a long admin command on
    one controller while a client of a second does `HEAP_ALLOC` and
    `DMA_MAP`. HOMI's release returns an errno when a delete of a queue in
