@@ -125,7 +125,7 @@ struct upcie_ipc_version {
 	uint32_t fds_max;
 	/** Command and reply: UPCIE_IPC_VERSION_FLAG_* */
 	uint32_t flags;
-	/** Reply: the IOMMU page sizes, a bit per size, 0 without one */
+	/** Reply: the IOMMU page sizes, a bit per size; 0 lists none */
 	uint64_t pgsizes;
 	/** Reply: the domain and its version, as in "nvme 1" */
 	char domain_name[UPCIE_IPC_DOMAIN_NAME_NBYTES];
