@@ -19,7 +19,7 @@
  * another iommufd, or attached to another IOAS.
  *
  * In both IOMMU kinds memory is mapped at an IOVA equal to its address, as
- * UPCIE_IPC_IOVA_POLICY_VA describes, unless upcie_aspace_open_iova() places
+ * UPCIE_IPC_IOVA_POLICY_VA describes, unless upcie_aspace_open_opts() places
  * the memory of the open at an IOVA base: where the IOMMU rejects the address,
  * or where the driver keeps that range of IOVAs for other memory. A type1 container takes mappings
  * only while a group is in it, so there the memory of the open is mapped when the first device
@@ -70,10 +70,23 @@ enum upcie_aspace_iova {
 	UPCIE_ASPACE_IOVA_BASE = 2,       ///< At iova_base
 };
 
+/**
+ * Options of upcie_aspace_open_opts(); zeroed, they open an address space of
+ * upcie_aspace_kind_auto() without memory
+ */
+struct upcie_aspace_opts {
+	uint8_t kind;       ///< An enum upcie_ipc_aspace_kind; 0 for upcie_aspace_kind_auto()
+	size_t nbytes;      ///< Hugepage memory to allocate; a multiple of the hugepage size
+	uint8_t iova_where; ///< An enum upcie_aspace_iova, for the memory of the open
+	uint64_t iova_base; ///< A nonzero multiple of the hugepage size, unless iova_where is VA
+	int va_bits;        ///< Without an IOMMU: the registry's va_bits; 0 for its default
+};
+
 struct upcie_aspace {
 	uint8_t kind;                    ///< An enum upcie_ipc_aspace_kind; 0 when not open
 	uint8_t iova_where;              ///< An enum upcie_aspace_iova, for the memory of the open
 	uint64_t iova_base;              ///< The IOVA of UPCIE_ASPACE_IOVA_BASE and _VA_OR_BASE
+	int va_bits;                     ///< NONE: the va_bits of each registry
 	struct iommufd iommufd;          ///< IOMMUFD: the iommufd and its IOAS
 	struct vfio_container container; ///< TYPE1: the container
 	int iommu_set;                   ///< TYPE1: whether VFIO_SET_IOMMU was done
@@ -237,7 +250,7 @@ upcie_aspace_mem_init(struct upcie_aspace *aspace, struct upcie_aspace_mem *mem,
 	}
 	mem->hp_alive = 1;
 	if (aspace->kind == UPCIE_IPC_ASPACE_KIND_NONE) {
-		err = dmamem_from_hostmem_registry(&mem->dmem, &mem->hp, 0);
+		err = dmamem_from_hostmem_registry(&mem->dmem, &mem->hp, aspace->va_bits);
 	} else if (map) {
 		err = upcie_aspace_map_type1(aspace, mem);
 	}
@@ -250,30 +263,38 @@ upcie_aspace_mem_init(struct upcie_aspace *aspace, struct upcie_aspace_mem *mem,
 }
 
 /**
- * Open an address space as upcie_aspace_open() does, with its memory at an
- * IOVA other than its address
+ * Open an address space as upcie_aspace_open() does, with the options of opts
  *
  * An IOMMU rejects an IOVA above its aperture or in a reserved range, and a
  * driver may keep a range of IOVAs for memory of its own. Under
  * UPCIE_ASPACE_IOVA_BASE the memory of the open is mapped at iova_base, and
  * under UPCIE_ASPACE_IOVA_VA_OR_BASE at its address where the IOMMU accepts
  * that and at iova_base otherwise. mem.dmem.base_iova gives where it went.
- * Without an IOMMU, where and iova_base are ignored. A type1 container maps the
- * memory when the first device opens, so there the placement shows then.
+ * Without an IOMMU, iova_where and iova_base are ignored, and va_bits bounds
+ * the reservation of each registry, as dmamem_from_hostmem_registry() takes
+ * it. A type1 container maps the memory when the first device opens, so there
+ * the placement shows then.
  *
- * @param where An enum upcie_aspace_iova
- * @param iova_base A multiple of the hugepage size, other than 0, unless where
- *                  is UPCIE_ASPACE_IOVA_VA
+ * @param opts NULL for the defaults
  *
- * @return As upcie_aspace_open(); -EINVAL also for another where, or an
- *         iova_base that where needs and that is 0 or not aligned
+ * @return As upcie_aspace_open(); -EINVAL also for another iova_where, or an
+ *         iova_base that iova_where needs and that is 0 or not aligned
  */
 static inline int
-upcie_aspace_open_iova(struct upcie_aspace *aspace, uint8_t kind, size_t nbytes, uint8_t where,
-		       uint64_t iova_base)
+upcie_aspace_open_opts(struct upcie_aspace *aspace, const struct upcie_aspace_opts *opts)
 {
+	const struct upcie_aspace_opts defaults = {0};
+	uint8_t kind, where;
+	uint64_t iova_base;
+	size_t nbytes;
 	int version = 0;
 	int err = 0;
+
+	opts = opts ? opts : &defaults;
+	kind = opts->kind;
+	nbytes = opts->nbytes;
+	where = opts->iova_where;
+	iova_base = opts->iova_base;
 
 	memset(aspace, 0, sizeof(*aspace));
 	aspace->iommufd.fd = -1;
@@ -297,6 +318,9 @@ upcie_aspace_open_iova(struct upcie_aspace *aspace, uint8_t kind, size_t nbytes,
 		}
 		aspace->iova_where = where;
 		aspace->iova_base = iova_base;
+	}
+	if (kind == UPCIE_IPC_ASPACE_KIND_NONE) {
+		aspace->va_bits = opts->va_bits;
 	}
 
 	switch (kind) {
@@ -380,7 +404,9 @@ upcie_aspace_mem_at_va(const struct upcie_aspace *aspace)
 static inline int
 upcie_aspace_open(struct upcie_aspace *aspace, uint8_t kind, size_t nbytes)
 {
-	return upcie_aspace_open_iova(aspace, kind, nbytes, UPCIE_ASPACE_IOVA_VA, 0);
+	const struct upcie_aspace_opts opts = {.kind = kind, .nbytes = nbytes};
+
+	return upcie_aspace_open_opts(aspace, &opts);
 }
 
 static inline void
@@ -697,8 +723,8 @@ upcie_aspace_dmabuf_map(struct upcie_aspace *aspace, struct upcie_aspace_mem *me
 		}
 		err = dmabuf_get_granule_lut(&mem->import, lut, mem->va_nbytes / granule, granule);
 		if (!err) {
-			err = dmamem_registry_init(&mem->dmem.registry, granule, 0, NULL, NULL,
-						   NULL, NULL);
+			err = dmamem_registry_init(&mem->dmem.registry, granule, aspace->va_bits,
+						   NULL, NULL, NULL, NULL);
 		}
 		if (!err) {
 			mem->dmem.translator = DMAMEM_XLATE_LUT;
