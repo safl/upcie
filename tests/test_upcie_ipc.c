@@ -31,6 +31,16 @@
 #define DOMAIN_WRONG_MSG_ID 'W'
 /** A DOMAIN command whose first byte is this gets a reply with two descriptors */
 #define DOMAIN_TWO_FDS 'F'
+/** A DOMAIN command whose first byte is this gets the defect its second byte selects */
+#define DOMAIN_BAD_HEADER 'H'
+
+enum bad_header {
+	BAD_ERROR_WITHOUT_FLAG = 1, ///< A reply with an errno but without FLAG_ERROR
+	BAD_FLAG_WITHOUT_ERROR = 2, ///< A reply with FLAG_ERROR but errno 0
+	BAD_REPLY_NO_REPLY = 3,     ///< A reply with FLAG_NO_REPLY
+	BAD_NOTICE_TYPE = 4,        ///< A notice of an undefined type, before the reply
+	BAD_NOTICE_ERROR = 5,       ///< A notice with FLAG_ERROR, before the reply
+};
 #define REFUSED_TEXT "admits only the users of group nvme"
 
 enum serve_mode {
@@ -43,6 +53,7 @@ enum serve_mode {
 	SERVE_REFUSE_MINOR = 6,
 	SERVE_SHORT_VERSION = 7,     ///< A successful VERSION reply of the header alone
 	SERVE_SHORT_REGION_INFO = 8, ///< Region information whose argsz claims more than it sent
+	SERVE_LOW_LIMITS = 9,        ///< A VERSION reply with limits below the base
 };
 
 static int
@@ -216,6 +227,66 @@ serve_region_info(struct upcie_ipc_region_info *msg)
 	return sizeof(msg->hdr) + REGION_INFO_NBYTES;
 }
 
+/**
+ * Spoil the reply in msg, or send a spoiled notice ahead of it, as which says
+ */
+static int
+serve_bad_header(int sock, struct upcie_ipc_hdr *msg, uint8_t which)
+{
+	struct upcie_ipc_hdr notice = {.op = UPCIE_IPC_OP_DOMAIN, .nbytes = sizeof(notice)};
+
+	switch (which) {
+	case BAD_ERROR_WITHOUT_FLAG:
+		msg->error = EIO;
+		return 0;
+	case BAD_FLAG_WITHOUT_ERROR:
+		msg->flags |= UPCIE_IPC_HDR_FLAG_ERROR;
+		return 0;
+	case BAD_REPLY_NO_REPLY:
+		msg->flags |= UPCIE_IPC_HDR_FLAG_NO_REPLY;
+		return 0;
+	case BAD_NOTICE_TYPE:
+		notice.flags = (UPCIE_IPC_HDR_TYPE_REPLY + 1) | UPCIE_IPC_HDR_FLAG_NO_REPLY;
+		return upcie_ipc_send(sock, &notice, NULL, 0);
+	case BAD_NOTICE_ERROR:
+		notice.flags = UPCIE_IPC_HDR_TYPE_COMMAND | UPCIE_IPC_HDR_FLAG_NO_REPLY |
+			       UPCIE_IPC_HDR_FLAG_ERROR;
+		notice.error = EIO;
+		return upcie_ipc_send(sock, &notice, NULL, 0);
+	default:
+		return -EINVAL;
+	}
+}
+
+/**
+ * Answer CHANNEL_CREATE with twice the submission slots proposed, and with a
+ * memfd and a wake socket that fit that answer
+ */
+static int
+serve_channel_create(struct upcie_ipc_channel_info *info, int *fds, uint32_t *nfds)
+{
+	int pair[2];
+
+	info->sq_nslots = info->sq_nslots ? 2 * info->sq_nslots : 8;
+	info->cq_nslots = info->cq_nslots ? info->cq_nslots : 8;
+	info->sq_slot_nbytes = UPCIE_IPC_RING_SLOT_NBYTES_MIN;
+	info->cq_slot_nbytes = UPCIE_IPC_RING_SLOT_NBYTES_MIN;
+	info->sq_entry_slots_max = 1;
+	info->channel_id = 1;
+	info->flags = 0;
+
+	fds[0] = memfd_create("upcie-test-channel", MFD_CLOEXEC);
+	if ((fds[0] < 0) || ftruncate(fds[0], (off_t)upcie_ipc_channel_nbytes(info)) ||
+	    socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair)) {
+		return -1;
+	}
+	close(pair[0]);
+	fds[1] = pair[1];
+	*nfds = 2;
+
+	return 0;
+}
+
 static void
 serve_reply(struct upcie_ipc_hdr *msg, const struct upcie_ipc_hdr *cmd, uint32_t nbytes, int err)
 {
@@ -291,6 +362,9 @@ serve(int sock, enum serve_mode mode)
 			}
 			if (mode == SERVE_SHORT_VERSION) {
 				version->hdr.nbytes = sizeof(version->hdr);
+			}
+			if (mode == SERVE_LOW_LIMITS) {
+				version->msg_nbytes_max = UPCIE_IPC_MSG_NBYTES_BASE - 1;
 			}
 			version_done = !err;
 			close_after = (err == -EPROTONOSUPPORT);
@@ -392,6 +466,9 @@ serve(int sock, enum serve_mode mode)
 			case UPCIE_IPC_OP_DOMAIN: {
 				uint8_t first =
 					(req.nbytes > sizeof(*msg)) ? buf[sizeof(*msg)] : 0;
+				uint8_t second = (req.nbytes > sizeof(*msg) + 1)
+							 ? buf[sizeof(*msg) + 1]
+							 : 0;
 
 				if (first == DOMAIN_NOTICE_FIRST) {
 					// Longer than the reply the client makes room for
@@ -408,6 +485,10 @@ serve(int sock, enum serve_mode mode)
 				if (first == DOMAIN_WRONG_MSG_ID) {
 					msg->msg_id += 1;
 				}
+				if ((first == DOMAIN_BAD_HEADER) &&
+				    serve_bad_header(sock, msg, second)) {
+					_exit(1);
+				}
 				if (first == DOMAIN_TWO_FDS) {
 					upcie_ipc_fds_close(fds, &nfds);
 					fds[0] = open("/dev/null", O_RDONLY);
@@ -417,6 +498,20 @@ serve(int sock, enum serve_mode mode)
 				reply_nfds = nfds;
 				break;
 			}
+
+			case UPCIE_IPC_OP_CHANNEL_CREATE:
+				upcie_ipc_fds_close(fds, &nfds);
+				if (serve_channel_create((void *)buf, fds, &nfds)) {
+					_exit(1);
+				}
+				upcie_server_reply_init(msg, &req,
+							sizeof(struct upcie_ipc_channel_info));
+				reply_nfds = nfds;
+				break;
+
+			case UPCIE_IPC_OP_CHANNEL_DESTROY:
+				upcie_server_reply_init(msg, &req, sizeof(*msg));
+				break;
 
 			default:
 				upcie_server_reply_error(msg, &req, -ENOSYS);
@@ -432,8 +527,9 @@ serve(int sock, enum serve_mode mode)
 			err = upcie_ipc_send(sock, msg, reply_nfds ? fds : NULL, 0);
 		}
 		upcie_ipc_fds_close(fds, &nfds);
+		// A client that failed on a spoiled notice may close before its reply
 		if (err) {
-			_exit(1);
+			_exit(((err == -EPIPE) || (err == -ECONNRESET)) ? 0 : 1);
 		}
 		if (close_after) {
 			_exit(0);
@@ -578,6 +674,16 @@ test_short_replies_are_refused(void)
 	err = upcie_ipc_conn_open_sock(&conn, s.sock);
 	if (err != -EPROTO) {
 		printf("# FAILED: a VERSION reply of the header alone; err(%d)\n", err);
+		return -1;
+	}
+	if (session_end(&s)) {
+		return -1;
+	}
+
+	session_start(&s, SERVE_LOW_LIMITS);
+	err = upcie_ipc_conn_open_sock(&conn, s.sock);
+	if (err != -EPROTO) {
+		printf("# FAILED: a VERSION reply with limits below the base; err(%d)\n", err);
 		return -1;
 	}
 	if (session_end(&s)) {
@@ -845,6 +951,67 @@ test_reply_to_another_command_is_refused(void)
 		printf("# FAILED: a reply with another msg_id; err(%d)\n", err);
 		return -1;
 	}
+
+	return session_end(&s);
+}
+
+/**
+ * A reply whose errno and FLAG_ERROR disagree, a reply with FLAG_NO_REPLY,
+ * and a notice of an undefined type or with FLAG_ERROR fail the request
+ */
+static int
+test_malformed_headers_are_refused(void)
+{
+	for (uint8_t which = BAD_ERROR_WITHOUT_FLAG; which <= BAD_NOTICE_ERROR; ++which) {
+		uint8_t buf[sizeof(struct upcie_ipc_hdr) + 8] = {0};
+		struct upcie_ipc_hdr *msg = (void *)buf;
+		struct upcie_ipc_conn conn = {0};
+		struct session s;
+		int err;
+
+		if (session_open(&s, &conn, SERVE_CURRENT)) {
+			return -1;
+		}
+		msg->op = UPCIE_IPC_OP_DOMAIN;
+		msg->nbytes = sizeof(buf);
+		buf[sizeof(*msg)] = DOMAIN_BAD_HEADER;
+		buf[sizeof(*msg) + 1] = which;
+		err = upcie_ipc_conn_request(&conn, msg, sizeof(buf), NULL, 0, NULL, NULL);
+		if (session_end(&s) || (err != -EPROTO)) {
+			printf("# FAILED: bad header(%u); err(%d)\n", which, err);
+			return -1;
+		}
+	}
+
+	return 0;
+}
+
+/**
+ * A reply to CHANNEL_CREATE with more slots than proposed is refused, and
+ * the channel is destroyed
+ */
+static int
+test_more_slots_than_proposed_are_refused(void)
+{
+	struct upcie_ipc_channel chan = {0};
+	struct upcie_ipc_conn conn = {0};
+	struct session s;
+	int err;
+
+	if (session_open(&s, &conn, SERVE_CURRENT)) {
+		return -1;
+	}
+	err = upcie_ipc_conn_channel_create(&conn, 0, 8, 8, &chan);
+	if (err != -EPROTO) {
+		printf("# FAILED: a submission ring of 16 slots for 8 proposed; err(%d)\n", err);
+		return -1;
+	}
+	err = upcie_ipc_conn_channel_create(&conn, 0, 0, 8, &chan);
+	if (err) {
+		printf("# FAILED: the server's choice of slots; err(%d)\n", err);
+		return -1;
+	}
+	upcie_ipc_conn_channel_destroy(&conn, &chan);
 
 	return session_end(&s);
 }
@@ -1523,6 +1690,9 @@ main(void)
 		{"more_descriptors_than_agreed_are_refused",
 		 test_more_descriptors_than_agreed_are_refused},
 		{"reply_to_another_command_is_refused", test_reply_to_another_command_is_refused},
+		{"malformed_headers_are_refused", test_malformed_headers_are_refused},
+		{"more_slots_than_proposed_are_refused",
+		 test_more_slots_than_proposed_are_refused},
 		{"notice_arrives_before_the_reply", test_notice_arrives_before_the_reply},
 		{"observer_reads_and_changes_nothing", test_observer_reads_and_changes_nothing},
 		{"device_info_and_unknown_device", test_device_info_and_unknown_device},

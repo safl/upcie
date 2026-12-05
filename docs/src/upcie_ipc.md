@@ -192,7 +192,15 @@ A client MUST choose `msg_id` for each command, and the server MUST return it
 in the reply, with the command's `op` and `dev_index`. A reply MUST have
 `UPCIE_IPC_HDR_TYPE_REPLY`, and `error` zero unless it has
 `UPCIE_IPC_HDR_FLAG_ERROR`. A client fails the request with `EPROTO` when the
-reply's `msg_id` or `op` differs from its command's.
+reply's `msg_id` or `op` differs from its command's, or when the reply's
+`error` and `UPCIE_IPC_HDR_FLAG_ERROR` disagree.
+
+A receiver treats as malformed a message of a type other than
+`UPCIE_IPC_HDR_TYPE_COMMAND` and `UPCIE_IPC_HDR_TYPE_REPLY`, a command with
+`UPCIE_IPC_HDR_FLAG_ERROR`, and a reply with `UPCIE_IPC_HDR_FLAG_NO_REPLY`. A
+server answers a malformed message with `EPROTO` and closes the connection,
+as section 5 says for a message that is not a command. A client fails the
+request it waits for with `EPROTO`.
 
 The successful reply to `UPCIE_IPC_OP_DEVICE_RESET`,
 `UPCIE_IPC_OP_DMA_UNMAP`, `UPCIE_IPC_OP_HEAP_FREE`,
@@ -307,7 +315,8 @@ operation says so.
 | `EMSGSIZE` | no | the reply would be longer, or carry more descriptors, than agreed |
 
 Where several statuses apply, a server SHOULD answer the first of them in
-this order: `EPROTO`; `EPERM` for an observer; `EINVAL` for a short command;
+this order: `EPROTO`; `EPERM` for an observer; `ENOSYS`; `EINVAL` for a short
+command;
 `ENODEV`; `EPERM` for a device the client is not attached to; `EIO`; then the
 operation's own. A client MUST NOT depend on which of them it gets.
 
@@ -326,7 +335,9 @@ The server MUST answer with the same major version, a minor version no higher
 than the proposed one, the proposed minor version itself while the major
 version is 0, its own limits, its IOMMU's page sizes, and the name
 and version of its domain in `domain_name`, terminated. Both ends then use the
-smaller of each limit. A failed `VERSION` is the only reply with an error that
+smaller of each limit. A client MUST fail with `EPROTO`, and close the
+connection, on a reply whose limits are below `UPCIE_IPC_MSG_NBYTES_BASE` or
+`UPCIE_IPC_FDS_BASE`. A failed `VERSION` is the only reply with an error that
 carries a payload: the whole `struct upcie_ipc_version`, with the server's
 major and minor version and limits, and zeros elsewhere. The server MUST
 close the connection after sending it.
@@ -808,9 +819,16 @@ section 11 describes, and MUST NOT set a flag that the agreed version does
 not define.
 
 The rings lie in the channel's memory as section 11 describes, and the memfd
-is at least as long as they are. A client MUST refuse a reply whose rings do
-not fit the memfd, or whose second descriptor is not a `SOCK_SEQPACKET`
-socket, and MUST destroy the channel before it closes the descriptors.
+is at least as long as they are. A client MUST check the reply's fields
+before it computes the length of the rings: each ring's slots a power of two,
+and at most the number proposed where the command proposed one; each slot
+length a power of two of at least `UPCIE_IPC_RING_SLOT_NBYTES_MIN`; and
+`sq_entry_slots_max` from 1 to the submission ring's slots. Each count and
+length is then at most 2^31, and the length of the rings,
+`upcie_ipc_channel_nbytes()`, stays below 2^64. A client MUST fail with
+`EPROTO` a reply that fails these checks, whose rings do not fit the memfd,
+or whose second descriptor is not a `SOCK_SEQPACKET` socket, and MUST destroy
+the channel before it closes the descriptors.
 
 The server maps the channel's memory itself, and a client that shrank the
 memfd would make the server's next access to it fault. A server MUST seal the
@@ -888,7 +906,8 @@ fails, the domain MAY report the failure in a notice; otherwise the server
 MUST end the connection. A domain whose posted command carries several
 requests defines whether the refusal of one fails the command, or is
 reported in that request's completion. A server MUST end the connection of a client that
-posts a command of another operation, or posts before `UPCIE_IPC_OP_VERSION`.
+posts a command of another operation, that posts before
+`UPCIE_IPC_OP_VERSION`, or that is an observer.
 
 A server MUST deliver its replies and notices to a client in the order it
 sends them, and MUST NOT drop a reply. What the client's socket cannot take
@@ -927,8 +946,10 @@ structure had in version 0.1, which `UPCIE_IPC_STATUS_*_NBYTES_MIN` gives, and
 a reader MUST reject a status with a shorter one. A reader of an entry
 shorter than its structure MUST take the fields the entry does not give as
 zero, and a version that appends a field MUST give zero the meaning "not
-given". The domain's blob follows the entries, at
-`nbytes`. When the mappings do not fit in one message, the server lists part
+given". The domain's blob follows the entries, at the offset `nbytes` from
+the start of `struct upcie_ipc_status`, and is `domain_nbytes` long. A reader
+MUST reject a status whose `hdr_nbytes` and entries together exceed `nbytes`,
+or whose `nbytes` and `domain_nbytes` together exceed the reply's payload. When the mappings do not fit in one message, the server lists part
 of them and sets `UPCIE_IPC_STATUS_FLAG_MAPS_CUT`. The server SHOULD cut the
 mappings rather than the domain's blob, which a reader may need whole.
 
@@ -996,8 +1017,8 @@ map into it themselves nor report mappings.
 
 ```{literalinclude} ../../include/upcie/upcie_ipc_msg.h
 :language: c
-:start-at: "/** The client is an observer */"
-:end-at: "#define UPCIE_IPC_CLIENT_FLAG_OBSERVER "
+:start-at: "/** In a device's flags: the server stopped its DMA"
+:end-at: "#define UPCIE_IPC_STATUS_UID_REDACTED "
 ```
 
 ## 10. Release of a client
@@ -1170,10 +1191,13 @@ A client that waits for more than one completion MAY write, in the completion
 ring's `wake_at`, the `tail` it waits for, and set
 `UPCIE_IPC_RING_FLAG_WAKE_AT` together with `UPCIE_IPC_RING_FLAG_NEED_WAKEUP`.
 It writes `wake_at` before the flags, with release ordering, and `wake_at`
-MUST lie at most the completion ring's `nslots` past its `head`. The server
-reads `wake_at` after it reads the flags, with acquire ordering, and MUST wake
-the client once the `tail` it writes has reached `wake_at`,
-computed modulo 2^32, and SHOULD NOT wake it before. The client MUST read
+MUST lie at least 1 and at most the completion ring's `nslots` past its
+`head`. The server reads `wake_at` after it reads the flags, with acquire
+ordering, and MUST wake the client once the `tail` it writes has reached
+`wake_at`, that is once `(int32_t)(tail - wake_at) >= 0`, and SHOULD NOT wake
+it before. Since `tail` and `wake_at` then lie within `nslots` of `head`, and
+`nslots` is a power of two of at most 2^31, their difference fits an
+`int32_t`. The client MUST read
 `tail` again after every wake-up, so a server that wakes it earlier is
 correct, only slower. Without the flag, the server ignores `wake_at`.
 
