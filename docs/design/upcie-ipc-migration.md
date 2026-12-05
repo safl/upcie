@@ -1,10 +1,10 @@
 # Moving HOMI and oXIO to the uPCIe device server protocol
 
 This plan is kept out of `docs/src`, as `device-servers.md` is. It takes the
-protocol on `wip` at 042fc35 as its base, and the inventories the xNVMe and
-oXIO sessions made of their code on 2026-12-04: xNVMe at b5bd6b989, oXIO at
-fb07cb80. Nothing in either project uses upcie_ipc yet, and nothing below has
-run against an IOMMU or a device.
+protocol on `wip` as its base, and the inventories the xNVMe and oXIO
+sessions made of their code on 2026-12-04: xNVMe at b5bd6b989, oXIO at
+fb07cb80. Nothing in either project uses upcie_ipc yet. Of the server base,
+only its mappers have run against an IOMMU and a device.
 
 ## 1. What the protocol must settle before 0.1
 
