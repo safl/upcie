@@ -249,6 +249,88 @@ out:
 	return ret;
 }
 
+static uint64_t
+held_count(const struct upcie_server_map *map)
+{
+	return map->region_state & UPCIE_SERVER_REGION_HELD_MASK;
+}
+
+/**
+ * A hold checks the command, holds the regions of the placed queues at the
+ * addresses the controller reaches them, and lets go of them on unhold, and
+ * of the first when the second fails
+ */
+static int
+test_a_hold_is_checked_and_let_go(void)
+{
+	static struct fixture f;
+	struct nvme_server_qpair_hold hold;
+	struct nvme_ipc_qpair_alloc_at at;
+	struct nvme_ipc_qpair_alloc q;
+	struct upcie_server_map *map;
+	int ret = -1, err;
+
+	if (fixture_init(&f)) {
+		return -1;
+	}
+	map = upcie_server_map_add(f.a, UPCIE_IPC_MAP_KIND_HOST_FD, 0x10000000ULL, 1 << 20);
+	if (!map) {
+		goto out;
+	}
+	memset(&at, 0, sizeof(at));
+	at.region = upcie_server_region_set(
+		f.a, map, UPCIE_IPC_DMA_MAP_FLAG_READ | UPCIE_IPC_DMA_MAP_FLAG_WRITE);
+	at.hdr.hdr.nbytes = sizeof(at);
+	at.sq_offset = 8192;
+	at.cq_offset = 4096;
+	at.depth = 32;
+
+	memset(&q, 0, sizeof(q));
+	q.hdr.hdr.nbytes = sizeof(q);
+	q.depth = 1;
+	err = nvme_server_qpair_hold(&f.ns, f.a, 0, &q.hdr.hdr, 0, &hold);
+	q.depth = 16;
+	q.hdr.hdr.nbytes = sizeof(q) - 1;
+	if ((err != -EINVAL) ||
+	    (nvme_server_qpair_hold(&f.ns, f.a, 0, &q.hdr.hdr, 0, &hold) != -EINVAL)) {
+		printf("# FAILED: a depth below 2 or a short command; err(%d)\n", err);
+		goto out;
+	}
+	q.hdr.hdr.nbytes = sizeof(q);
+	err = nvme_server_qpair_hold(&f.ns, f.a, 0, &q.hdr.hdr, 0, &hold);
+	if (err || (hold.depth != 16) || hold.sq_held || hold.cq_held || hold.sq_iova ||
+	    hold.cq_iova) {
+		printf("# FAILED: queues in the heap; err(%d)\n", err);
+		goto out;
+	}
+
+	err = nvme_server_qpair_hold(&f.ns, f.a, 0, &at.hdr.hdr, 1, &hold);
+	if (err || (hold.sq_held != map) || (hold.cq_held != map) ||
+	    (hold.sq_iova != 0x10000000ULL + 8192) || (hold.cq_iova != 0x10000000ULL + 4096) ||
+	    (held_count(map) != 2)) {
+		printf("# FAILED: placed queues; err(%d) held(%" PRIu64 ")\n", err,
+		       held_count(map));
+		goto out;
+	}
+	nvme_server_qpair_unhold(&hold);
+	if (held_count(map) || hold.sq_held || hold.cq_held) {
+		printf("# FAILED: unhold left held(%" PRIu64 ")\n", held_count(map));
+		goto out;
+	}
+
+	at.sq_offset = 1 << 20;
+	err = nvme_server_qpair_hold(&f.ns, f.a, 0, &at.hdr.hdr, 1, &hold);
+	if ((err != -EFAULT) || held_count(map) || hold.cq_held) {
+		printf("# FAILED: an SQ past its region; err(%d) held(%" PRIu64 ")\n", err,
+		       held_count(map));
+		goto out;
+	}
+	ret = 0;
+out:
+	fixture_term(&f);
+	return ret;
+}
+
 /**
  * Plant a queue pair at qid as though the client had allocated it
  */
@@ -432,6 +514,7 @@ main(void)
 		{"a_reset_tells_the_clients", test_a_reset_tells_the_clients},
 		{"a_controller_is_its_device", test_a_controller_is_its_device},
 		{"a_placed_queue_starts_on_a_page", test_a_placed_queue_starts_on_a_page},
+		{"a_hold_is_checked_and_let_go", test_a_hold_is_checked_and_let_go},
 	};
 	int failed = 0;
 
