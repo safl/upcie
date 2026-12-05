@@ -78,3 +78,22 @@ def test_server_base_type1(cijoe, bdf):
 
     err, _ = server_session(cijoe, bdf, server_mode="type1")
     assert not err
+
+
+@pytest.mark.skipif(
+    not iommu_available(), reason="guest exposes no IOMMU groups; vfio-pci unavailable"
+)
+@pytest.mark.parametrize("server_mode", ["vfio-base", "type1-base"])
+@pytest.mark.parametrize("bdf", uio_devices())
+def test_server_base_heap_at_an_iova_base(cijoe, bdf, server_mode):
+    """The same with the heap at a fixed IOVA rather than its address.
+
+    The server then serves the address space under UPCIE_IPC_IOVA_POLICY_ALLOC,
+    and the client takes the IOVA of its own memfd from the reply to DMA_MAP.
+    """
+
+    err, _ = cijoe.run("devbind --bind vfio-pci")
+    assert not err
+
+    err, _ = server_session(cijoe, bdf, server_mode=server_mode)
+    assert not err

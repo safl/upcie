@@ -4871,6 +4871,33 @@ test_a_device_the_server_opened_serves_itself(void)
 		printf("# FAILED: use_aspace(TYPE1)\n");
 		goto out;
 	}
+	// A heap at an IOVA other than its address is served under ALLOC
+	aspace.iova_where = UPCIE_ASPACE_IOVA_BASE;
+	upcie_server_use_aspace(&srv, &aspace, UPCIE_IPC_IOVA_POLICY_VA, 0);
+	if (srv.aspaces[0].iova_policy != UPCIE_IPC_IOVA_POLICY_ALLOC) {
+		printf("# FAILED: use_aspace(TYPE1) of a heap at its base\n");
+		goto out;
+	}
+	aspace.iova_where = UPCIE_ASPACE_IOVA_VA_OR_BASE;
+	aspace.kind = UPCIE_IPC_ASPACE_KIND_IOMMUFD;
+	aspace.mem.dmem.size = 2 << 20;
+	aspace.mem.dmem.base_va = (void *)(uintptr_t)(64ULL << 30);
+	aspace.mem.dmem.base_iova = 64ULL << 30;
+	upcie_server_use_aspace(&srv, &aspace, UPCIE_IPC_IOVA_POLICY_VA, 0);
+	if (srv.aspaces[0].iova_policy != UPCIE_IPC_IOVA_POLICY_VA) {
+		printf("# FAILED: use_aspace(IOMMUFD) of a heap at its address\n");
+		goto out;
+	}
+	aspace.mem.dmem.base_iova = 4ULL << 30;
+	upcie_server_use_aspace(&srv, &aspace, UPCIE_IPC_IOVA_POLICY_VA, 0);
+	if (srv.aspaces[0].iova_policy != UPCIE_IPC_IOVA_POLICY_ALLOC) {
+		printf("# FAILED: use_aspace(IOMMUFD) of a heap moved to its base\n");
+		goto out;
+	}
+	memset(&aspace.mem.dmem, 0, sizeof(aspace.mem.dmem));
+	aspace.mem.dmem.fd = -1;
+	aspace.iova_where = UPCIE_ASPACE_IOVA_VA;
+	srv.aspace_fd = -1;
 	aspace.kind = UPCIE_IPC_ASPACE_KIND_NONE;
 	upcie_server_use_aspace(&srv, &aspace, UPCIE_IPC_IOVA_POLICY_ALLOC, 0);
 	if ((srv.aspaces[0].kind != UPCIE_IPC_ASPACE_KIND_NONE) ||
