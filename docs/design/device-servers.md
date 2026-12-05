@@ -258,14 +258,24 @@ and PRPs, and a GPU server those of its batches of work, which can move from
 
 ## 2. What the layer owns
 
+The layer is the bottom of a server, below the protocol and below the
+domain. A server opens an address space, opens its devices into it, and
+hands both to the server base, which serves them over the protocol; the
+domain adds what is particular to the device class. Opening a device is the
+same whether a server, a client in its own process, or a driver with no
+protocol at all does it.
+
 ### PCIe association and bring-up
 
-The layer resolves a BDF to its backend and opens it, sets the command
-register and bus mastering, maps a BAR or a range of one, resizes a BAR, and
-resets through `vfio_device_reset()` where the device allows it. The open
-takes a flag that says whether a reset on open is acceptable. The command
-register, bus mastering and BAR resize are on the branch `pci-dmamem`, which
-is not merged.
+`struct upcie_device` in `upcie_device.h` is a function opened through the
+interface of the driver it is bound to: a vfio device cdev bound to an
+iommufd, a vfio type1 group, or `uio_pci_generic`.
+`upcie_aspace_device_open()` reads the driver from sysfs and opens the
+function through the interface that fits the address space. The handle maps
+BARs, reads and writes the configuration space, sets and clears Bus Master
+Enable, resets through vfio, and describes the device and its regions as
+vfio-pci does, also under `uio_pci_generic`. A BAR is resized through
+`pci.h`.
 
 Device servers never bind or unbind drivers. The layer provides the helpers
 that binding needs, for the programs that do bind: setting
@@ -280,12 +290,17 @@ in use (`blockdev_in_use()`); a GPU tool checks the card's own state. The
 
 ### The address space
 
-The address space is one iommufd IOAS, one type1 container, or none under
-`uio_pci_generic`. One or more devices are attached to it. The layer maps and
-unmaps, and allocates IOVAs under one of two policies: IOVA equal to the
-virtual address, or allocated inside a window the server gives. Mapping a
-range that overlaps one already mapped fails. A server owns one address
-space.
+`struct upcie_aspace` in `upcie_aspace.h` is one iommufd IOAS, one type1
+container, or none under `uio_pci_generic`. It is opened before its devices,
+since vfio attaches a device to an address space as it opens it, and with
+the memory its devices reach, carved at the open. One or more devices are
+opened into it; the devices of one IOMMU group go into the same address
+space. It grows by more hugepage memory, `upcie_aspace_mem_alloc()`, and by
+dma-bufs, `upcie_aspace_dmabuf_map()`, the BAR of a peer device say. Memory
+is mapped at an IOVA equal to its address, or allocated inside a window the
+server gives. Mapping a range that overlaps one already mapped fails. A
+server owns one address space for its devices, and may add one per client
+besides, as section 4 describes.
 
 ### DMA memory
 
@@ -298,9 +313,6 @@ memory itself and reports the IOVA and length to the server. A client that
 does not hold it passes the memory as a descriptor, and the server maps it.
 Every registration has an owning client, and the layer removes a client's
 registrations when the client disconnects or dies.
-
-`dmamem_from_memfd_at()` and `dmamem_from_vaddr()`, which the second way
-needs, are on the branch `pci-dmamem`.
 
 The client's half is `upcie_ipc_mem.h`, so xNVMe, oXIO and urdma do not each
 write it. It attaches to a device, maps the heap, chooses between the two ways
@@ -453,15 +465,25 @@ allows for that notice. `upcie_server_outbox()` and the domain's `drained`
 callback let a domain hold back what it sends until an outbox empties. `upcie_server_adopt()` takes a socket connected by other
 means.
 
-The server fills in what it opened: the devices, with their status entries
-and `struct vfio_device_info`, the address space, the descriptor of the
-address space to pass to clients, the heap and its description, and two sets
-of callbacks. `struct upcie_server_aspace_ops` maps and unmaps memory passed
-in `UPCIE_IPC_OP_DMA_MAP`; the base checks the command, the overlap and the
-owner. `struct upcie_server_domain` holds the domain's name and its
-callbacks: `handle` for `UPCIE_IPC_OP_DOMAIN`, `region_info` and `reset` for
-the device messages, `release`, and `status` for the domain's blob. Each
-connection carries one pointer for the domain's state.
+The server hands the base what it opened. `upcie_server_dev_add()` adds a
+`struct upcie_device`, and the base fills the device's status entry,
+`struct vfio_device_info` and properties from it, answers region
+information and reset through it, and clears Bus Master Enable through it
+when a client's release fails. `upcie_server_use_aspace()` serves the
+`struct upcie_aspace` the devices are in, with a mapper for memory passed in
+`UPCIE_IPC_OP_DMA_MAP`: memfds and dma-bufs that vfio-pci exported into an
+iommufd, memfds into a type1 container through a mapping of the server's.
+The server adds the heap and its description. The base checks the command,
+the overlap and the owner of a mapping, and the mapper in
+`struct upcie_server_aspace_ops` maps and unmaps; a server replaces it where
+it maps more, as GPU dma-bufs through `iommu_map_pa`. Without an IOMMU no
+mapper is set yet, and clients use the heap.
+
+`struct upcie_server_domain` holds the domain's name and its callbacks:
+`handle` for `UPCIE_IPC_OP_DOMAIN`, `release`, `status` for the domain's
+blob, and `region_info` and `reset`, which take the place of the base's
+where a domain sets them, as one with queues on the device has to before a
+reset. Each connection carries one pointer for the domain's state.
 
 The base answers the other operations itself. It checks `dev_index`, refuses
 region information and reset to a client not attached to the device, and
