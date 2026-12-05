@@ -36,7 +36,7 @@
 #define CONFIG_AT 0x1000      ///< Where a case puts a configuration space that is not at offset 0
 #define NO_BDF "no-such-func" ///< Not an address: no function is found by it
 
-#define HEAP_NBYTES (8UL << 20) ///< Host memory under the heap an admin queue is taken from
+#define HEAP_NBYTES (16UL << 20) ///< Host memory under the heap the queues are taken from
 
 /// Memory decode, I/O decode, SERR# with and without Bus Master; what follows uio_pci_generic
 #define COMMAND_MASTER_OFF 0x0103
@@ -586,6 +586,78 @@ test_close(void)
 	return failed;
 }
 
+/**
+ * The phases of an I/O queue pair's create and delete, on a controller that completes no admin
+ * command: the heap phases submit nothing, and the admin phases take and give back nothing of
+ * the heap
+ *
+ * BAR0 here reaches the doorbells, so the admin SQ tail doorbell counts what was submitted.
+ */
+static int
+test_io_qpair_phases(void)
+{
+	struct nvme_controller ctrlr;
+	struct dmamem_heap heap;
+	struct dmamem dmem;
+	struct nvme_qpair qp;
+	size_t sq_offset, cq_offset, prp_offset, before, taken;
+	uint64_t sq_iova, cq_iova;
+	uint8_t *bar0 =
+		mmap(NULL, 0x2000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	int failed = 1, err;
+
+	assert(bar0 != MAP_FAILED);
+	*(volatile uint64_t *)bar0 = 0xff; // CAP.MQES: 256 entries
+	heap_create(&heap, &dmem);
+	fake_ctrlr(&ctrlr, bar0, -1);
+	ctrlr.base.nsqa = 4;
+	ctrlr.base.ncqa = 4;
+	ctrlr.base.admin_timeout_ms = WAIT_MS;
+	nvme_qid_bitmap_init(ctrlr.qids);
+	assert(!nvme_qpair_dmamem_init(&ctrlr.aq, 0, 256, bar0, &heap, &ctrlr.aq_sq_offset,
+				       &ctrlr.aq_cq_offset, &ctrlr.aq_prp_offset, &sq_iova,
+				       &cq_iova));
+	ctrlr.aq_alive = 1;
+	before = dmamem_heap_used(&heap);
+
+	err = nvme_controller_io_qpair_alloc_dmamem(&ctrlr, &qp, 32, &heap, &sq_offset, &cq_offset,
+						    &prp_offset, &sq_iova, &cq_iova);
+	taken = dmamem_heap_used(&heap);
+	if (err || (qp.qid != 1) || (taken <= before) || mmio_read32(bar0, 0x1000)) {
+		printf("FAILED: io_qpair_alloc_dmamem; err(%d) qid(%u) used(%zu)\n", err, qp.qid,
+		       taken);
+		goto out;
+	}
+	// The CQ's create times out, so the SQ's is not submitted
+	err = nvme_controller_io_qpair_create_cmds(&ctrlr, &qp, sq_iova, cq_iova);
+	if (!err || (dmamem_heap_used(&heap) != taken) || (mmio_read32(bar0, 0x1000) != 1)) {
+		printf("FAILED: io_qpair_create_cmds; err(%d) used(%zu) submitted(%u)\n", err,
+		       dmamem_heap_used(&heap), mmio_read32(bar0, 0x1000));
+		goto out;
+	}
+	// Both deletes are submitted although the first times out
+	err = nvme_controller_io_qpair_delete_cmds(&ctrlr, &qp);
+	if (!err || (dmamem_heap_used(&heap) != taken) || (mmio_read32(bar0, 0x1000) != 3)) {
+		printf("FAILED: io_qpair_delete_cmds; err(%d) used(%zu) submitted(%u)\n", err,
+		       dmamem_heap_used(&heap), mmio_read32(bar0, 0x1000));
+		goto out;
+	}
+	nvme_controller_io_qpair_free_dmamem(&ctrlr, &qp, &heap, sq_offset, cq_offset, prp_offset);
+	if ((dmamem_heap_used(&heap) != before) || (nvme_controller_qid_alloc(&ctrlr) != 1) ||
+	    (mmio_read32(bar0, 0x1000) != 3)) {
+		printf("FAILED: io_qpair_free_dmamem; used(%zu)\n", dmamem_heap_used(&heap));
+		goto out;
+	}
+	printf("PASSED: the heap phases submit nothing, the admin phases use no heap\n");
+	failed = 0;
+out:
+	nvme_qpair_dmamem_term(&ctrlr.aq, &heap, ctrlr.aq_sq_offset, ctrlr.aq_cq_offset,
+			       ctrlr.aq_prp_offset);
+	heap_destroy(&heap, &dmem);
+	munmap(bar0, 0x2000);
+	return failed;
+}
+
 int
 main(void)
 {
@@ -611,6 +683,7 @@ main(void)
 	failed += test_bus_master_errors();
 	failed += test_open();
 	failed += test_close();
+	failed += test_io_qpair_phases();
 
 	return failed ? 1 : 0;
 }
