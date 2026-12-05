@@ -673,11 +673,6 @@ UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_status_dev, aspace) == 23, "upcie_
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_status_dev, iommu_group) == 24, "upcie_ipc_status_dev.iommu_group")
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_status_dev, flags) == 28, "upcie_ipc_status_dev.flags")
 
-/**
- * The server stopped the device's DMA, as for a client that went while the
- * device still held its memory; it takes no attachment until a reset
- */
-#define UPCIE_IPC_DEV_FLAG_FAILED 0x1U
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_status_dev, bars) == 32, "upcie_ipc_status_dev.bars")
 
 /**
@@ -738,7 +733,9 @@ UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_status_map, kind) == 36, "upcie_ip
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_status_map, aspace) == 37, "upcie_ipc_status_map.aspace")
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_status_map, _rsvd) == 38, "upcie_ipc_status_map._rsvd")
 
-/** The client is an observer */
+/** In a device's flags: the server stopped its DMA, and it takes no attachment until a reset */
+#define UPCIE_IPC_DEV_FLAG_FAILED 0x1U
+/** In a client's flags: the client is an observer */
 #define UPCIE_IPC_CLIENT_FLAG_OBSERVER 0x1U
 /** The server withheld the client's pid, uid and comm, and its mappings' addresses */
 #define UPCIE_IPC_CLIENT_FLAG_REDACTED 0x2U
@@ -910,6 +907,11 @@ struct upcie_ipc_ring_buf {
 	uint64_t nbytes;
 };
 
+UPCIE_STATIC_ASSERT(sizeof(struct upcie_ipc_ring_buf) == 24, "upcie_ipc_ring_buf")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_ring_buf, region) == 0, "upcie_ipc_ring_buf.region")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_ring_buf, offset) == 8, "upcie_ipc_ring_buf.offset")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_ring_buf, nbytes) == 16, "upcie_ipc_ring_buf.nbytes")
+
 /**
  * Where a channel's completion ring starts in the channel's memory
  *
@@ -925,6 +927,10 @@ upcie_ipc_channel_cq_offset(const struct upcie_ipc_channel_info *info)
 
 /**
  * The bytes of a channel's memory that its rings take
+ *
+ * Only for counts and slot lengths that are powers of two, as a client checks
+ * them in a reply to UPCIE_IPC_OP_CHANNEL_CREATE: each is then at most 2^31,
+ * and the sum stays below 2^64.
  */
 static inline uint64_t
 upcie_ipc_channel_nbytes(const struct upcie_ipc_channel_info *info)
@@ -933,12 +939,7 @@ upcie_ipc_channel_nbytes(const struct upcie_ipc_channel_info *info)
 	       (uint64_t)info->cq_nslots * info->cq_slot_nbytes;
 }
 
-UPCIE_STATIC_ASSERT(sizeof(struct upcie_ipc_ring_buf) == 24, "upcie_ipc_ring_buf")
-UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_ring_buf, region) == 0, "upcie_ipc_ring_buf.region")
-UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_ring_buf, offset) == 8, "upcie_ipc_ring_buf.offset")
-UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_ring_buf, nbytes) == 16, "upcie_ipc_ring_buf.nbytes")
-
-/** The shortest each length in struct upcie_ipc_status may be, its size in 0.1 */
+/** The shortest each length in struct upcie_ipc_status may be, its size in version 0.1 */
 #define UPCIE_IPC_STATUS_HDR_NBYTES_MIN 40
 #define UPCIE_IPC_STATUS_DEV_NBYTES_MIN 128
 #define UPCIE_IPC_STATUS_ASPACE_NBYTES_MIN 24
