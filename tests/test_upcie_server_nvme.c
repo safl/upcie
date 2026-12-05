@@ -7,13 +7,12 @@
  *
  * A server opens an address space, a controller in it, under uio_pci_generic,
  * or under vfio-pci with an iommufd or a type1 container, and serves both with
- * the server base of upcie_server.h. Its
- * domain, "upcie-test-nvme 1", submits an admin command a client sends on the
- * controller's admin queue and returns the completion, and stops the server
- * on an empty message. The client is a separate process, so it reaches the
- * controller only through what it is handed. It has the controller write an
- * identify into each kind of memory the address space gives it, and checks
- * that the data arrived there:
+ * the server base of upcie_server.h and the NVMe domain of nvme_server.h. An
+ * empty UPCIE_IPC_OP_DOMAIN message, which the domain does not define, stops
+ * the server. The client is a separate process, so it reaches the controller
+ * only through what it is handed. It has the controller identify, through
+ * NVME_IPC_OP_ADMIN_CMD, into each kind of memory the address space gives it,
+ * and checks that the data arrived there:
  *
  * - memory from the server's heap, at the address the heap's description
  *   gives, which without an IOMMU is a physical address;
@@ -22,9 +21,12 @@
  * - with an iommufd, memory of its own that it maps through the iommufd
  *   passed in UPCIE_IPC_OP_ATTACH and reports with UPCIE_IPC_OP_MAP_REPORT.
  *
- * It also maps BAR0 from the descriptor of UPCIE_IPC_OP_DEVICE_GET_REGION_INFO
- * and reads the version register, and checks that the status lists what a
- * second client held and drops it when that client goes.
+ * It maps BAR0 from the descriptor of UPCIE_IPC_OP_DEVICE_GET_REGION_INFO,
+ * checks CAP against NVME_IPC_OP_CTRLR, and reads LBA 0 of namespace 1 on I/O
+ * queue pairs it drives itself through that mapping: one in the heap, and,
+ * behind an IOMMU, one placed in its memfd with NVME_IPC_OP_QPAIR_ALLOC_AT. It
+ * also checks that the status lists what a second client held and drops it
+ * when that client goes.
  *
  * Usage:
  *   test_upcie_server_nvme server <bdf> <socket> [vfio|type1]
@@ -36,7 +38,10 @@
 #define HEAP_NBYTES (64ULL * 1024 * 1024)
 #define OWN_NBYTES (2ULL * 1024 * 1024)
 #define PAYLOAD_NBYTES 4096
-#define DOMAIN_NAME "upcie-test-nvme 1"
+#define DOMAIN_NAME NVME_IPC_DOMAIN_NAME " 1"
+#define QDEPTH 32
+#define OWN_SQ_OFFSET (1ULL << 20)
+#define OWN_CQ_OFFSET (OWN_SQ_OFFSET + (64ULL << 10))
 
 /**
  * What the server holds: the address space with the heap's memory, the heap,
@@ -48,7 +53,6 @@ struct runtime {
 	struct nvme_controller ctrlr;
 	size_t desc_off;
 	int aspace_alive, dev_alive, heap_alive, ctrlr_alive, desc_alive;
-	int quit;
 };
 
 static void
@@ -134,43 +138,29 @@ runtime_init(struct runtime *rt, const char *bdf, uint8_t kind)
 	return 0;
 }
 
+static int g_quit; ///< Set by an empty UPCIE_IPC_OP_DOMAIN message
+
 /**
- * Submit the admin command in the message, and reply with its completion;
- * stop the server on a message with no command
+ * The NVMe domain's handle; an empty message, which the domain does not
+ * define, stops the server
  */
 static int
-domain_handle(void *arg, struct upcie_server_conn *UPCIE_UNUSED(conn), struct upcie_ipc_hdr *msg,
-	      size_t UPCIE_UNUSED(buf_nbytes), int *UPCIE_UNUSED(fds), uint32_t UPCIE_UNUSED(nfds),
-	      int *UPCIE_UNUSED(reply_fds), uint32_t *UPCIE_UNUSED(reply_nfds))
+domain_handle(void *arg, struct upcie_server_conn *conn, struct upcie_ipc_hdr *msg,
+	      size_t buf_nbytes, int *fds, uint32_t nfds, int *reply_fds, uint32_t *reply_nfds)
 {
-	struct runtime *rt = arg;
-	struct nvme_completion cpl = {0};
-	struct nvme_command cmd;
-	int err;
-
 	if (msg->nbytes == sizeof(*msg)) {
-		rt->quit = 1;
+		g_quit = 1;
 		return sizeof(*msg);
 	}
-	if (msg->nbytes != sizeof(*msg) + sizeof(cmd)) {
-		return -EINVAL;
-	}
 
-	memcpy(&cmd, (uint8_t *)msg + sizeof(*msg), sizeof(cmd));
-	err = nvme_qpair_submit_sync(&rt->ctrlr.aq, &cmd, rt->ctrlr.base.admin_timeout_ms, &cpl);
-	printf("server: admin opc(0x%x) err(%d) status(0x%x)\n", cmd.opc, err, cpl.status);
-	if (err) {
-		return err;
-	}
-	memcpy((uint8_t *)msg + sizeof(*msg), &cpl, sizeof(cpl));
-
-	return sizeof(*msg) + sizeof(cpl);
+	return nvme_server_handle(arg, conn, msg, buf_nbytes, fds, nfds, reply_fds, reply_nfds);
 }
 
 static int
 server(const char *bdf, const char *path, uint8_t kind)
 {
 	static struct upcie_server srv;
+	static struct nvme_server ns;
 	static struct runtime rt;
 	int err;
 
@@ -185,20 +175,18 @@ server(const char *bdf, const char *path, uint8_t kind)
 		runtime_term(&rt);
 		return -EIO;
 	}
-	err = upcie_server_dev_add(&srv, &rt.ctrlr.dev);
+	nvme_server_init(&ns, &srv, &rt.heap);
+	srv.domain.handle = domain_handle;
+	err = nvme_server_ctrlr_add(&ns, &rt.ctrlr);
 	if (err) {
-		printf("# FAILED: upcie_server_dev_add(); err(%d)\n", err);
+		printf("# FAILED: nvme_server_ctrlr_add(); err(%d)\n", err);
+		nvme_server_term(&ns);
 		runtime_term(&rt);
 		return err;
 	}
 	srv.heap = &rt.heap;
 	srv.heap_desc_offset = rt.desc_off;
 	upcie_server_use_aspace(&srv, &rt.aspace, UPCIE_IPC_IOVA_POLICY_VA, 1);
-	srv.domain = (struct upcie_server_domain){
-		.name = DOMAIN_NAME,
-		.arg = &rt,
-		.handle = domain_handle,
-	};
 
 	err = upcie_server_listen(&srv, path);
 	if (err) {
@@ -209,7 +197,7 @@ server(const char *bdf, const char *path, uint8_t kind)
 	printf("server: serving %s; aspace kind(%u)\n", bdf, kind);
 	fflush(stdout);
 
-	while (!rt.quit) {
+	while (!g_quit) {
 		struct pollfd pfds[UPCIE_SERVER_CONNS_MAX + 1];
 		int n = upcie_server_pollfds(&srv, pfds, UPCIE_SERVER_CONNS_MAX + 1);
 
@@ -225,10 +213,25 @@ server(const char *bdf, const char *path, uint8_t kind)
 	}
 
 	upcie_server_term(&srv);
+	nvme_server_term(&ns);
 	runtime_term(&rt);
 	printf("server: done; err(%d)\n", err);
 
 	return err;
+}
+
+/**
+ * Send a command of the NVMe domain, of nbytes, and take its reply in place
+ */
+static int
+client_nvme(struct upcie_ipc_conn *conn, struct nvme_ipc_hdr *h, uint32_t op, uint32_t nbytes)
+{
+	h->hdr.op = UPCIE_IPC_OP_DOMAIN;
+	h->hdr.nbytes = nbytes;
+	h->hdr.dev_index = 0;
+	h->op = op;
+
+	return upcie_ipc_conn_request(conn, &h->hdr, nbytes, NULL, 0, NULL, NULL);
 }
 
 /**
@@ -238,28 +241,23 @@ server(const char *bdf, const char *path, uint8_t kind)
 static int
 client_identify(struct upcie_ipc_conn *conn, uint64_t addr, void *va, const char *what)
 {
-	uint8_t buf[sizeof(struct upcie_ipc_hdr) + sizeof(struct nvme_command)] = {0};
-	struct upcie_ipc_hdr *msg = (void *)buf;
-	struct nvme_command *cmd = (void *)(buf + sizeof(*msg));
-	struct nvme_completion cpl;
+	struct nvme_ipc_admin_cmd a = {0};
 	uint16_t vid = 0;
 	int err;
 
 	memset(va, 0, PAYLOAD_NBYTES);
-	msg->op = UPCIE_IPC_OP_DOMAIN;
-	msg->nbytes = sizeof(buf);
-	cmd->opc = 0x6;
-	cmd->cdw10 = 0x1;
-	cmd->prp1 = addr;
+	a.cmd.opc = 0x6;
+	a.cmd.cdw10 = 0x1;
+	a.cmd.prp1 = addr;
 
-	err = upcie_ipc_conn_request(conn, msg, sizeof(buf), NULL, 0, NULL, NULL);
-	if (err || (msg->nbytes != sizeof(*msg) + sizeof(cpl))) {
-		printf("# FAILED: identify into %s; err(%d) nbytes(%u)\n", what, err, msg->nbytes);
+	err = client_nvme(conn, &a.hdr, NVME_IPC_OP_ADMIN_CMD, sizeof(a));
+	if (err || (a.hdr.hdr.nbytes != sizeof(a))) {
+		printf("# FAILED: identify into %s; err(%d) nbytes(%u)\n", what, err,
+		       a.hdr.hdr.nbytes);
 		return err ? err : -EPROTO;
 	}
-	memcpy(&cpl, buf + sizeof(*msg), sizeof(cpl));
-	if (cpl.status & 0xFFFE) {
-		printf("# FAILED: identify into %s; status(0x%x)\n", what, cpl.status);
+	if (a.cpl.status & 0xFFFE) {
+		printf("# FAILED: identify into %s; status(0x%x)\n", what, a.cpl.status);
 		return -EIO;
 	}
 	memcpy(&vid, va, sizeof(vid));
@@ -270,6 +268,107 @@ client_identify(struct upcie_ipc_conn *conn, uint64_t addr, void *va, const char
 	printf("# LGTM: identify landed in %s at 0x%" PRIx64 "; vid(0x%04x)\n", what, addr, vid);
 
 	return 0;
+}
+
+/**
+ * Read LBA 0 of namespace 1 into addr, on a queue pair the server created, at
+ * sq and cq in the client's view, ringing its doorbells through the client's
+ * mapping of BAR0; check that the data arrived at va
+ */
+static int
+client_read(uint8_t *bar0, const struct nvme_ioqpair *q, void *sq, void *cq, uint64_t addr,
+	    void *va, const char *what)
+{
+	const uint64_t cap = nvme_mmio_cap_read(bar0);
+	struct nvme_completion cpl = {0};
+	struct nvme_command cmd = {0};
+	struct nvme_qpair qp = {
+		.sq = sq,
+		.cq = cq,
+		.sqdb = bar0 + nvme_reg_sqtdbl(cap, q->qid),
+		.cqdb = bar0 + nvme_reg_cqhdbl(cap, q->qid),
+		.qid = q->qid,
+		.depth = q->depth,
+		.tail_last_written = UINT16_MAX,
+		.phase = 1,
+	};
+	const uint8_t *data = va;
+	size_t poisoned = 0;
+	int err;
+
+	qp.rpool = nvme_request_pool_alloc();
+	if (!qp.rpool) {
+		return -ENOMEM;
+	}
+	nvme_request_pool_init(qp.rpool);
+	memset(va, 0xA5, PAYLOAD_NBYTES);
+	cmd.opc = 0x2;
+	cmd.nsid = 1;
+	cmd.prp1 = addr;
+	err = nvme_qpair_submit_sync(&qp, &cmd, 5000, &cpl);
+	free(qp.rpool);
+	if (err) {
+		printf("# FAILED: read into %s on qid(%u); err(%d) status(0x%x)\n", what, q->qid,
+		       err, cpl.status);
+		return err;
+	}
+	for (size_t i = 0; i < 512; ++i) {
+		poisoned += (data[i] == 0xA5) ? 1 : 0;
+	}
+	if (poisoned == 512) {
+		printf("# FAILED: read into %s completed, but nothing landed there\n", what);
+		return -EIO;
+	}
+	printf("# LGTM: read on qid(%u) landed in %s at 0x%" PRIx64 "\n", q->qid, what, addr);
+
+	return 0;
+}
+
+static int
+client_qpair_free(struct upcie_ipc_conn *conn, uint32_t qid)
+{
+	struct nvme_ipc_qpair_free f = {.qid = qid};
+	int err;
+
+	err = client_nvme(conn, &f.hdr, NVME_IPC_OP_QPAIR_FREE, sizeof(f));
+	if (err) {
+		printf("# FAILED: QPAIR_FREE(%u); err(%d)\n", qid, err);
+	}
+
+	return err;
+}
+
+/**
+ * An I/O queue pair in the heap, driven by the client
+ */
+static int
+client_heap_io(struct upcie_ipc_conn *conn, uint8_t *bar0, uint8_t *heap,
+	       const struct hostmem_shared_desc *desc)
+{
+	struct nvme_ipc_qpair_alloc q = {.depth = QDEPTH};
+	uint64_t offset = 0, addr = 0;
+	int err;
+
+	err = client_nvme(conn, &q.hdr, NVME_IPC_OP_QPAIR_ALLOC, sizeof(q));
+	if (err) {
+		printf("# FAILED: QPAIR_ALLOC; err(%d)\n", err);
+		return err;
+	}
+	err = upcie_ipc_conn_heap_alloc(conn, PAYLOAD_NBYTES, PAYLOAD_NBYTES, &offset, NULL);
+	if (!err) {
+		err = hostmem_shared_desc_addr(desc, offset, PAYLOAD_NBYTES, &addr);
+	}
+	if (!err) {
+		err = client_read(bar0, &q.qpair, heap + q.qpair.sq_offset,
+				  heap + q.qpair.cq_offset, addr, heap + offset,
+				  "the server's heap");
+		upcie_ipc_conn_heap_free(conn, offset);
+	}
+	if (client_qpair_free(conn, q.qpair.qid)) {
+		err = err ? err : -EIO;
+	}
+
+	return err;
 }
 
 static int
@@ -289,14 +388,17 @@ client_quit(const char *path)
 }
 
 /**
- * Map BAR0 from the region's descriptor and read the version register
+ * Map BAR0 from the region's descriptor, read the version register, and check
+ * CAP against what NVME_IPC_OP_CTRLR says the controller was opened with
  */
 static int
-client_bar0(struct upcie_ipc_conn *conn)
+client_bar0(struct upcie_ipc_conn *conn, uint8_t **bar0, size_t *bar0_nbytes)
 {
 	uint8_t buf[256] = {0};
 	struct vfio_region_info *info = (void *)buf;
+	struct nvme_ipc_ctrlr c = {0};
 	volatile uint32_t *regs;
+	uint64_t cap;
 	uint32_t vs;
 	void *bar;
 	int err, fd;
@@ -308,23 +410,28 @@ client_bar0(struct upcie_ipc_conn *conn)
 		       info->flags);
 		return err ? err : -EIO;
 	}
-	bar = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, (off_t)info->offset);
+	bar = mmap(NULL, info->size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)info->offset);
+	close(fd);
 	if (bar == MAP_FAILED) {
 		err = -errno;
 		printf("# FAILED: mmap() of BAR0 at offset 0x%llx; err(%d)\n",
 		       (unsigned long long)info->offset, err);
-		close(fd);
 		return err;
 	}
 	regs = bar;
 	vs = regs[0x08 / 4];
-	munmap(bar, 4096);
-	close(fd);
-	if (!vs) {
-		printf("# FAILED: the version register read 0 through the passed BAR0\n");
-		return -EIO;
+	cap = nvme_mmio_cap_read(bar);
+	err = client_nvme(conn, &c.hdr, NVME_IPC_OP_CTRLR, sizeof(c));
+	if (err || !vs || (c.base.cap != cap) || !c.base.nsqa) {
+		printf("# FAILED: BAR0 and the controller; err(%d) vs(0x%08x) cap(0x%" PRIx64
+		       ") base.cap(0x%" PRIx64 ") nsqa(%u)\n",
+		       err, vs, cap, c.base.cap, c.base.nsqa);
+		munmap(bar, info->size);
+		return err ? err : -EIO;
 	}
-	printf("# LGTM: BAR0 from its descriptor; vs(0x%08x)\n", vs);
+	printf("# LGTM: BAR0 from its descriptor; vs(0x%08x), CAP as the server opened it\n", vs);
+	*bar0 = bar;
+	*bar0_nbytes = info->size;
 
 	return 0;
 }
@@ -451,8 +558,11 @@ client_release(struct upcie_ipc_conn *conn, const char *path, int iommu)
  * passed iommufd, mapped by the client and reported
  */
 static int
-client_own(struct upcie_ipc_conn *conn, const struct upcie_ipc_attach *attach, int aspace_fd)
+client_own(struct upcie_ipc_conn *conn, const struct upcie_ipc_attach *attach, int aspace_fd,
+	   uint8_t *bar0)
 {
+	struct nvme_ipc_qpair_alloc_at at = {
+		.sq_offset = OWN_SQ_OFFSET, .cq_offset = OWN_CQ_OFFSET, .depth = QDEPTH};
 	struct upcie_ipc_dma_map map = {
 		.flags = UPCIE_IPC_DMA_MAP_FLAG_READ | UPCIE_IPC_DMA_MAP_FLAG_WRITE,
 		.size = OWN_NBYTES,
@@ -494,6 +604,26 @@ client_own(struct upcie_ipc_conn *conn, const struct upcie_ipc_attach *attach, i
 	}
 	region = map.region;
 	err = client_identify(conn, (uint64_t)va, va, "a memfd the server mapped");
+	if (err) {
+		return err;
+	}
+	at.region = region;
+	err = client_nvme(conn, &at.hdr, NVME_IPC_OP_QPAIR_ALLOC_AT, sizeof(at));
+	if (err) {
+		printf("# FAILED: QPAIR_ALLOC_AT in the memfd; err(%d)\n", err);
+		return err;
+	}
+	err = upcie_ipc_conn_dma_unmap(conn, region);
+	if (err != -EBUSY) {
+		printf("# FAILED: DMA_UNMAP under a queue pair; err(%d)\n", err);
+		return -EIO;
+	}
+	err = client_read(bar0, &at.qpair, (uint8_t *)va + OWN_SQ_OFFSET,
+			  (uint8_t *)va + OWN_CQ_OFFSET, (uint64_t)va, va,
+			  "a memfd the server mapped, from queues placed there");
+	if (client_qpair_free(conn, at.qpair.qid)) {
+		err = err ? err : -EIO;
+	}
 	if (err) {
 		return err;
 	}
@@ -562,7 +692,8 @@ client(const char *path)
 	struct upcie_ipc_conn conn;
 	int err, heap_fd = -1, aspace_fd = -1;
 	uint64_t offset = 0, addr = 0;
-	uint8_t *heap = MAP_FAILED;
+	uint8_t *heap = MAP_FAILED, *bar0 = NULL;
+	size_t bar0_nbytes = 0;
 
 	err = upcie_ipc_conn_open(&conn, path);
 	if (err || strcmp(conn.domain_name, DOMAIN_NAME)) {
@@ -600,10 +731,13 @@ client(const char *path)
 		err = upcie_ipc_conn_heap_free(&conn, offset);
 	}
 	if (!err) {
-		err = client_bar0(&conn);
+		err = client_bar0(&conn, &bar0, &bar0_nbytes);
 	}
 	if (!err) {
-		err = client_own(&conn, &attach, aspace_fd);
+		err = client_heap_io(&conn, bar0, heap, desc);
+	}
+	if (!err) {
+		err = client_own(&conn, &attach, aspace_fd, bar0);
 	}
 	if (!err) {
 		err = client_release(&conn, path,
@@ -611,6 +745,9 @@ client(const char *path)
 	}
 
 exit:
+	if (bar0) {
+		munmap(bar0, bar0_nbytes);
+	}
 	if (heap != MAP_FAILED) {
 		munmap(heap, attach.heap_nbytes);
 	}
