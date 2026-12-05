@@ -6,7 +6,7 @@
  * =================================================
  *
  * The NVMe controller reset, enable and shutdown sequences, as
- * nvme_controller_open_dmamem() and nvme_controller_close_dmamem() drive them
+ * nvme_controller_open() and nvme_controller_close() drive them
  * once BAR0 is mapped, whatever the backend.
  *
  * @file nvme_controller_vfio_pci.h

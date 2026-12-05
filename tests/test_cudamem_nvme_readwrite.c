@@ -124,9 +124,9 @@ nvme_io(struct nvme *nvme, struct dmamem *dmem, uint8_t opc, void *buffer, size_
 	cmd.cdw10 = 0; ///< SLBA == 0
 	cmd.cdw12 = 0; ///< NLB == 0
 
-	err = nvme_request_prep_command_prps_contig_dmamem(req, dmem, buffer, buffer_size, &cmd);
+	err = nvme_request_prep_command_prps_contig(req, dmem, buffer, buffer_size, &cmd);
 	if (err) {
-		printf("FAILED: prps_contig_dmamem(); err(%d)\n", err);
+		printf("FAILED: prps_contig(); err(%d)\n", err);
 		return err;
 	}
 
@@ -167,18 +167,18 @@ nvme_init(struct nvme *nvme, const char *bdf, struct rte *rte)
 		return err;
 	}
 
-	err = nvme_controller_open_dmamem(&nvme->ctrlr, &rte->host_heap);
+	err = nvme_controller_open(&nvme->ctrlr, &rte->host_heap);
 	if (err) {
-		printf("FAILED: nvme_controller_open_dmamem(); err(%d)\n", err);
+		printf("FAILED: nvme_controller_open(); err(%d)\n", err);
 		upcie_device_close(&nvme->ctrlr.dev);
 		return err;
 	}
 
-	err = nvme_controller_create_io_qpair_dmamem(&nvme->ctrlr, &nvme->ioq, 32, &rte->host_heap,
-						     &nvme->ioq_sq, &nvme->ioq_cq, &nvme->ioq_prp);
+	err = nvme_controller_create_io_qpair(&nvme->ctrlr, &nvme->ioq, 32, &rte->host_heap,
+					      &nvme->ioq_sq, &nvme->ioq_cq, &nvme->ioq_prp);
 	if (err) {
-		printf("FAILED: nvme_controller_create_io_qpair_dmamem(); err(%d)\n", err);
-		nvme_controller_close_dmamem(&nvme->ctrlr, &rte->host_heap);
+		printf("FAILED: nvme_controller_create_io_qpair(); err(%d)\n", err);
+		nvme_controller_close(&nvme->ctrlr, &rte->host_heap);
 		upcie_device_close(&nvme->ctrlr.dev);
 		return err;
 	}
@@ -191,10 +191,10 @@ void
 nvme_term(struct nvme *nvme, struct rte *rte)
 {
 	if (nvme->ioq_alive) {
-		nvme_controller_delete_io_qpair_dmamem(&nvme->ctrlr, &nvme->ioq, &rte->host_heap,
-						       nvme->ioq_sq, nvme->ioq_cq, nvme->ioq_prp);
+		nvme_controller_delete_io_qpair(&nvme->ctrlr, &nvme->ioq, &rte->host_heap,
+						nvme->ioq_sq, nvme->ioq_cq, nvme->ioq_prp);
 	}
-	nvme_controller_close_dmamem(&nvme->ctrlr, &rte->host_heap);
+	nvme_controller_close(&nvme->ctrlr, &rte->host_heap);
 	upcie_device_close(&nvme->ctrlr.dev);
 }
 

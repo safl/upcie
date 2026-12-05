@@ -6,7 +6,7 @@
  * =============================================
  *
  * Opens a controller on a BAR0 in host memory with CAP.TO of 500 ms, submits an admin command
- * whose completion a thread posts after one second, and expects nvme_admin_sync_dmamem() to
+ * whose completion a thread posts after one second, and expects nvme_admin_sync() to
  * collect it.
  *
  * An admin command that does not complete: nvme_qpair_submit_sync() is expected to return
@@ -89,7 +89,7 @@ test_late(void)
 	assert(!err);
 
 	cmd.opc = 0x80; ///< Format NVM
-	err = nvme_admin_sync_dmamem(&ctrlr, &cmd, CID, &cpl);
+	err = nvme_admin_sync(&ctrlr, &cmd, CID, &cpl);
 
 	pthread_join(thread, NULL);
 	free(ctrlr.aq.sq);

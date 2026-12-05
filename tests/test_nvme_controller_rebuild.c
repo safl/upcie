@@ -89,7 +89,7 @@ runtime_term(struct runtime *rt)
 		dmamem_heap_free(&rt->heap, rt->desc_off);
 	}
 	if (rt->ctrlr_alive) {
-		nvme_controller_close_dmamem(&rt->ctrlr, &rt->heap);
+		nvme_controller_close(&rt->ctrlr, &rt->heap);
 	}
 	upcie_device_close(&rt->ctrlr.dev);
 	if (rt->heap_alive) {
@@ -159,9 +159,9 @@ runtime_init(struct runtime *rt, const char *bdf, int use_vfio)
 			printf("# FAILED: upcie_device_open_vfio_cdev(%s); err(%d)\n", cdev, err);
 			return err;
 		}
-		err = nvme_controller_open_dmamem(&rt->ctrlr, &rt->heap);
+		err = nvme_controller_open(&rt->ctrlr, &rt->heap);
 		if (err) {
-			printf("# FAILED: nvme_controller_open_dmamem(%s); err(%d)\n", cdev, err);
+			printf("# FAILED: nvme_controller_open(%s); err(%d)\n", cdev, err);
 			return err;
 		}
 		rt->ctrlr_alive = 1;
@@ -193,9 +193,9 @@ runtime_init(struct runtime *rt, const char *bdf, int use_vfio)
 			printf("# FAILED: upcie_device_open_uio(%s); err(%d)\n", bdf, err);
 			return err;
 		}
-		err = nvme_controller_open_dmamem(&rt->ctrlr, &rt->heap);
+		err = nvme_controller_open(&rt->ctrlr, &rt->heap);
 		if (err) {
-			printf("# FAILED: nvme_controller_open_dmamem(%s); err(%d)\n", bdf, err);
+			printf("# FAILED: nvme_controller_open(%s); err(%d)\n", bdf, err);
 			return err;
 		}
 		rt->ctrlr_alive = 1;
@@ -294,7 +294,7 @@ view_init(struct view *v, int heap_fd, size_t heap_nbytes, int bar0_fd, size_t b
 /**
  * A queue pair from an allocation: memory by offset, doorbells from this BAR0 mapping
  *
- * The PRP scratch must match nvme_request_pool_init_prps_dmamem(): one 4 KiB
+ * The PRP scratch must match nvme_request_pool_init_prps(): one 4 KiB
  * page per request.
  */
 static int
@@ -368,10 +368,10 @@ main(int argc, char *argv[])
 		goto exit;
 	}
 
-	err = nvme_controller_create_io_qpair_dmamem(&rt.ctrlr, &qpair, 64, &rt.heap, &sq_off,
-						     &cq_off, &prp_off);
+	err = nvme_controller_create_io_qpair(&rt.ctrlr, &qpair, 64, &rt.heap, &sq_off, &cq_off,
+					      &prp_off);
 	if (err) {
-		printf("# FAILED: nvme_controller_create_io_qpair_dmamem(); err(%d)\n", err);
+		printf("# FAILED: nvme_controller_create_io_qpair(); err(%d)\n", err);
 		goto exit;
 	}
 	qpair_alive = 1;
@@ -459,8 +459,8 @@ exit:
 		dmamem_heap_free(&rt.heap, payload_off);
 	}
 	if (qpair_alive) {
-		nvme_controller_delete_io_qpair_dmamem(&rt.ctrlr, &qpair, &rt.heap, sq_off, cq_off,
-						       prp_off);
+		nvme_controller_delete_io_qpair(&rt.ctrlr, &qpair, &rt.heap, sq_off, cq_off,
+						prp_off);
 	}
 	runtime_term(&rt);
 

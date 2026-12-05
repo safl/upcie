@@ -634,9 +634,8 @@ main(int argc, char **argv)
 		cpus = strchr(cpus, ',') ? strchr(cpus, ',') + 1 : cpus;
 		c->ctrlr = &g_ctrlrs[i % nctrlrs];
 		nvme = &c->ctrlr->nvme;
-		err = nvme_controller_create_io_qpair_dmamem(&nvme->ctrlr, &c->qp, NVME_QD,
-							     &nvme->heap, &c->sq_off, &c->cq_off,
-							     &c->prp_off);
+		err = nvme_controller_create_io_qpair(&nvme->ctrlr, &c->qp, NVME_QD, &nvme->heap,
+						      &c->sq_off, &c->cq_off, &c->prp_off);
 		if (err) {
 			printf("FAILED: create_io_qpair(client %d); err(%d)\n", i, err);
 			break;
@@ -742,9 +741,9 @@ main(int argc, char **argv)
 		struct client *c = &g_clients[i];
 
 		if (c->qp.rpool && c->ctrlr) {
-			nvme_controller_delete_io_qpair_dmamem(&c->ctrlr->nvme.ctrlr, &c->qp,
-							       &c->ctrlr->nvme.heap, c->sq_off,
-							       c->cq_off, c->prp_off);
+			nvme_controller_delete_io_qpair(&c->ctrlr->nvme.ctrlr, &c->qp,
+							&c->ctrlr->nvme.heap, c->sq_off, c->cq_off,
+							c->prp_off);
 		}
 		free(c->req);
 		free(c->cpl);

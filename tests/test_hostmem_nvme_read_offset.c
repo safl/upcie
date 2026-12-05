@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 //
-// Tests that nvme_request_prep_command_prps_contig_dmamem
+// Tests that nvme_request_prep_command_prps_contig
 // (include/upcie/nvme/nvme_request.h) describes a buffer correctly when it
 // starts at a sub-page offset within its page.
 //
@@ -49,11 +49,11 @@ static void
 rte_term(struct rte *rte)
 {
 	if (rte->ioq_alive) {
-		nvme_controller_delete_io_qpair_dmamem(&rte->ctrlr, &rte->ioq, &rte->heap,
-						       rte->ioq_sq, rte->ioq_cq, rte->ioq_prp);
+		nvme_controller_delete_io_qpair(&rte->ctrlr, &rte->ioq, &rte->heap, rte->ioq_sq,
+						rte->ioq_cq, rte->ioq_prp);
 	}
 	if (rte->ctrlr_alive) {
-		nvme_controller_close_dmamem(&rte->ctrlr, &rte->heap);
+		nvme_controller_close(&rte->ctrlr, &rte->heap);
 	}
 	upcie_device_close(&rte->ctrlr.dev);
 	if (rte->heap_alive) {
@@ -100,17 +100,17 @@ rte_init(struct rte *rte, const char *bdf)
 		return err;
 	}
 
-	err = nvme_controller_open_dmamem(&rte->ctrlr, &rte->heap);
+	err = nvme_controller_open(&rte->ctrlr, &rte->heap);
 	if (err) {
-		printf("FAILED: nvme_controller_open_dmamem(%s); err(%d)\n", bdf, err);
+		printf("FAILED: nvme_controller_open(%s); err(%d)\n", bdf, err);
 		return err;
 	}
 	rte->ctrlr_alive = 1;
 
-	err = nvme_controller_create_io_qpair_dmamem(&rte->ctrlr, &rte->ioq, 32, &rte->heap,
-						     &rte->ioq_sq, &rte->ioq_cq, &rte->ioq_prp);
+	err = nvme_controller_create_io_qpair(&rte->ctrlr, &rte->ioq, 32, &rte->heap, &rte->ioq_sq,
+					      &rte->ioq_cq, &rte->ioq_prp);
 	if (err) {
-		printf("FAILED: nvme_controller_create_io_qpair_dmamem(); err(%d)\n", err);
+		printf("FAILED: nvme_controller_create_io_qpair(); err(%d)\n", err);
 		return err;
 	}
 	rte->ioq_alive = 1;
@@ -137,7 +137,7 @@ read_lbas(struct rte *rte, void *dbuf, size_t nbytes, uint64_t slba, uint8_t *sc
 	cmd.cdw10 = (uint32_t)(slba & 0xFFFFFFFF);
 	cmd.cdw11 = (uint32_t)(slba >> 32);
 	cmd.cdw12 = (uint32_t)(nlb - 1); // NLB is 0-based
-	err = nvme_request_prep_command_prps_contig_dmamem(req, &rte->dmem, dbuf, nbytes, &cmd);
+	err = nvme_request_prep_command_prps_contig(req, &rte->dmem, dbuf, nbytes, &cmd);
 	if (err) {
 		nvme_request_free(rte->ioq.rpool, req->cid);
 		return err;

@@ -22,8 +22,8 @@
  * nvme_qpair_enqueue():     Writes the given command into the SQ
  * nvme_qpair_submit_sync(): Submits a command and waits synchronously for its completion.
  *
- * SQ/CQ memory comes from a dmamem_heap; see nvme_qpair_dmamem_init() and
- * nvme_qpair_dmamem_term() in nvme_controller_dmamem.h.
+ * SQ/CQ memory comes from a dmamem_heap; see nvme_qpair_init() and
+ * nvme_qpair_term() in nvme_controller_dmamem.h.
  *
  * See also: nvme_qid.h for queue ID (qid) management.
  *
@@ -50,7 +50,7 @@ struct nvme_qpair {
  * A queue pair as another process names it: heap offsets, not pointers
  *
  * The offsets are into the heap the queue was carved from. A process given it
- * derives the doorbells from its own BAR0 as nvme_qpair_dmamem_init() does.
+ * derives the doorbells from its own BAR0 as nvme_qpair_init() does.
  */
 struct nvme_ioqpair {
 	uint64_t sq_offset;  ///< Submission queue, as a heap offset

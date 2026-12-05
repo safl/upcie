@@ -7,7 +7,7 @@
  *
  * Opens a controller on a BAR0 in host memory that a thread plays the controller behind, and
  * expects nvme_controller_shutdown_via_bar0() to write CC.SHN and wait for CSTS.SHST, and
- * nvme_controller_close_dmamem() to do so before it clears CC.EN. A controller reading all ones,
+ * nvme_controller_close() to do so before it clears CC.EN. A controller reading all ones,
  * as a removed one does, or reporting CSTS.RDY=0 is expected to be left alone without a wait.
  *
  * No device is needed: the registers are host memory.
@@ -451,11 +451,11 @@ test_close(void)
 	ctrlr.dev.func.bars[0].size = 0x1000;
 	ctrlr.dev.func.bars[0].fd = -1;
 
-	err = nvme_controller_close_dmamem(&ctrlr, NULL);
+	err = nvme_controller_close(&ctrlr, NULL);
 	upcie_device_close(&ctrlr.dev);
 	pthread_join(thread, NULL);
 
-	return check_close("nvme_controller_close_dmamem", &emu, err, 0);
+	return check_close("nvme_controller_close", &emu, err, 0);
 }
 
 /**
@@ -477,11 +477,11 @@ test_close_unanswered(void)
 	ctrlr.dev.func.bars[0].size = 0x1000;
 	ctrlr.dev.func.bars[0].fd = -1;
 
-	err = nvme_controller_close_dmamem(&ctrlr, NULL);
+	err = nvme_controller_close(&ctrlr, NULL);
 	upcie_device_close(&ctrlr.dev);
 	pthread_join(thread, NULL);
 
-	return check_close("nvme_controller_close_dmamem (unanswered)", &emu, err, -ETIMEDOUT);
+	return check_close("nvme_controller_close (unanswered)", &emu, err, -ETIMEDOUT);
 }
 
 int

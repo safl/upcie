@@ -74,9 +74,9 @@ run(struct nvme_controller *ctrlr, struct dmamem_heap *heap)
 	}
 
 	for (uint32_t i = 0; i <= nqpairs; ++i) {
-		err = nvme_controller_create_io_qpair_dmamem(
-			ctrlr, &held[i].qp, DEPTH, heap, &held[i].sq_offset, &held[i].cq_offset,
-			&held[i].prp_offset);
+		err = nvme_controller_create_io_qpair(ctrlr, &held[i].qp, DEPTH, heap,
+						      &held[i].sq_offset, &held[i].cq_offset,
+						      &held[i].prp_offset);
 		if (err) {
 			break;
 		}
@@ -96,10 +96,9 @@ run(struct nvme_controller *ctrlr, struct dmamem_heap *heap)
 	}
 
 	for (uint32_t i = 0; i < created; ++i) {
-		if (nvme_controller_delete_io_qpair_dmamem(ctrlr, &held[i].qp, heap,
-							   held[i].sq_offset, held[i].cq_offset,
-							   held[i].prp_offset)) {
-			fprintf(stderr, "FAIL: nvme_controller_delete_io_qpair_dmamem(%u)\n", i);
+		if (nvme_controller_delete_io_qpair(ctrlr, &held[i].qp, heap, held[i].sq_offset,
+						    held[i].cq_offset, held[i].prp_offset)) {
+			fprintf(stderr, "FAIL: nvme_controller_delete_io_qpair(%u)\n", i);
 			err = err ? err : -EIO;
 		}
 	}
@@ -160,16 +159,15 @@ main(int argc, char *argv[])
 		goto out_heap;
 	}
 
-	err = nvme_controller_open_dmamem(&ctrlr, &heap);
+	err = nvme_controller_open(&ctrlr, &heap);
 	if (err) {
-		fprintf(stderr, "FAIL: nvme_controller_open_dmamem() err(%d): %s\n", err,
-			strerror(-err));
+		fprintf(stderr, "FAIL: nvme_controller_open() err(%d): %s\n", err, strerror(-err));
 		goto out_dev;
 	}
 
 	err = run(&ctrlr, &heap);
 
-	nvme_controller_close_dmamem(&ctrlr, &heap);
+	nvme_controller_close(&ctrlr, &heap);
 out_dev:
 	upcie_device_close(&ctrlr.dev);
 out_heap:

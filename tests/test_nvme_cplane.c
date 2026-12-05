@@ -149,7 +149,7 @@ runtime_term(struct runtime *rt)
 		dmamem_heap_free(&rt->heap, rt->desc_off);
 	}
 	if (rt->ctrlr_alive) {
-		nvme_controller_close_dmamem(&rt->ctrlr, &rt->heap);
+		nvme_controller_close(&rt->ctrlr, &rt->heap);
 	}
 	upcie_device_close(&rt->ctrlr.dev);
 	if (rt->heap_alive) {
@@ -242,9 +242,9 @@ runtime_init(struct runtime *rt, const char *bdf, enum runtime_mode mode)
 			printf("# FAILED: upcie_device_open_vfio_type1(%s); err(%d)\n", bdf, err);
 			return err;
 		}
-		err = nvme_controller_open_dmamem(&rt->ctrlr, &rt->heap);
+		err = nvme_controller_open(&rt->ctrlr, &rt->heap);
 		if (err) {
-			printf("# FAILED: nvme_controller_open_dmamem(%s); err(%d)\n", bdf, err);
+			printf("# FAILED: nvme_controller_open(%s); err(%d)\n", bdf, err);
 			return err;
 		}
 		rt->ctrlr_alive = 1;
@@ -287,9 +287,9 @@ runtime_init(struct runtime *rt, const char *bdf, enum runtime_mode mode)
 			printf("# FAILED: upcie_device_open_vfio_cdev(%s); err(%d)\n", cdev, err);
 			return err;
 		}
-		err = nvme_controller_open_dmamem(&rt->ctrlr, &rt->heap);
+		err = nvme_controller_open(&rt->ctrlr, &rt->heap);
 		if (err) {
-			printf("# FAILED: nvme_controller_open_dmamem(%s); err(%d)\n", cdev, err);
+			printf("# FAILED: nvme_controller_open(%s); err(%d)\n", cdev, err);
 			return err;
 		}
 		rt->ctrlr_alive = 1;
@@ -321,9 +321,9 @@ runtime_init(struct runtime *rt, const char *bdf, enum runtime_mode mode)
 			printf("# FAILED: upcie_device_open_uio(%s); err(%d)\n", bdf, err);
 			return err;
 		}
-		err = nvme_controller_open_dmamem(&rt->ctrlr, &rt->heap);
+		err = nvme_controller_open(&rt->ctrlr, &rt->heap);
 		if (err) {
-			printf("# FAILED: nvme_controller_open_dmamem(%s); err(%d)\n", bdf, err);
+			printf("# FAILED: nvme_controller_open(%s); err(%d)\n", bdf, err);
 			return err;
 		}
 		rt->ctrlr_alive = 1;
@@ -557,7 +557,7 @@ server(const char *bdf, const char *path, enum runtime_mode mode)
 				reply.result = -EBUSY;
 				break;
 			}
-			reply.result = nvme_controller_create_io_qpair_dmamem(
+			reply.result = nvme_controller_create_io_qpair(
 				&rt.ctrlr, &allocated, msg.u.alloc_ioqpair.depth, &rt.heap,
 				&sq_off, &cq_off, &prp_off);
 			if (!reply.result) {
@@ -574,8 +574,8 @@ server(const char *bdf, const char *path, enum runtime_mode mode)
 
 		case NVME_CPLANE_OP_FREE_IOQPAIR:
 			if (granted_live) {
-				nvme_controller_delete_io_qpair_dmamem(
-					&rt.ctrlr, &allocated, &rt.heap, sq_off, cq_off, prp_off);
+				nvme_controller_delete_io_qpair(&rt.ctrlr, &allocated, &rt.heap,
+								sq_off, cq_off, prp_off);
 				granted_live = 0;
 			}
 			printf("server: released\n");
@@ -643,7 +643,7 @@ server(const char *bdf, const char *path, enum runtime_mode mode)
 					&cq_iova);
 			}
 			if (!reply.result) {
-				reply.result = nvme_controller_create_io_qpair_dmamem_at(
+				reply.result = nvme_controller_create_io_qpair_at(
 					&rt.ctrlr, &allocated, depth, &rt.heap, &sq_off, &cq_off,
 					&prp_off, sq_iova, cq_iova);
 			}
@@ -675,8 +675,8 @@ server(const char *bdf, const char *path, enum runtime_mode mode)
 	printf("server: client left (%d)\n", err);
 
 	if (granted_live) {
-		nvme_controller_delete_io_qpair_dmamem(&rt.ctrlr, &allocated, &rt.heap, sq_off,
-						       cq_off, prp_off);
+		nvme_controller_delete_io_qpair(&rt.ctrlr, &allocated, &rt.heap, sq_off, cq_off,
+						prp_off);
 	}
 	server_unregister(&rt, &reg);
 	close(sock);
@@ -788,7 +788,7 @@ view_init(struct view *v, int heap_fd, int bar0_fd, const struct nvme_cplane_ini
 /**
  * A queue pair from an allocation: memory by offset, doorbells from this BAR0 mapping
  *
- * The PRP scratch must match nvme_request_pool_init_prps_dmamem(): one 4 KiB
+ * The PRP scratch must match nvme_request_pool_init_prps(): one 4 KiB
  * page per request.
  */
 static int

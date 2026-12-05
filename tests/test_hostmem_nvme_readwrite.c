@@ -32,11 +32,11 @@ static void
 rte_term(struct rte *rte)
 {
 	if (rte->ioq_alive) {
-		nvme_controller_delete_io_qpair_dmamem(&rte->ctrlr, &rte->ioq, &rte->heap,
-						       rte->ioq_sq, rte->ioq_cq, rte->ioq_prp);
+		nvme_controller_delete_io_qpair(&rte->ctrlr, &rte->ioq, &rte->heap, rte->ioq_sq,
+						rte->ioq_cq, rte->ioq_prp);
 	}
 	if (rte->ctrlr_alive) {
-		nvme_controller_close_dmamem(&rte->ctrlr, &rte->heap);
+		nvme_controller_close(&rte->ctrlr, &rte->heap);
 	}
 	upcie_device_close(&rte->ctrlr.dev);
 	if (rte->heap_alive) {
@@ -90,17 +90,17 @@ rte_init(struct rte *rte, const char *bdf)
 		return err;
 	}
 
-	err = nvme_controller_open_dmamem(&rte->ctrlr, &rte->heap);
+	err = nvme_controller_open(&rte->ctrlr, &rte->heap);
 	if (err) {
-		printf("FAILED: nvme_controller_open_dmamem(%s); err(%d)\n", bdf, err);
+		printf("FAILED: nvme_controller_open(%s); err(%d)\n", bdf, err);
 		return err;
 	}
 	rte->ctrlr_alive = 1;
 
-	err = nvme_controller_create_io_qpair_dmamem(&rte->ctrlr, &rte->ioq, 32, &rte->heap,
-						     &rte->ioq_sq, &rte->ioq_cq, &rte->ioq_prp);
+	err = nvme_controller_create_io_qpair(&rte->ctrlr, &rte->ioq, 32, &rte->heap, &rte->ioq_sq,
+					      &rte->ioq_cq, &rte->ioq_prp);
 	if (err) {
-		printf("FAILED: nvme_controller_create_io_qpair_dmamem(); err(%d)\n", err);
+		printf("FAILED: nvme_controller_create_io_qpair(); err(%d)\n", err);
 		return err;
 	}
 	rte->ioq_alive = 1;
@@ -128,10 +128,9 @@ nvme_io(struct rte *rte, uint8_t opc, void *buffer, size_t buffer_size)
 	cmd.cdw10 = 0; ///< SLBA == 0
 	cmd.cdw12 = 0; ///< NLB == 0
 
-	err = nvme_request_prep_command_prps_contig_dmamem(req, &rte->dmem, buffer, buffer_size,
-							   &cmd);
+	err = nvme_request_prep_command_prps_contig(req, &rte->dmem, buffer, buffer_size, &cmd);
 	if (err) {
-		printf("FAILED: nvme_request_prep_command_prps_contig_dmamem(); err(%d)\n", err);
+		printf("FAILED: nvme_request_prep_command_prps_contig(); err(%d)\n", err);
 		nvme_request_free(rte->ioq.rpool, req->cid);
 		return err;
 	}
