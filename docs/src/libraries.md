@@ -45,7 +45,8 @@ The descriptions below follow the bottom-up layering.
 : The address space a driver opens, with the memory its devices reach, and
   then opens its devices into: the IOAS of an iommufd, a type1 container, or
   none, by physical address. Devices of one IOMMU group go into one address
-  space.
+  space. The address space grows by more hugepage memory and by dma-bufs, the
+  BAR of a peer device say.
 
 ## Host memory
 

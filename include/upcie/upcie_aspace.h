@@ -25,6 +25,10 @@
  * from the first device on. Without an IOMMU nothing restricts what a device
  * reaches, and the address space is the memory the driver hands it.
  *
+ * Beyond the memory of the open, an address space grows by hugepage memory of
+ * upcie_aspace_mem_alloc() and by dma-bufs of upcie_aspace_dmabuf_map(), the
+ * memory of a peer device say.
+ *
  * @file upcie_aspace.h
  * @version 0.13.0
  */
@@ -48,6 +52,11 @@ struct upcie_aspace_mem {
 	struct hostmem_config config; ///< The hugepage size
 	struct hostmem_hugepage hp;   ///< TYPE1 and NONE: the hugepage under dmem
 	int hp_alive;                 ///< Whether hp is allocated
+	int dmabuf_fd;                ///< The dma-buf under dmem, while dmabuf_alive
+	int dmabuf_alive;             ///< Whether dmabuf_fd is held
+	struct dmabuf import;         ///< NONE: the dma-buf's bus addresses
+	void *va;                     ///< A dma-buf's range of addresses, reserved
+	size_t va_nbytes;             ///< Length of va
 };
 
 struct upcie_aspace {
@@ -61,12 +70,26 @@ struct upcie_aspace {
 };
 
 /**
- * Release memory of upcie_aspace_mem_alloc(); also one that was zeroed or failed
+ * Release memory of upcie_aspace_mem_alloc() or upcie_aspace_dmabuf_map(); also
+ * one that was zeroed or failed
  */
 static inline void
 upcie_aspace_mem_free(struct upcie_aspace_mem *mem)
 {
 	dmamem_destroy(&mem->dmem);
+	if (mem->import.pages) {
+		// Closes the dma-buf
+		dmabuf_import_detach(&mem->import);
+		mem->dmabuf_alive = 0;
+	}
+	if (mem->dmabuf_alive) {
+		close(mem->dmabuf_fd);
+		mem->dmabuf_alive = 0;
+	}
+	if (mem->va) {
+		munmap(mem->va, mem->va_nbytes);
+		mem->va = NULL;
+	}
 	if (mem->hp_alive) {
 		hostmem_hugepage_free(&mem->hp);
 		mem->hp_alive = 0;
@@ -419,6 +442,173 @@ upcie_aspace_mem_alloc(struct upcie_aspace *aspace, struct upcie_aspace_mem *mem
 	}
 
 	return upcie_aspace_mem_init(aspace, mem, nbytes, 1);
+}
+
+/**
+ * Reserve a range of nbytes at an alignment of granule, with the dma-buf mapped
+ * over its start where the exporter allows mmap
+ */
+static inline int
+upcie_aspace_dmabuf_reserve(struct upcie_aspace_mem *mem, int dmabuf_fd, size_t nbytes,
+			    size_t granule)
+{
+	const int anon = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
+	size_t head;
+	char *raw;
+	void *at;
+
+	mem->va_nbytes = (nbytes + granule - 1) & ~(granule - 1);
+	raw = mmap(NULL, mem->va_nbytes + granule, PROT_NONE, anon, -1, 0);
+	if (raw == MAP_FAILED) {
+		return -errno;
+	}
+	head = (granule - ((uintptr_t)raw & (granule - 1))) & (granule - 1);
+	if (head) {
+		munmap(raw, head);
+	}
+	munmap(raw + head + mem->va_nbytes, granule - head);
+	mem->va = raw + head;
+
+	at = mmap(mem->va, nbytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, dmabuf_fd, 0);
+	if (at != MAP_FAILED) {
+		mem->dmem.cpu_va = at;
+		return 0;
+	}
+	// A failed MAP_FIXED may leave a hole in the reservation
+	at = mmap(mem->va, nbytes, PROT_NONE, anon | MAP_FIXED, -1, 0);
+
+	return (at == MAP_FAILED) ? -errno : 0;
+}
+
+/**
+ * Map a dma-buf into the address space, as memory its devices reach
+ *
+ * The dma-buf gets a range of addresses aligned to the hugepage size, mapped
+ * for the CPU where the exporter allows mmap; mem.dmem.cpu_va is NULL where it
+ * does not. In an iommufd the dma-buf is mapped with IOMMU_IOAS_MAP_FILE at an
+ * IOVA equal to that address, which the kernel accepts for dma-bufs that
+ * vfio-pci exports. A type1 container maps only the CPU mapping, at its own
+ * address, and needs a device open, as memory of upcie_aspace_mem_alloc()
+ * does; the kernel maps it where the exporter maps device memory, and returns
+ * -EFAULT for the host memory of a udmabuf. Without an IOMMU the bus addresses
+ * come from the experimental dmabuf_import module, see
+ * <upcie/experimental/dmabuf_import.h>, and each hugepage-sized granule of the
+ * dma-buf must be contiguous.
+ *
+ * @return 0 on success, mem then holds dmabuf_fd and upcie_aspace_mem_free()
+ *         closes it; -EINVAL for an address space that is not open;
+ *         -ENODEV for type1 without a device open; -EOPNOTSUPP for type1 and a
+ *         dma-buf without mmap, or a granule that is not contiguous; -ENOTSUP
+ *         without the dmabuf_import module; negative errno otherwise. On
+ *         failure the caller keeps dmabuf_fd.
+ */
+static inline int
+upcie_aspace_dmabuf_map(struct upcie_aspace *aspace, struct upcie_aspace_mem *mem, int dmabuf_fd,
+			size_t nbytes)
+{
+	struct vfio_iommu_type1_dma_map map = {0};
+	uint64_t iova, *lut = NULL;
+	size_t granule;
+	int shift;
+	int err;
+
+	memset(mem, 0, sizeof(*mem));
+	mem->dmem.fd = -1;
+	if (!aspace->kind || (aspace->kind > UPCIE_IPC_ASPACE_KIND_TYPE1) || (dmabuf_fd < 0) ||
+	    !nbytes) {
+		return -EINVAL;
+	}
+	if ((aspace->kind == UPCIE_IPC_ASPACE_KIND_TYPE1) && !aspace->iommu_set) {
+		return -ENODEV;
+	}
+	err = hostmem_config_init(&mem->config);
+	if (err) {
+		return err;
+	}
+	granule = (size_t)mem->config.hugepgsz;
+	shift = mem->config.hugepgsz_shift;
+
+	err = upcie_aspace_dmabuf_reserve(mem, dmabuf_fd, nbytes, granule);
+	if (err) {
+		goto fail;
+	}
+	iova = (uint64_t)(uintptr_t)mem->va;
+
+	switch (aspace->kind) {
+	case UPCIE_IPC_ASPACE_KIND_IOMMUFD:
+		err = iommufd_ioas_map_file(&aspace->iommufd, dmabuf_fd, 0, nbytes,
+					    IOMMU_IOAS_MAP_READABLE | IOMMU_IOAS_MAP_WRITEABLE |
+						    IOMMU_IOAS_MAP_FIXED_IOVA,
+					    &iova);
+		if (!err) {
+			mem->dmem.iommufd = &aspace->iommufd;
+		}
+		break;
+
+	case UPCIE_IPC_ASPACE_KIND_TYPE1:
+		if (!mem->dmem.cpu_va) {
+			err = -EOPNOTSUPP;
+			break;
+		}
+		map.argsz = sizeof(map);
+		map.flags = VFIO_DMA_MAP_FLAG_READ | VFIO_DMA_MAP_FLAG_WRITE;
+		map.vaddr = iova;
+		map.iova = iova;
+		map.size = nbytes;
+		if (vfio_iommu_map_dma(&aspace->container, &map) < 0) {
+			err = -errno;
+			break;
+		}
+		mem->dmem.vfio_container = &aspace->container;
+		break;
+
+	default:
+		err = dmabuf_import_attach(dmabuf_fd, &mem->import);
+		if (err) {
+			break;
+		}
+		lut = calloc(mem->va_nbytes / granule, sizeof(*lut));
+		if (!lut) {
+			err = -ENOMEM;
+			break;
+		}
+		err = dmabuf_get_granule_lut(&mem->import, lut, mem->va_nbytes / granule, granule);
+		if (!err) {
+			err = dmamem_registry_init(&mem->dmem.registry, granule, 0, NULL, NULL,
+						   NULL, NULL);
+		}
+		if (!err) {
+			mem->dmem.translator = DMAMEM_XLATE_LUT;
+			err = dmamem_registry_adopt(&mem->dmem.registry, mem->va, nbytes, lut,
+						    shift, NULL);
+		}
+		free(lut);
+		break;
+	}
+	if (err) {
+		goto fail;
+	}
+
+	mem->dmem.fd = dmabuf_fd;
+	mem->dmem.base_va = mem->va;
+	mem->dmem.size = nbytes;
+	mem->dmem.base_iova = (mem->dmem.translator == DMAMEM_XLATE_LUT) ? 0 : iova;
+	mem->dmem.backing = DMAMEM_BACKING_DMABUF;
+	mem->dmabuf_fd = dmabuf_fd;
+	mem->dmabuf_alive = 1;
+
+	return 0;
+
+fail:
+	// Detach would close the caller's dma-buf; the import goes with its own fd
+	if (mem->import.pages) {
+		free(mem->import.pages);
+		mem->import.pages = NULL;
+		close(mem->import.import_fd);
+	}
+	upcie_aspace_mem_free(mem);
+
+	return err;
 }
 
 #endif /* __UPCIE_ASPACE_H */
