@@ -187,19 +187,11 @@ basic NVMe over PCIe.
   CSTS, AQA, DB).
 
 `nvme_controller.h`
-: The `struct nvme_controller` the driver is built around: the device it is
-  on, as a `struct upcie_device` the caller opens, the admin queue pair, the
-  queue-identifier bitmap and the register values read at open.
-
-`nvme_controller_dmamem.h`
-: Opening and closing a controller with its queues on a `dmamem_heap`,
-  whatever the backend of its device: the admin queue,
-  `nvme_admin_sync()`, and creating and deleting I/O queue pairs.
-
-`nvme_controller_vfio_pci.h`
-: The CC.EN and CSTS.RDY enable sequence, and the CC.SHN and CSTS.SHST
-  shutdown sequence that a close runs before it clears CC.EN, on a mapped
-  BAR0.
+: The `struct nvme_controller` the driver is built around, on a device the
+  caller opens as a `struct upcie_device`, whatever its backend: opening and
+  closing it with its queues on a `dmamem_heap`, the enable and shutdown
+  sequences on its mapped BAR0, the admin queue, `nvme_admin_sync()`, and
+  creating and deleting I/O queue pairs.
 
 `nvme_qpair.h`
 : A `struct nvme_qpair` for a submission and completion queue pair: enqueue,

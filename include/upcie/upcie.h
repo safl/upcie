@@ -128,8 +128,6 @@ extern "C" {
 #include <upcie/nvme/nvme_controller.h>
 #include <upcie/nvme/nvme_cplane.h>
 #include <upcie/nvme/nvme_ipc_msg.h>
-#include <upcie/nvme/nvme_controller_vfio_pci.h>
-#include <upcie/nvme/nvme_controller_dmamem.h>
 #include <upcie/nvme/nvme_server.h>
 #endif
 
