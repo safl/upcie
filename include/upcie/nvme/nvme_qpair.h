@@ -23,7 +23,7 @@
  * nvme_qpair_submit_sync(): Submits a command and waits synchronously for its completion.
  *
  * SQ/CQ memory comes from a dmamem_heap; see nvme_qpair_init() and
- * nvme_qpair_term() in nvme_controller_dmamem.h.
+ * nvme_qpair_term() in nvme_controller.h.
  *
  * See also: nvme_qid.h for queue ID (qid) management.
  *

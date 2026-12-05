@@ -110,8 +110,6 @@ if not get_option('skip-install')
       'include/upcie/nvme/nvme_controller.h',
       'include/upcie/nvme/nvme_cplane.h',
       'include/upcie/nvme/nvme_ipc_msg.h',
-      'include/upcie/nvme/nvme_controller_dmamem.h',
-      'include/upcie/nvme/nvme_controller_vfio_pci.h',
       'include/upcie/nvme/nvme_controller_cuda.h',
       'include/upcie/nvme/nvme_mmio.h',
       'include/upcie/nvme/nvme_qid.h',
