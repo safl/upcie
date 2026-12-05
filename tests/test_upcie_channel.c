@@ -2481,6 +2481,14 @@ dispatch_free(struct upcie_server *srv, uint16_t op, uint64_t name)
  * a queue, which keeps it from being unmapped or freed, and it enters memory
  * of its own, which requests name as they name the client's
  */
+#define FAKE_HEAP_USED 12345
+
+static uint64_t
+fake_heap_used(void *UPCIE_UNUSED(arg))
+{
+	return FAKE_HEAP_USED;
+}
+
 static int
 test_the_domain_holds_and_enters_regions(void)
 {
@@ -2671,6 +2679,15 @@ test_the_domain_holds_and_enters_regions(void)
 			goto out;
 		}
 		dmamem_heap_free(&heap, own);
+
+		srv.domain.heap_used = fake_heap_used;
+		sn = upcie_server_status_fill(&srv, conn, smsg, sizeof(sbuf));
+		srv.domain.heap_used = NULL;
+		if ((sn < 0) || (as->heap_used != FAKE_HEAP_USED)) {
+			printf("# FAILED: heap_used of the domain; sn(%d) used(%" PRIu64 ")\n", sn,
+			       (sn < 0) ? 0 : as->heap_used);
+			goto out;
+		}
 	}
 	srv.pin_max_nbytes = BUF_NBYTES;
 	map.page_size = 4096;

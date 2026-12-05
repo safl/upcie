@@ -505,13 +505,21 @@ struct upcie_server_domain {
 	 * *offset and *alloc_nbytes, what the allocation took, and return 0 or a
 	 * negative errno. NULL allocates from heap with the base's allocator.
 	 * Set it and heap_free together. Both are called with the server's lock
-	 * held; a domain that allocates from the heap for itself takes the same
-	 * lock, so that one lock guards the heap
+	 * held. A domain that allocates from the heap for itself takes the same
+	 * lock, so that one lock guards the heap, or guards the heap with a lock
+	 * of its own, taken inside the server's lock, and sets heap_used
 	 */
 	int (*heap_alloc)(void *arg, struct upcie_server_conn *conn, uint64_t nbytes,
 			  uint64_t align, uint64_t *offset, uint64_t *alloc_nbytes);
 	/** Free what heap_alloc gave, at offset */
 	void (*heap_free)(void *arg, struct upcie_server_conn *conn, uint64_t offset);
+	/**
+	 * Return the bytes allocated from the heap, for UPCIE_IPC_OP_STATUS,
+	 * called with the server's lock held. NULL counts dmamem_heap_used() of
+	 * heap under the server's lock alone; a domain that guards the heap with
+	 * a lock of its own sets it and counts under that lock
+	 */
+	uint64_t (*heap_used)(void *arg);
 
 	/**
 	 * Fill a region's information, info_nbytes of room, as
@@ -2126,7 +2134,9 @@ upcie_server_status_fill(struct upcie_server *srv, const struct upcie_server_con
 		}
 		if ((srv->aspace_flags[a] & UPCIE_SERVER_ASPACE_HEAP) && srv->heap) {
 			aspace->heap_nbytes = srv->heap->dmem->size;
-			aspace->heap_used = dmamem_heap_used(srv->heap);
+			aspace->heap_used = srv->domain.heap_used
+						    ? srv->domain.heap_used(srv->domain.arg)
+						    : dmamem_heap_used(srv->heap);
 		}
 	}
 
