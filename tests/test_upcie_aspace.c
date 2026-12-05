@@ -5,7 +5,8 @@
  * The parts of upcie_aspace.h that need no IOMMU and no device
  *
  * The counting of the type1 groups that its devices share, with a memfd
- * standing in for a group, and the errors before anything is opened. Opening
+ * standing in for a group, the errors before anything is opened, and the
+ * dma-buf maps that fail. Opening
  * an iommufd, a container, a group or a device, and which drivers fit which
  * kind, needs a function bound to vfio-pci or uio_pci_generic and is not
  * tested here.
@@ -172,6 +173,124 @@ test_memory_needs_a_device_in_type1(void)
 	return 0;
 }
 
+static int
+is_mapped(void *va)
+{
+	unsigned char vec;
+
+	return !mincore(va, 4096, &vec) || (errno != ENOMEM);
+}
+
+static void
+type1_with_a_device(struct upcie_aspace *aspace, int container)
+{
+	memset(aspace, 0, sizeof(*aspace));
+	aspace->kind = UPCIE_IPC_ASPACE_KIND_TYPE1;
+	aspace->iommufd.fd = -1;
+	aspace->container.fd = container;
+	aspace->iommu_set = 1;
+}
+
+/**
+ * A dma-buf that does not map leaves its fd with the caller and nothing
+ * reserved; a memfd and a pipe stand in for dma-bufs, and a memfd for the
+ * iommufd and the container
+ */
+static int
+test_a_dmabuf_that_does_not_map_stays_with_the_caller(void)
+{
+	struct upcie_aspace aspace;
+	struct upcie_aspace_mem mem;
+	int container = memfd_create("container", MFD_CLOEXEC);
+	int buf = memfd_create("dmabuf", MFD_CLOEXEC);
+	int pipefd[2];
+	struct {
+		const char *name;
+		uint8_t kind;
+		int iommu_set;
+		int fd;
+		int want;
+	} cases[] = {
+		{"a closed address space", 0, 0, buf, -EINVAL},
+		{"no fd", UPCIE_IPC_ASPACE_KIND_NONE, 0, -1, -EINVAL},
+		{"type1 before a device", UPCIE_IPC_ASPACE_KIND_TYPE1, 0, buf, -ENODEV},
+		{"type1 and a dma-buf without mmap", UPCIE_IPC_ASPACE_KIND_TYPE1, 1, -1,
+		 -EOPNOTSUPP},
+		{"type1 and a container that is not", UPCIE_IPC_ASPACE_KIND_TYPE1, 1, buf,
+		 -ENOTTY},
+		{"none and no dmabuf_import", UPCIE_IPC_ASPACE_KIND_NONE, 0, buf, 0},
+		{"an iommufd that is not", UPCIE_IPC_ASPACE_KIND_IOMMUFD, 0, buf, 0},
+	};
+
+	if ((container < 0) || (buf < 0) || ftruncate(buf, 2 << 20) || pipe2(pipefd, O_CLOEXEC)) {
+		return -1;
+	}
+	cases[3].fd = pipefd[0];
+
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+		int err;
+
+		type1_with_a_device(&aspace, container);
+		aspace.kind = cases[i].kind;
+		aspace.iommu_set = cases[i].iommu_set;
+		aspace.iommufd.fd = container;
+
+		err = upcie_aspace_dmabuf_map(&aspace, &mem, cases[i].fd, 2 << 20);
+		// Unknown outside a kernel and module that refuse it
+		if (!cases[i].want && (err < 0)) {
+			cases[i].want = err;
+		}
+		if ((err != cases[i].want) || mem.va || mem.dmabuf_alive || mem.import.pages ||
+		    (mem.dmem.fd != -1) || !is_open(cases[i].fd < 0 ? buf : cases[i].fd)) {
+			printf("# FAILED: %s; err(%d) want(%d)\n", cases[i].name, err,
+			       cases[i].want);
+			return -1;
+		}
+	}
+	close(pipefd[0]);
+	close(pipefd[1]);
+	close(buf);
+	close(container);
+
+	return 0;
+}
+
+/**
+ * The memory of a dma-buf goes with it: the fd held, and the reserved range
+ */
+static int
+test_a_dmabuf_is_freed_with_its_memory(void)
+{
+	struct upcie_aspace_mem mem;
+	int buf = memfd_create("dmabuf", MFD_CLOEXEC);
+	void *va = mmap(NULL, 2 << 20, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+	if ((buf < 0) || (va == MAP_FAILED)) {
+		return -1;
+	}
+
+	// A fd not held is not closed
+	memset(&mem, 0, sizeof(mem));
+	mem.dmem.fd = -1;
+	mem.dmabuf_fd = buf;
+	upcie_aspace_mem_free(&mem);
+	if (!is_open(buf)) {
+		printf("# FAILED: closed a dma-buf not held\n");
+		return -1;
+	}
+
+	mem.dmabuf_alive = 1;
+	mem.va = va;
+	mem.va_nbytes = 2 << 20;
+	upcie_aspace_mem_free(&mem);
+	if (is_open(buf) || is_mapped(va) || mem.va || mem.dmabuf_alive) {
+		printf("# FAILED: free of a dma-buf's memory\n");
+		return -1;
+	}
+
+	return 0;
+}
+
 int
 main(void)
 {
@@ -183,6 +302,9 @@ main(void)
 		{"an_absent_function_opens_in_no_kind", test_an_absent_function_opens_in_no_kind},
 		{"type1_groups_are_shared", test_type1_groups_are_shared},
 		{"memory_needs_a_device_in_type1", test_memory_needs_a_device_in_type1},
+		{"a_dmabuf_that_does_not_map_stays_with_the_caller",
+		 test_a_dmabuf_that_does_not_map_stays_with_the_caller},
+		{"a_dmabuf_is_freed_with_its_memory", test_a_dmabuf_is_freed_with_its_memory},
 	};
 	int failed = 0;
 
