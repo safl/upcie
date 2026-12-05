@@ -750,6 +750,7 @@ struct upcie_server {
 	uint32_t naspaces;                              ///< One past the highest index in use
 	int aspace_fd;             ///< Passed in ATTACH to clients of aspaces[0] when >= 0
 	struct iommufd *iommufd;   ///< Set by upcie_server_use_iommufd()
+	struct vfio_container *container; ///< Set by upcie_server_use_aspace() for type1
 	struct dmamem_heap *heap;  ///< Shared with clients, NULL for none
 	uint64_t heap_desc_offset; ///< The heap's description, in the heap
 	struct upcie_server_aspace_ops ops; ///< NULL dma_map refuses UPCIE_IPC_OP_DMA_MAP
@@ -3666,7 +3667,9 @@ upcie_server_channel_broken(struct upcie_server_channel *ch)
  *
  * The dma_map of struct upcie_server_aspace_ops that upcie_server_use_iommufd()
  * sets, with the server as arg. The IOAS holds the memory by the file, so the
- * descriptor may be closed after.
+ * descriptor may be closed after. The kernel takes a memfd, or a dma-buf that
+ * vfio-pci exported, and answers anything else without calling into a file
+ * system.
  */
 static inline int
 upcie_server_iommufd_dma_map(void *arg, int fd, const struct upcie_ipc_dma_map *cmd,
@@ -3677,9 +3680,6 @@ upcie_server_iommufd_dma_map(void *arg, int fd, const struct upcie_ipc_dma_map *
 	struct upcie_server *srv = arg;
 	uint32_t flags = 0;
 
-	if (cmd->flags & UPCIE_IPC_DMA_MAP_FLAG_DMABUF) {
-		return -EOPNOTSUPP;
-	}
 	if (cmd->flags & UPCIE_IPC_DMA_MAP_FLAG_READ) {
 		flags |= IOMMU_IOAS_MAP_READABLE;
 	}
@@ -3718,6 +3718,104 @@ upcie_server_iommufd_dma_unmap(void *arg, const struct upcie_server_map *map)
 	struct upcie_server *srv = arg;
 
 	return iommufd_ioas_unmap(srv->iommufd, map->status.iova, map->status.nbytes);
+}
+
+/**
+ * A client's memory mapped into a type1 container, through the server's own
+ * mapping of it
+ */
+struct upcie_server_type1_map {
+	void *va;
+	uint64_t nbytes;
+};
+
+/**
+ * Map a memfd passed in UPCIE_IPC_OP_DMA_MAP into the type1 container of
+ * srv->container
+ *
+ * The dma_map that upcie_server_use_aspace() sets for type1, with the server
+ * as arg. type1 maps by address, so the server maps the memfd and keeps that
+ * mapping until dma_unmap; the kernel pins its pages. The IOVA the server
+ * chooses is the address of that mapping. A dma-buf is answered with
+ * -EOPNOTSUPP: type1 maps one only through a CPU mapping of device memory,
+ * and the server cannot map a descriptor it has not seen to be a dma-buf
+ * without calling into the file system it may be on.
+ */
+static inline int
+upcie_server_type1_dma_map(void *arg, int fd, const struct upcie_ipc_dma_map *cmd,
+			   uint8_t UPCIE_UNUSED(aspace), enum upcie_ipc_iova_policy policy,
+			   uint64_t *iova, uint64_t *desc_offset, uint64_t *cookie)
+{
+	struct upcie_server *srv = arg;
+	struct vfio_iommu_type1_dma_map map = {.argsz = sizeof(map)};
+	struct upcie_server_type1_map *m;
+	int prot = 0, err;
+
+	if (cmd->flags & UPCIE_IPC_DMA_MAP_FLAG_DMABUF) {
+		return -EOPNOTSUPP;
+	}
+	if (cmd->flags & UPCIE_IPC_DMA_MAP_FLAG_READ) {
+		prot |= PROT_READ;
+		map.flags |= VFIO_DMA_MAP_FLAG_READ;
+	}
+	if (cmd->flags & UPCIE_IPC_DMA_MAP_FLAG_WRITE) {
+		prot |= PROT_READ | PROT_WRITE;
+		map.flags |= VFIO_DMA_MAP_FLAG_WRITE;
+	}
+	if (!map.flags || (cmd->offset & ((uint64_t)getpagesize() - 1))) {
+		return -EINVAL;
+	}
+
+	m = calloc(1, sizeof(*m));
+	if (!m) {
+		return -ENOMEM;
+	}
+	m->nbytes = cmd->size;
+	m->va = mmap(NULL, cmd->size, prot, MAP_SHARED, fd, (off_t)cmd->offset);
+	if (m->va == MAP_FAILED) {
+		err = -errno;
+		free(m);
+		return err;
+	}
+	map.vaddr = (uint64_t)(uintptr_t)m->va;
+	map.iova = (policy == UPCIE_IPC_IOVA_POLICY_VA) ? cmd->address : map.vaddr;
+	map.size = cmd->size;
+	if (vfio_iommu_map_dma(srv->container, &map) < 0) {
+		err = -errno;
+		munmap(m->va, m->nbytes);
+		free(m);
+		return err;
+	}
+	*iova = map.iova;
+	*desc_offset = UPCIE_IPC_DMA_MAP_NO_DESC;
+	*cookie = (uint64_t)(uintptr_t)m;
+
+	return 0;
+}
+
+/**
+ * Remove a mapping made by upcie_server_type1_dma_map()
+ */
+static inline int
+upcie_server_type1_dma_unmap(void *arg, const struct upcie_server_map *map)
+{
+	struct upcie_server *srv = arg;
+	struct upcie_server_type1_map *m = (void *)(uintptr_t)map->cookie;
+	struct vfio_iommu_type1_dma_unmap unmap = {.argsz = sizeof(unmap)};
+	int err = 0;
+
+	if (!m) {
+		return -EINVAL;
+	}
+	unmap.iova = map->status.iova;
+	unmap.size = map->status.nbytes;
+	if (vfio_iommu_unmap_dma(srv->container, &unmap) < 0) {
+		err = -errno;
+	}
+	munmap(m->va, m->nbytes);
+	free(m);
+
+	return err;
 }
 
 /**
@@ -3776,9 +3874,10 @@ upcie_server_use_iommufd(struct upcie_server *srv, struct iommufd *iommufd,
 /**
  * Serve an address space as aspaces[0], the one its devices are in
  *
- * The IOAS of an iommufd is served as upcie_server_use_iommufd() does. In a
- * type1 container or without an IOMMU, clients use the server's heap, and
- * UPCIE_IPC_OP_DMA_MAP is refused, as no mapper of their memory is set.
+ * The IOAS of an iommufd is served as upcie_server_use_iommufd() does. A type1
+ * container maps clients' memfds with upcie_server_type1_dma_map(). Without an
+ * IOMMU, clients use the server's heap, and UPCIE_IPC_OP_DMA_MAP is refused, as
+ * no mapper of their memory is set.
  *
  * @param iova_policy UPCIE_IPC_IOVA_POLICY_VA or UPCIE_IPC_IOVA_POLICY_ALLOC
  *                    for an iommufd; the others take theirs from the kind
@@ -3798,6 +3897,15 @@ upcie_server_use_aspace(struct upcie_server *srv, struct upcie_aspace *aspace,
 					      : UPCIE_IPC_IOVA_POLICY_PHYS;
 	srv->aspace_fd = -1;
 	memset(&srv->ops, 0, sizeof(srv->ops));
+	if (aspace->kind == UPCIE_IPC_ASPACE_KIND_TYPE1) {
+		srv->container = &aspace->container;
+		srv->ops = (struct upcie_server_aspace_ops){
+			.dma_map = upcie_server_type1_dma_map,
+			.dma_unmap = upcie_server_type1_dma_unmap,
+			.arg = srv,
+			.holds_pages = 1,
+		};
+	}
 }
 
 /**

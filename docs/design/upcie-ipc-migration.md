@@ -65,8 +65,9 @@ order of xNVMe pull requests:
    VERSION, observers, ATTACH, BAR0 by region information, the heap, STATUS
    and MAP_REPORT. The devices are added with `upcie_server_dev_add()` and
    the address space with `upcie_server_use_aspace()`, which maps client
-   memory into an iommufd; HOMI adds its own mappers for dma-bufs, type1
-   and no IOMMU.
+   memfds into an iommufd or a type1 container, and dma-bufs that vfio-pci
+   exported into an iommufd; HOMI adds its own mappers for GPU dma-bufs and
+   for no IOMMU.
    Every controller stays in address space 0, as all attach to one IOAS or
    container, and dma-bufs are mapped per controller in `ops.dma_map` by
    `dev_index`. New cijoe tests speak upcie_ipc from Python, as `test_homi.py` does for
