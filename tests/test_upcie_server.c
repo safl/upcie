@@ -1799,6 +1799,41 @@ closed_by_server(int sock)
 }
 
 /**
+ * A command with FLAG_ERROR, and a message of an undefined type, get EPROTO,
+ * and the server ends the connection
+ */
+static int
+test_malformed_commands_end_the_connection(void)
+{
+	const uint32_t flags[] = {UPCIE_IPC_HDR_TYPE_COMMAND | UPCIE_IPC_HDR_FLAG_ERROR,
+				  UPCIE_IPC_HDR_TYPE_REPLY + 1};
+
+	for (size_t i = 0; i < sizeof(flags) / sizeof(*flags); ++i) {
+		struct upcie_ipc_hdr msg = {
+			.op = UPCIE_IPC_OP_STATUS, .nbytes = sizeof(msg), .flags = flags[i]};
+		int sock = conn_raw();
+		int err = version_raw(sock, UPCIE_IPC_MSG_NBYTES_BASE);
+
+		if (!err) {
+			err = upcie_ipc_send(sock, &msg, NULL, 0);
+		}
+		if (!err) {
+			err = upcie_ipc_recv(sock, &msg, sizeof(msg), NULL, NULL, 0);
+		}
+		if (err || !(msg.flags & UPCIE_IPC_HDR_FLAG_ERROR) || (msg.error != EPROTO) ||
+		    !closed_by_server(sock)) {
+			printf("# FAILED: flags(0x%x); err(%d) reply flags(0x%x) error(%u)\n",
+			       flags[i], err, msg.flags, msg.error);
+			close(sock);
+			return -1;
+		}
+		close(sock);
+	}
+
+	return 0;
+}
+
+/**
  * A heap on hugepages without an IOMMU keeps the hugepages' descriptor, which
  * ATTACH passes, and leaves it open, as the hugepages own it
  */
@@ -3274,6 +3309,8 @@ main(void)
 		 test_a_domain_checks_the_device_as_the_base_does},
 		{"a_hostmem_heap_keeps_its_descriptor", test_a_hostmem_heap_keeps_its_descriptor},
 		{"short_commands_are_refused", test_short_commands_are_refused},
+		{"malformed_commands_end_the_connection",
+		 test_malformed_commands_end_the_connection},
 		{"status_says_when_maps_are_cut", test_status_says_when_maps_are_cut},
 	};
 	char dir[] = "/tmp/upcie-test-server-XXXXXX";

@@ -578,6 +578,19 @@ upcie_ipc_conn_pump(struct upcie_ipc_conn *conn)
 }
 
 /**
+ * Whether a message from the server is a notice: a command with
+ * UPCIE_IPC_HDR_FLAG_NO_REPLY and without UPCIE_IPC_HDR_FLAG_ERROR
+ */
+static inline int
+upcie_ipc_hdr_is_notice(const struct upcie_ipc_hdr *msg)
+{
+	const uint32_t mask =
+		UPCIE_IPC_HDR_TYPE_MASK | UPCIE_IPC_HDR_FLAG_NO_REPLY | UPCIE_IPC_HDR_FLAG_ERROR;
+
+	return (msg->flags & mask) == (UPCIE_IPC_HDR_TYPE_COMMAND | UPCIE_IPC_HDR_FLAG_NO_REPLY);
+}
+
+/**
  * Receive one notice and give it to conn->notice
  *
  * @return 0 on success, -EPROTO when what arrived is not a notice or carries
@@ -612,7 +625,7 @@ upcie_ipc_conn_notice_take(struct upcie_ipc_conn *conn)
 	if (!err && (nfds > conn->fds_max)) {
 		err = -EPROTO;
 	}
-	if (!err && !(msg->flags & UPCIE_IPC_HDR_FLAG_NO_REPLY)) {
+	if (!err && !upcie_ipc_hdr_is_notice(msg)) {
 		UPCIE_DEBUG("FAILED: op(%u) flags(0x%x) is not a notice", msg->op, msg->flags);
 		err = -EPROTO;
 	}
@@ -827,8 +840,9 @@ upcie_ipc_conn_request(struct upcie_ipc_conn *conn, struct upcie_ipc_hdr *msg, s
 			}
 			break;
 		}
-		if (!err && !(into->flags & UPCIE_IPC_HDR_FLAG_NO_REPLY)) {
-			UPCIE_DEBUG("FAILED: the server sent op(%u) wanting a reply", into->op);
+		if (!err && !upcie_ipc_hdr_is_notice(into)) {
+			UPCIE_DEBUG("FAILED: op(%u) flags(0x%x) is neither the reply nor a notice",
+				    into->op, into->flags);
 			upcie_ipc_fds_close(recv_fds, &nfds);
 			err = -EPROTO;
 		}
@@ -849,6 +863,12 @@ upcie_ipc_conn_request(struct upcie_ipc_conn *conn, struct upcie_ipc_hdr *msg, s
 
 	if ((msg->msg_id != msg_id) || (msg->op != op)) {
 		UPCIE_DEBUG("FAILED: not the reply; op(%u) msg_id(%u)", msg->op, msg->msg_id);
+		upcie_ipc_fds_close(recv_fds, recv_nfds);
+		return -EPROTO;
+	}
+	if ((msg->flags & UPCIE_IPC_HDR_FLAG_NO_REPLY) ||
+	    (!(msg->flags & UPCIE_IPC_HDR_FLAG_ERROR) && msg->error)) {
+		UPCIE_DEBUG("FAILED: reply flags(0x%x) error(%u)", msg->flags, msg->error);
 		upcie_ipc_fds_close(recv_fds, recv_nfds);
 		return -EPROTO;
 	}
@@ -1581,6 +1601,8 @@ upcie_ipc_conn_channel_create_with(struct upcie_ipc_conn *conn, uint32_t dev_ind
 	free(msg);
 	if (err || (info->hdr.nbytes < sizeof(*info)) || (nfds != 2) || fstat(fds[0], &st) ||
 	    !upcie_ipc_channel_geometry_ok(info, (uint64_t)st.st_size) ||
+	    (sq_nslots && (info->sq_nslots > sq_nslots)) ||
+	    (cq_nslots && (info->cq_nslots > cq_nslots)) ||
 	    getsockopt(fds[1], SOL_SOCKET, SO_TYPE, &type, &type_nbytes) ||
 	    (type != SOCK_SEQPACKET)) {
 		// Destroyed before the wake socket closes, which would end the connection

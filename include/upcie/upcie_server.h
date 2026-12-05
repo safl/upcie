@@ -3061,12 +3061,12 @@ upcie_server_step_locked(struct upcie_server *srv, int fd, short revents)
 	cmd = *msg;
 	conn->error_text[0] = '\0';
 
-	if ((cmd.flags & UPCIE_IPC_HDR_TYPE_MASK) != UPCIE_IPC_HDR_TYPE_COMMAND) {
+	if (((cmd.flags & UPCIE_IPC_HDR_TYPE_MASK) != UPCIE_IPC_HDR_TYPE_COMMAND) ||
+	    (cmd.flags & UPCIE_IPC_HDR_FLAG_ERROR)) {
 		n = -EPROTO;
 		close_after = 1;
 	} else if ((cmd.flags & UPCIE_IPC_HDR_FLAG_NO_REPLY) &&
-		   ((cmd.op != UPCIE_IPC_OP_DOMAIN) ||
-		    !conn->version_done || conn->observer)) {
+		   ((cmd.op != UPCIE_IPC_OP_DOMAIN) || !conn->version_done || conn->observer)) {
 		upcie_server_fds_close(srv, conn->cred.uid, fds, &nfds);
 		upcie_server_release(srv, conn);
 		return 0;
