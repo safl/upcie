@@ -2647,6 +2647,31 @@ test_the_domain_holds_and_enters_regions(void)
 	}
 	// The domain's memory and the heap count against no pin limit
 	n = upcie_server_dispatch(&srv, conn, &alloc.hdr, NULL, 0, reply_fds, &reply_nfds);
+	// STATUS counts what the domain allocates from the heap for itself
+	{
+		uint8_t sbuf[4096];
+		struct upcie_ipc_hdr *smsg = (void *)sbuf;
+		const struct upcie_ipc_status *status = (void *)(sbuf + sizeof(*smsg));
+		const struct upcie_ipc_status_aspace *as;
+		size_t own;
+		int sn;
+
+		memset(sbuf, 0, sizeof(sbuf));
+		*smsg = (struct upcie_ipc_hdr){.op = UPCIE_IPC_OP_STATUS, .nbytes = sizeof(*smsg)};
+		sn = dmamem_heap_alloc(&heap, 8192, &own)
+			     ? -ENOMEM
+			     : upcie_server_status_fill(&srv, conn, smsg, sizeof(sbuf));
+		as = upcie_ipc_status_entry(status, UPCIE_IPC_STATUS_PART_ASPACE, 0);
+		if ((n < 0) || (sn < 0) ||
+		    upcie_ipc_status_check(status, (size_t)sn - sizeof(*smsg)) ||
+		    (as->heap_used != 4096 + 8192)) {
+			printf("# FAILED: heap_used of the domain's and a client's allocations; "
+			       "sn(%d) used(%" PRIu64 ")\n",
+			       sn, (sn < 0) ? 0 : as->heap_used);
+			goto out;
+		}
+		dmamem_heap_free(&heap, own);
+	}
 	srv.pin_max_nbytes = BUF_NBYTES;
 	map.page_size = 4096;
 	if ((n < 0) || (dispatch_map(&srv, &map, fd) < 0) ||

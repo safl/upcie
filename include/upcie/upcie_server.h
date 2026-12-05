@@ -2077,7 +2077,6 @@ upcie_server_status_fill(struct upcie_server *srv, const struct upcie_server_con
 	size_t blob = srv->domain.status ? srv->domain.status_nbytes : 0;
 	uint32_t nmaps = 0;
 	uint16_t nclients = 0, nmaps_fit;
-	uint64_t heap_used = 0;
 	int err, n;
 
 	for (int c = 0; c < UPCIE_SERVER_CONNS_MAX; ++c) {
@@ -2086,9 +2085,6 @@ upcie_server_status_fill(struct upcie_server *srv, const struct upcie_server_con
 		nclients += (srv->conns[c].sock >= 0) ? 1 : 0;
 		for (uint32_t i = 0; maps && (i < srv->conns[c].nmaps); ++i) {
 			nmaps += maps[i].used ? 1 : 0;
-			if (maps[i].used && (maps[i].status.kind == UPCIE_IPC_MAP_KIND_HEAP)) {
-				heap_used += maps[i].status.nbytes;
-			}
 		}
 	}
 
@@ -2130,7 +2126,7 @@ upcie_server_status_fill(struct upcie_server *srv, const struct upcie_server_con
 		}
 		if ((srv->aspace_flags[a] & UPCIE_SERVER_ASPACE_HEAP) && srv->heap) {
 			aspace->heap_nbytes = srv->heap->dmem->size;
-			aspace->heap_used = heap_used;
+			aspace->heap_used = dmamem_heap_used(srv->heap);
 		}
 	}
 

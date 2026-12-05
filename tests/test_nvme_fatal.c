@@ -381,18 +381,6 @@ heap_destroy(struct dmamem_heap *heap, struct dmamem *dmem)
 	munmap(dmem->base_va, HEAP_NBYTES);
 }
 
-static size_t
-heap_used(struct dmamem_heap *heap)
-{
-	size_t used = 0;
-
-	for (struct dmamem_heap_block *b = heap->freelist; b; b = b->next) {
-		used += b->free ? 0 : b->size;
-	}
-
-	return used;
-}
-
 /**
  * A controller on a device as uio leaves it, BAR0 being host memory and the configuration space
  * at offset 0 in config_fd
@@ -452,7 +440,7 @@ open_expect(const char *what, uint64_t cap, uint32_t csts, enum config config, u
 	fake_ctrlr(&ctrlr, bar0, fd);
 
 	err = nvme_controller_open_dmamem(&ctrlr, &heap);
-	used = heap_used(&heap);
+	used = dmamem_heap_used(&heap);
 	failed = err != expected || !used != !expect_kept || ctrlr.aq_alive ||
 		 ctrlr.dev.config_fd != fd || ctrlr.dev.func.bars[0].region != bar0 ||
 		 (fd >= 0 && config_check(fd, 0, command));
@@ -549,7 +537,7 @@ close_expect(const char *what, uint32_t csts, enum config config, int with_aq, i
 	}
 
 	err = nvme_controller_close_dmamem(&ctrlr, &heap);
-	used = heap_used(&heap);
+	used = dmamem_heap_used(&heap);
 	failed = err != expected || !used != !expect_kept || ctrlr.aq_alive ||
 		 ctrlr.dev.config_fd != fd || ctrlr.dev.backend != UPCIE_IPC_BACKEND_UIO ||
 		 (fd >= 0 && config_check(fd, 0, command));
