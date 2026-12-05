@@ -89,10 +89,16 @@ runtime_term(struct runtime *rt)
 static int
 runtime_init(struct runtime *rt, const char *bdf, uint8_t kind, uint8_t where)
 {
+	const struct upcie_aspace_opts opts = {
+		.kind = kind,
+		.nbytes = HEAP_NBYTES,
+		.iova_where = where,
+		.iova_base = HEAP_IOVA_BASE,
+	};
 	struct hostmem_shared_desc *desc;
 	int err;
 
-	err = upcie_aspace_open_iova(&rt->aspace, kind, HEAP_NBYTES, where, HEAP_IOVA_BASE);
+	err = upcie_aspace_open(&rt->aspace, &opts);
 	if (err) {
 		printf("# FAILED: upcie_aspace_open(%u); err(%d); are hugepages reserved?\n", kind,
 		       err);

@@ -3879,7 +3879,7 @@ upcie_server_use_iommufd(struct upcie_server *srv, struct iommufd *iommufd,
  * no mapper of their memory is set.
  *
  * Under UPCIE_IPC_IOVA_POLICY_VA the heap's IOVA is its address, so an
- * IOMMU address space whose memory upcie_aspace_open_iova() placed at another
+ * IOMMU address space whose memory upcie_aspace_open() placed at another
  * IOVA is served under UPCIE_IPC_IOVA_POLICY_ALLOC. Call this after the
  * devices are open, by when a type1 container has mapped the memory.
  *

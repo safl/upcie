@@ -27,12 +27,13 @@ test_open_and_close(void)
 	struct upcie_aspace aspace;
 	int err;
 
-	err = upcie_aspace_open(&aspace, 99, 0);
+	err = upcie_aspace_open(&aspace, &(struct upcie_aspace_opts){.kind = 99});
 	if ((err != -EINVAL) || aspace.kind) {
 		printf("# FAILED: an unknown kind; err(%d)\n", err);
 		return -1;
 	}
-	err = upcie_aspace_open(&aspace, UPCIE_IPC_ASPACE_KIND_NONE, 0);
+	err = upcie_aspace_open(&aspace,
+				&(struct upcie_aspace_opts){.kind = UPCIE_IPC_ASPACE_KIND_NONE});
 	if (err || (aspace.kind != UPCIE_IPC_ASPACE_KIND_NONE)) {
 		printf("# FAILED: kind NONE; err(%d)\n", err);
 		return -1;
@@ -174,9 +175,10 @@ test_memory_needs_a_device_in_type1(void)
 }
 
 /**
- * open_iova() checks where and the base before it opens anything; only the
+ * upcie_aspace_open() checks where and the base before it opens anything; only the
  * memory of the open is placed, and only an IOMMU's rejection of the address
- * moves it to the base
+ * moves it to the base. va_bits is kept for the registries of an address space
+ * without an IOMMU.
  */
 static int
 test_the_iova_base_is_checked_and_scoped(void)
@@ -195,8 +197,11 @@ test_the_iova_base_is_checked_and_scoped(void)
 
 	memset(&other, 0, sizeof(other));
 	for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); ++i) {
-		err = upcie_aspace_open_iova(&aspace, UPCIE_IPC_ASPACE_KIND_TYPE1, 0, bad[i].where,
-					     bad[i].base);
+		struct upcie_aspace_opts opts = {.kind = UPCIE_IPC_ASPACE_KIND_TYPE1,
+						 .iova_where = bad[i].where,
+						 .iova_base = bad[i].base};
+
+		err = upcie_aspace_open(&aspace, &opts);
 		if ((err != -EINVAL) || aspace.kind || (aspace.container.fd != -1)) {
 			printf("# FAILED: where(%u) base(0x%" PRIx64 "); err(%d)\n", bad[i].where,
 			       bad[i].base, err);
@@ -204,10 +209,12 @@ test_the_iova_base_is_checked_and_scoped(void)
 		}
 	}
 
-	err = upcie_aspace_open_iova(&aspace, UPCIE_IPC_ASPACE_KIND_NONE, 0,
-				     UPCIE_ASPACE_IOVA_BASE, 0);
-	if (err || (aspace.iova_where != UPCIE_ASPACE_IOVA_VA)) {
-		printf("# FAILED: no IOMMU ignores the base; err(%d)\n", err);
+	err = upcie_aspace_open(&aspace,
+				&(struct upcie_aspace_opts){.kind = UPCIE_IPC_ASPACE_KIND_NONE,
+							    .iova_where = UPCIE_ASPACE_IOVA_BASE,
+							    .va_bits = 39});
+	if (err || (aspace.iova_where != UPCIE_ASPACE_IOVA_VA) || (aspace.va_bits != 39)) {
+		printf("# FAILED: no IOMMU ignores the base and keeps va_bits; err(%d)\n", err);
 		return -1;
 	}
 	upcie_aspace_close(&aspace);
