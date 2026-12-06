@@ -24,7 +24,7 @@
  * It maps BAR0 from the descriptor of UPCIE_IPC_OP_DEVICE_GET_REGION_INFO,
  * checks CAP against NVME_IPC_OP_CTRLR, and reads LBA 0 of namespace 1 on I/O
  * queue pairs it drives itself through that mapping: one in the heap, and,
- * behind an IOMMU, one placed in its memfd with NVME_IPC_OP_QPAIR_ALLOC_AT. It
+ * behind an IOMMU, one placed in its memfd with NVME_IPC_OP_QPAIR_ALLOC. It
  * also checks that the status lists what a second client held and drops it
  * when that client goes.
  *
@@ -571,8 +571,8 @@ static int
 client_own(struct upcie_ipc_conn *conn, const struct upcie_ipc_attach *attach, int aspace_fd,
 	   uint8_t *bar0)
 {
-	struct nvme_ipc_qpair_alloc_at at = {
-		.sq_offset = OWN_SQ_OFFSET, .cq_offset = OWN_CQ_OFFSET, .depth = QDEPTH};
+	struct nvme_ipc_qpair_alloc at = {
+		.sq = {.offset = OWN_SQ_OFFSET}, .cq = {.offset = OWN_CQ_OFFSET}, .depth = QDEPTH};
 	struct upcie_ipc_dma_map map = {
 		.flags = UPCIE_IPC_DMA_MAP_FLAG_READ | UPCIE_IPC_DMA_MAP_FLAG_WRITE,
 		.size = OWN_NBYTES,
@@ -618,10 +618,11 @@ client_own(struct upcie_ipc_conn *conn, const struct upcie_ipc_attach *attach, i
 	if (err) {
 		return err;
 	}
-	at.region = region;
-	err = client_nvme(conn, &at.hdr, NVME_IPC_OP_QPAIR_ALLOC_AT, sizeof(at));
+	at.sq.region = region;
+	at.cq.region = region;
+	err = client_nvme(conn, &at.hdr, NVME_IPC_OP_QPAIR_ALLOC, sizeof(at));
 	if (err) {
-		printf("# FAILED: QPAIR_ALLOC_AT in the memfd; err(%d)\n", err);
+		printf("# FAILED: QPAIR_ALLOC in the memfd; err(%d)\n", err);
 		return err;
 	}
 	err = upcie_ipc_conn_dma_unmap(conn, region);
