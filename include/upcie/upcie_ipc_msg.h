@@ -48,6 +48,8 @@ enum upcie_ipc_op {
 	UPCIE_IPC_OP_CHANNEL_CREATE = 13,
 	/** Remove them again */
 	UPCIE_IPC_OP_CHANNEL_DESTROY = 14,
+	/** A dma-buf of a range of a region */
+	UPCIE_IPC_OP_DEVICE_REGION_EXPORT = 15,
 };
 
 /** The longest message before VERSION */
@@ -319,6 +321,30 @@ struct upcie_ipc_region_info {
 UPCIE_STATIC_ASSERT(sizeof(struct upcie_ipc_region_info) == 64, "upcie_ipc_region_info")
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_region_info, hdr) == 0, "upcie_ipc_region_info.hdr")
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_region_info, info) == 32, "upcie_ipc_region_info.info")
+
+/**
+ * UPCIE_IPC_OP_DEVICE_REGION_EXPORT: a range of a region of the device, as a dma-buf
+ *
+ * The reply carries the dma-buf as its one descriptor.
+ */
+struct upcie_ipc_region_export {
+	/** The header */
+	struct upcie_ipc_hdr hdr;
+	/** The region, by its vfio region index */
+	uint32_t index;
+	/** None defined; zero */
+	uint32_t flags;
+	/** The range's offset in the region */
+	uint64_t offset;
+	/** The range's length in bytes */
+	uint64_t nbytes;
+};
+
+UPCIE_STATIC_ASSERT(sizeof(struct upcie_ipc_region_export) == 56, "upcie_ipc_region_export")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_region_export, index) == 32, "upcie_ipc_region_export.index")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_region_export, flags) == 36, "upcie_ipc_region_export.flags")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_region_export, offset) == 40, "upcie_ipc_region_export.offset")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_region_export, nbytes) == 48, "upcie_ipc_region_export.nbytes")
 
 /**
  * What an address space is
@@ -986,6 +1012,7 @@ upcie_ipc_op_observable(uint32_t op)
 	case UPCIE_IPC_OP_DOMAIN:
 	case UPCIE_IPC_OP_CHANNEL_CREATE:
 	case UPCIE_IPC_OP_CHANNEL_DESTROY:
+	case UPCIE_IPC_OP_DEVICE_REGION_EXPORT:
 		return 0;
 	}
 	return 0;
@@ -1030,6 +1057,8 @@ upcie_ipc_op_cmd_nbytes(uint32_t op)
 	case UPCIE_IPC_OP_CHANNEL_CREATE:
 	case UPCIE_IPC_OP_CHANNEL_DESTROY:
 		return sizeof(struct upcie_ipc_channel_info);
+	case UPCIE_IPC_OP_DEVICE_REGION_EXPORT:
+		return sizeof(struct upcie_ipc_region_export);
 	}
 	return 0;
 }
@@ -1060,6 +1089,8 @@ upcie_ipc_op_reply_nbytes(uint32_t op)
 		return sizeof(struct upcie_ipc_heap_alloc);
 	case UPCIE_IPC_OP_CHANNEL_CREATE:
 		return sizeof(struct upcie_ipc_channel_info);
+	case UPCIE_IPC_OP_DEVICE_REGION_EXPORT:
+		return sizeof(struct upcie_ipc_region_export);
 	case UPCIE_IPC_OP_DEVICE_RESET:
 	case UPCIE_IPC_OP_DMA_UNMAP:
 	case UPCIE_IPC_OP_HEAP_FREE:

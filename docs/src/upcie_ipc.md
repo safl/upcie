@@ -269,9 +269,9 @@ A client is attached to a device after `UPCIE_IPC_OP_ATTACH` for it
 succeeds. The first `UPCIE_IPC_OP_ATTACH` that succeeds gives the client its
 arrangement and the IOVA policy. A server MUST answer
 `UPCIE_IPC_OP_HEAP_ALLOC` with `EPERM` before then, and
-`UPCIE_IPC_OP_DEVICE_GET_REGION_INFO`, `UPCIE_IPC_OP_DEVICE_RESET`,
-`UPCIE_IPC_OP_DMA_MAP`, `UPCIE_IPC_OP_MAP_REPORT` and
-`UPCIE_IPC_OP_CHANNEL_CREATE` with `EPERM` for a device the client is not
+`UPCIE_IPC_OP_DEVICE_GET_REGION_INFO`, `UPCIE_IPC_OP_DEVICE_REGION_EXPORT`,
+`UPCIE_IPC_OP_DEVICE_RESET`, `UPCIE_IPC_OP_DMA_MAP`, `UPCIE_IPC_OP_MAP_REPORT`
+and `UPCIE_IPC_OP_CHANNEL_CREATE` with `EPERM` for a device the client is not
 attached to.
 
 When the connection closes, the server releases what the client held, in
@@ -313,8 +313,8 @@ operation says so.
 |---|---|---|
 | `EPROTO` | yes | the message is not a command, the command comes before `VERSION`, or a `VERSION` comes after it |
 | `EINVAL` | no | the command is shorter than its operation's structure |
-| `ENODEV` | no | `DEVICE_GET_INFO`, `DEVICE_GET_REGION_INFO`, `DEVICE_RESET`, `ATTACH`, `DMA_MAP`, `MAP_REPORT`, `CHANNEL_CREATE`, or a `DOMAIN` command that acts on a device, names no device with `dev_index` |
-| `EIO` | no | `DEVICE_GET_REGION_INFO`, `ATTACH`, `DMA_MAP`, `CHANNEL_CREATE`, or a `DOMAIN` command that acts on a device, names a device marked `UPCIE_IPC_DEV_FLAG_FAILED`, as section 10 says |
+| `ENODEV` | no | `DEVICE_GET_INFO`, `DEVICE_GET_REGION_INFO`, `DEVICE_REGION_EXPORT`, `DEVICE_RESET`, `ATTACH`, `DMA_MAP`, `MAP_REPORT`, `CHANNEL_CREATE`, or a `DOMAIN` command that acts on a device, names no device with `dev_index` |
+| `EIO` | no | `DEVICE_GET_REGION_INFO`, `DEVICE_REGION_EXPORT`, `ATTACH`, `DMA_MAP`, `CHANNEL_CREATE`, or a `DOMAIN` command that acts on a device, names a device marked `UPCIE_IPC_DEV_FLAG_FAILED`, as section 10 says |
 | `EPERM` | no | an observer sends an operation it may not send, or a client sends an operation that needs it attached, as section 5 says, and is not |
 | `ENOSYS` | no | the server does not know the operation |
 | `EMSGSIZE` | no | the reply would be longer, or carry more descriptors, than agreed |
@@ -904,6 +904,40 @@ Its own statuses:
 
 * `ENOENT`: `channel_id` names no channel of the client.
 
+### UPCIE_IPC_OP_DEVICE_REGION_EXPORT
+
+The command names a range of a region of the device that `dev_index` names:
+the region by its vfio region index in `index`, and the range by `offset` and
+`nbytes` in the region. `flags` MUST be zero. The client MUST be attached to
+the device. The reply is the command's structure, and carries one
+descriptor: a dma-buf of the range, as vfio-pci exports with
+`VFIO_DEVICE_FEATURE_DMA_BUF`. A client imports the dma-buf where a peer
+device needs to reach the range, as a GPU that writes a doorbell register of
+an NVMe controller.
+
+The dma-buf reaches the range alone. The descriptor of
+`UPCIE_IPC_OP_DEVICE_GET_REGION_INFO` also reaches the device's other
+regions, its interrupts and its reset. The server's domain decides which
+ranges it exports to which client. The dma-buf stays the client's after the
+connection closes, so a server MUST export only a range that the client may
+keep reaching after its release. A reset of the device MAY revoke the
+dma-buf.
+
+```{literalinclude} ../../include/upcie/upcie_ipc_msg.h
+:language: c
+:start-at: "struct upcie_ipc_region_export {"
+:end-at: "};"
+```
+
+Its own statuses:
+
+* `EINVAL`: `nbytes` is zero, `offset` plus `nbytes` wraps around, or `flags`
+  is not zero.
+* `EACCES`: the server does not export the range to the client.
+* `EOPNOTSUPP`: the server exports no range.
+* `EPERM`: the client is in `UPCIE_IPC_ARRANGEMENT_MEDIATED`.
+* `EMSGSIZE`: the client agreed to take no descriptor.
+
 ## 7. Notices
 
 A server MAY send a client a notice, a command with
@@ -1116,8 +1150,8 @@ through channels and `UPCIE_IPC_OP_DOMAIN`, and names memory by region, and,
 in an address space of `UPCIE_IPC_ASPACE_KIND_DEVICE`, by its addresses
 there.
 The server MUST answer `UPCIE_IPC_OP_DEVICE_GET_REGION_INFO`,
-`UPCIE_IPC_OP_DEVICE_RESET` and `UPCIE_IPC_OP_STATUS` from such a client with
-`EPERM`, answers `UPCIE_IPC_OP_HEAP_ALLOC`, `UPCIE_IPC_OP_HEAP_FREE` and
+`UPCIE_IPC_OP_DEVICE_REGION_EXPORT`, `UPCIE_IPC_OP_DEVICE_RESET` and
+`UPCIE_IPC_OP_STATUS` from such a client with `EPERM`, answers `UPCIE_IPC_OP_HEAP_ALLOC`, `UPCIE_IPC_OP_HEAP_FREE` and
 `UPCIE_IPC_OP_MAP_REPORT` with `EOPNOTSUPP`, and MUST NOT pass it the address
 space nor the heap, which every client of the device shares. The server
 chooses the IOVAs of its mappings, and answers with
@@ -1447,11 +1481,16 @@ the device, its interrupts and its reset. A client given the address space's
 descriptor, in `UPCIE_IPC_OP_ATTACH`, maps any memory of its own into the address space,
 where every device attached to it reaches that memory. A server passes these
 descriptors only to clients it trusts with that; admission by user id, in
-section 3, is the protocol's only means to decide it.
+section 3, is the protocol's only means to decide it. A client given a
+dma-buf, in `UPCIE_IPC_OP_DEVICE_REGION_EXPORT`, reaches the range it names,
+and keeps it after its connection closes.
 
 Without an IOMMU, a device reaches all of physical memory, and the heap's
-description holds physical addresses. A server under `uio_pci_generic` gives
-its clients, and its devices, no isolation. A client in
+description holds physical addresses. Every client that the heap is passed
+to can write the heap's description, so a server MUST translate an address in
+the heap from a table of its own, and not from the description. A server
+under `uio_pci_generic` gives its clients, and its devices, no isolation. A
+client in
 `UPCIE_IPC_ARRANGEMENT_DELEGATED` of such a device drives the device itself and
 so reaches all of physical memory, as root does, and a server MUST give that
 arrangement only to clients it trusts with that. A client in
