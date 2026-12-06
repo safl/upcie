@@ -837,7 +837,7 @@ The rings lie in the channel's memory as section 11 describes, and the memfd
 is at least as long as they are. A client MUST check the reply's fields
 before it computes the length of the rings: each ring's slots a power of two,
 and at most the number proposed where the command proposed one; each slot
-length a power of two of at least `UPCIE_IPC_RING_SLOT_NBYTES_MIN`; and
+length a power of two of at least `UPCIE_IPC_CHANNEL_SLOT_NBYTES_MIN`; and
 `sq_entry_slots_max` from 1 to the submission ring's slots. Each count and
 length is then at most 2^31, and the length of the rings,
 `upcie_ipc_channel_nbytes()`, stays below 2^64. A client MUST fail with
@@ -1188,21 +1188,43 @@ physical address and needs no such pin.
 
 ### Rings
 
-```{literalinclude} ../../include/upcie/upcie_ipc_msg.h
+A channel's rings have the layout of `upcie_ring.h`, which rings outside the
+protocol share, such as a ring a GPU kernel consumes. A ring is a line of 64
+bytes that only its producer writes, a line of 64 bytes that only its
+consumer writes, and its slots:
+
+```{literalinclude} ../../include/upcie/upcie_ring.h
 :language: c
-:start-at: "struct upcie_ipc_ring {"
+:start-at: "struct upcie_ring_prod {"
 :end-at: "};"
 ```
 
-```{literalinclude} ../../include/upcie/upcie_ipc_msg.h
+```{literalinclude} ../../include/upcie/upcie_ring.h
 :language: c
-:start-at: "/** In flags: the consumer waits for the producer's tail"
-:end-at: "#define UPCIE_IPC_RING_SLOT_NBYTES_MIN "
+:start-at: "struct upcie_ring_cons {"
+:end-at: "};"
 ```
 
-The submission ring's `struct upcie_ipc_ring` is at offset zero of the
-channel's memory, and the completion ring's at the first multiple of 64 bytes
-after the submission ring's slots:
+```{literalinclude} ../../include/upcie/upcie_ring.h
+:language: c
+:start-at: "struct upcie_ring {"
+:end-at: "};"
+```
+
+```{literalinclude} ../../include/upcie/upcie_ring.h
+:language: c
+:start-at: "/** In flags: the party waits for the other's counter"
+:end-at: "#define UPCIE_RING_FLAG_WAKE_AT "
+```
+
+A channel's two rings complete with a completion ring: the server consumes
+the submission ring and produces the completion ring, and the client the
+reverse. In a channel the two lines of a ring are adjacent, as
+`struct upcie_ring`, and nobody writes `stop`, `state`, `completed`,
+`fail_req`, `fail_status` or `fail_info`, which stay zero. The submission
+ring's `struct upcie_ring` is at offset zero of the channel's memory, and the
+completion ring's at the first multiple of 64 bytes after the submission
+ring's slots:
 
 ```{literalinclude} ../../include/upcie/upcie_ipc_msg.h
 :language: c
@@ -1210,15 +1232,11 @@ after the submission ring's slots:
 :end-at: "}"
 ```
 
-A ring's slots follow its `struct upcie_ipc_ring`. A ring has a power of two
-of slots, `nslots`, each of the same length, a power of two of at least
-`UPCIE_IPC_RING_SLOT_NBYTES_MIN` bytes. `head` and `tail` count slots from
-zero and wrap at 2^32, and the slot counted `n` is at index
-`n & (nslots - 1)`. The ring holds `tail - head` slots, computed modulo
-2^32. Only the producer writes `tail`, and only the consumer writes `head` and
-`flags`. The client produces the submission ring and consumes the completion
-ring; the server consumes the submission ring and produces the completion
-ring.
+A ring's slots follow its `struct upcie_ring`. A ring has a power of two of
+slots, `nslots`, each of the same length, a power of two of at least
+`UPCIE_IPC_CHANNEL_SLOT_NBYTES_MIN` bytes. `head` and `tail` count slots from
+zero in 64 bits and do not wrap, and the slot counted `n` is at index
+`n & (nslots - 1)`. The ring holds `tail - head` slots.
 
 A completion takes one slot. A request takes the consecutive slots its
 `nslots` gives, at least one and at most the channel's `sq_entry_slots_max`.
@@ -1233,39 +1251,37 @@ finish reading a slot before it writes, with release ordering, a `head` past
 it, and a producer MUST read `head` with acquire ordering before it writes the
 slot again.
 
-A consumer that can take nothing from a ring MAY ask to be woken: it sets in
-the ring's `flags` what it waits for, then reads again what it depends on,
-and waits only while it still can take nothing. The write of `flags` and the
-reads after it MUST be sequentially consistent. It clears the flags when it
-resumes. The client waits while the completion ring is empty, sets
-`UPCIE_IPC_RING_FLAG_NEED_WAKEUP`, and depends on the completion ring's
-`tail`. The server sets, in the submission ring's `flags`,
-`UPCIE_IPC_RING_FLAG_NEED_WAKEUP` while the submission ring is empty, and
-`UPCIE_IPC_RING_FLAG_NEED_CREDIT` while every credit is held, and depends on
-the submission ring's `tail` and the completion ring's `head`.
+A party that can make no progress MAY ask to be woken: it sets
+`UPCIE_RING_FLAG_NEED_WAKEUP` in the `flags` of its own line of the ring it
+waits on, then reads again what it depends on, and waits only while it still
+can make no progress. The write of `flags` and the reads after it MUST be
+sequentially consistent. It clears the flag when it resumes. The client sets
+it in the completion ring's consumer line while that ring is empty, and
+depends on the completion ring's `tail`. The server sets it in the submission
+ring's consumer line while that ring is empty, and depends on the submission
+ring's `tail`; and in the completion ring's producer line while every credit
+is held, and depends on the completion ring's `head`.
 
 A client that waits for more than one completion MAY write, in the completion
-ring's `wake_at`, the `tail` it waits for, and set
-`UPCIE_IPC_RING_FLAG_WAKE_AT` together with `UPCIE_IPC_RING_FLAG_NEED_WAKEUP`.
+ring's consumer `wake_at`, the `tail` it waits for, and set
+`UPCIE_RING_FLAG_WAKE_AT` together with `UPCIE_RING_FLAG_NEED_WAKEUP`.
 It writes `wake_at` before the flags, with release ordering, and `wake_at`
 MUST lie at least 1 and at most the completion ring's `nslots` past its
 `head`. The server reads `wake_at` after it reads the flags, with acquire
 ordering, and MUST wake the client once the `tail` it writes has reached
-`wake_at`, that is once `(int32_t)(tail - wake_at) >= 0`, and SHOULD NOT wake
-it before. Since `tail` and `wake_at` then lie within `nslots` of `head`, and
-`nslots` is a power of two of at most 2^31, their difference fits an
-`int32_t`. The client MUST read
-`tail` again after every wake-up, so a server that wakes it earlier is
-correct, only slower. Without the flag, the server ignores `wake_at`.
+`wake_at`, and SHOULD NOT wake it before. The client MUST read `tail` again
+after every wake-up, so a server that wakes it earlier is correct, only
+slower. Without the flag, the server ignores `wake_at`.
 
-The server writes the completion ring's `tail`, then reads its `flags`, and
-wakes the client when `UPCIE_IPC_RING_FLAG_NEED_WAKEUP` is set. The client
-writes the submission ring's `tail`, then reads the submission ring's
-`flags`, and wakes the server when `UPCIE_IPC_RING_FLAG_NEED_WAKEUP` is set;
-it writes the completion ring's `head`, then reads the submission ring's
-`flags`, and wakes the server when `UPCIE_IPC_RING_FLAG_NEED_CREDIT` is set.
-That write and that read MUST be sequentially consistent too, so that either
-the producer sees the flag or the consumer sees the write.
+The server writes the completion ring's `tail`, then reads the completion
+ring's consumer `flags`, and wakes the client when
+`UPCIE_RING_FLAG_NEED_WAKEUP` is set. The client writes the submission ring's
+`tail`, then reads the submission ring's consumer `flags`, and wakes the
+server when `UPCIE_RING_FLAG_NEED_WAKEUP` is set; it writes the completion
+ring's `head`, then reads the completion ring's producer `flags`, and wakes
+the server when `UPCIE_RING_FLAG_NEED_WAKEUP` is set. That write and that
+read MUST be sequentially consistent too, so that either the waiting party
+sees the write or the writing party sees the flag.
 
 ### Wake-ups
 
@@ -1303,21 +1319,21 @@ command of the same connection that waits for its answer.
 
 ### Requests and completions
 
-```{literalinclude} ../../include/upcie/upcie_ipc_msg.h
+```{literalinclude} ../../include/upcie/upcie_ring.h
 :language: c
-:start-at: "struct upcie_ipc_ring_req {"
+:start-at: "struct upcie_ring_req {"
 :end-at: "};"
 ```
 
-```{literalinclude} ../../include/upcie/upcie_ipc_msg.h
+```{literalinclude} ../../include/upcie/upcie_ring.h
 :language: c
-:start-at: "struct upcie_ipc_ring_cpl {"
+:start-at: "struct upcie_ring_cpl {"
 :end-at: "};"
 ```
 
-Every request starts with `struct upcie_ipc_ring_req`, and every completion
-with `struct upcie_ipc_ring_cpl`; the domain defines the rest, for a request
-by its slots together. The server MUST complete every request it takes
+Every request starts with `struct upcie_ring_req`, and every completion
+with `struct upcie_ring_cpl`; the domain defines `opcode`, `flags` and the
+rest, for a request by its slots together. The server MUST complete every request it takes
 exactly once, with the request's `tag`.
 
 When the reply to `UPCIE_IPC_OP_CHANNEL_CREATE` does not set
