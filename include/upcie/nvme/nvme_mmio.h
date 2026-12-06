@@ -440,12 +440,12 @@ nvme_reg_cc_get_en(uint32_t cc)
 
 /**
  * Controller Configuration: I/O Command Set Selected (CSS)
- * Bits 4–7
+ * Bits 4–6
  */
 static inline uint8_t
 nvme_reg_cc_get_css(uint32_t cc)
 {
-	return bitfield_get(cc, 4, 4);
+	return bitfield_get(cc, 4, 3);
 }
 
 /**
@@ -466,16 +466,6 @@ static inline uint8_t
 nvme_reg_cc_get_ams(uint32_t cc)
 {
 	return bitfield_get(cc, 11, 3);
-}
-
-/**
- * Controller Configuration: Contiguous Queues Required (CQR)
- * Bit 16
- */
-static inline uint8_t
-nvme_reg_cc_get_cqr(uint32_t cc)
-{
-	return bitfield_get(cc, 16, 1);
 }
 
 /**
@@ -507,12 +497,12 @@ nvme_reg_cc_get_iocqes(uint32_t cc)
 
 /**
  * Controller Configuration: I/O Submission Queue Entry Size (IOSQES)
- * Bits 24–27
+ * Bits 16–19
  */
 static inline uint8_t
 nvme_reg_cc_get_iosqes(uint32_t cc)
 {
-	return bitfield_get(cc, 24, 4);
+	return bitfield_get(cc, 16, 4);
 }
 
 static inline int
@@ -522,12 +512,11 @@ nvme_reg_cc_pr(uint32_t cc)
 
 	wrtn += printf("CC  = 0x%08" PRIx32 "\n", cc);
 	wrtn += printf("  en:     %u # enable\n", nvme_reg_cc_get_en(cc));
-	wrtn += printf("  cqr:    %u # contiguous queues required\n", nvme_reg_cc_get_cqr(cc));
 	wrtn += printf("  ams:    %u # arbitration mechanism selected\n", nvme_reg_cc_get_ams(cc));
 	wrtn += printf("  shn:    %u # shutdown notification\n", nvme_reg_cc_get_shn(cc));
-	wrtn += printf("  iosqes: %u # I/O submission queue entry size (2^(n+2))\n",
+	wrtn += printf("  iosqes: %u # I/O submission queue entry size (2^n)\n",
 		       nvme_reg_cc_get_iosqes(cc));
-	wrtn += printf("  iocqes: %u # I/O completion queue entry size (2^(n+2))\n",
+	wrtn += printf("  iocqes: %u # I/O completion queue entry size (2^n)\n",
 		       nvme_reg_cc_get_iocqes(cc));
 	wrtn += printf("  mps:    %u # memory page size (2^(12+mps))\n", nvme_reg_cc_get_mps(cc));
 	wrtn += printf("  css:    %u # command set selected\n", nvme_reg_cc_get_css(cc));
