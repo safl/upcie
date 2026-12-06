@@ -64,6 +64,50 @@ UPCIE_STATIC_ASSERT(sizeof(struct nvme_ioqpair) == 32,
 		    "nvme_ioqpair changed size; another process reads it as it is")
 
 /**
+ * What a program that drives a queue pair needs besides the queues' memory
+ *
+ * The doorbell offsets count from NVME_REG_SQ0TDBL, so they are offsets into
+ * a range of BAR0 exported from there, as UPCIE_IPC_OP_DEVICE_REGION_EXPORT
+ * and vfio_device_bar_export_dmabuf() give it. The layout is that of xNVMe's
+ * struct xnvme_queue_desc.
+ */
+struct nvme_queue_desc {
+	uint32_t qid;      ///< The identifier of the queue pair at the controller
+	uint32_t depth;    ///< Entries in each of the two queues
+	uint32_t sqdb;     ///< Byte offset of the SQ tail doorbell from NVME_REG_SQ0TDBL
+	uint32_t cqdb;     ///< Byte offset of the CQ head doorbell from NVME_REG_SQ0TDBL
+	uint32_t phase;    ///< The phase tag of the completions of the first pass, 1
+	uint32_t _rsvd[3]; ///< Zero
+};
+
+UPCIE_STATIC_ASSERT(sizeof(struct nvme_queue_desc) == 32,
+		    "nvme_queue_desc changed size; another process reads it as it is")
+
+/**
+ * Describe the new queue pair @p qid of @p depth entries of a controller with
+ * capabilities @p cap
+ *
+ * @return 0 on success, -EOVERFLOW when a doorbell offset does not fit 32 bits
+ */
+static inline int
+nvme_queue_desc_init(struct nvme_queue_desc *desc, uint64_t cap, uint32_t qid, uint32_t depth)
+{
+	uint64_t cqdb = nvme_reg_cqhdbl(cap, qid) - NVME_REG_SQ0TDBL;
+
+	memset(desc, 0, sizeof(*desc));
+	if (cqdb > UINT32_MAX) {
+		return -EOVERFLOW;
+	}
+	desc->qid = qid;
+	desc->depth = depth;
+	desc->sqdb = nvme_reg_sqtdbl(cap, qid) - NVME_REG_SQ0TDBL;
+	desc->cqdb = cqdb;
+	desc->phase = 1;
+
+	return 0;
+}
+
+/**
  * Reaps at most a single completion and informs the controller via qp->cqdb
  *
  * @param qp A queue-pair as represented by 'struct nvme_qp'
