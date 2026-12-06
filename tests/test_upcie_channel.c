@@ -56,7 +56,7 @@
 #define OP_ERASE 3 ///< The device writes zeros; for a delegated client only
 
 struct req {
-	struct upcie_ipc_ring_req hdr;
+	struct upcie_ring_req hdr;
 	uint32_t opcode;
 	uint32_t pattern;
 	struct upcie_ipc_ring_buf buf;
@@ -73,7 +73,7 @@ struct req_long {
 };
 
 struct cpl {
-	struct upcie_ipc_ring_cpl hdr;
+	struct upcie_ring_cpl hdr;
 };
 
 UPCIE_STATIC_ASSERT(sizeof(struct req) == 64, "req")
@@ -1604,7 +1604,7 @@ test_a_held_region_is_not_unmapped(void)
 	}
 	r = req_make(1, OP_FILL, 3, b.region, 0, 4096);
 	if (upcie_ipc_channel_place(&c.chan, &r, 1) != 1 ||
-	    !WAIT_FOR(__atomic_load_n(&c.chan.sq->head, __ATOMIC_ACQUIRE) == 1)) {
+	    !WAIT_FOR(__atomic_load_n(&c.chan.sq->cons.head, __ATOMIC_ACQUIRE) == 1)) {
 		printf("# FAILED: the server did not take the request\n");
 		goto out;
 	}
@@ -1643,22 +1643,24 @@ test_credits_bound_what_is_taken(void)
 		reqs[i] = req_make(i, OP_FILL, 1, b.region, 0, 512);
 	}
 	if (upcie_ipc_channel_place(&c.chan, reqs, n) != (int)n ||
-	    !WAIT_FOR(__atomic_load_n(&c.chan.sq->head, __ATOMIC_ACQUIRE) == SERVER_CREDITS)) {
+	    !WAIT_FOR(__atomic_load_n(&c.chan.sq->cons.head, __ATOMIC_ACQUIRE) ==
+		      SERVER_CREDITS)) {
 		printf("# FAILED: the server did not take its credits' worth\n");
 		goto out;
 	}
 	usleep(50 * 1000);
-	if (__atomic_load_n(&c.chan.sq->head, __ATOMIC_ACQUIRE) != SERVER_CREDITS) {
+	if (__atomic_load_n(&c.chan.sq->cons.head, __ATOMIC_ACQUIRE) != SERVER_CREDITS) {
 		printf("# FAILED: the server took beyond its credits while the device held them\n");
 		goto out;
 	}
 	if (domain_say(DOMAIN_UNHOLD) ||
-	    !WAIT_FOR(__atomic_load_n(&c.chan.cq->tail, __ATOMIC_ACQUIRE) == SERVER_CREDITS)) {
+	    !WAIT_FOR(__atomic_load_n(&c.chan.cq->prod.tail, __ATOMIC_ACQUIRE) ==
+		      SERVER_CREDITS)) {
 		printf("# FAILED: the device did not complete what it held\n");
 		goto out;
 	}
 	usleep(50 * 1000);
-	if (__atomic_load_n(&c.chan.sq->head, __ATOMIC_ACQUIRE) != SERVER_CREDITS) {
+	if (__atomic_load_n(&c.chan.sq->cons.head, __ATOMIC_ACQUIRE) != SERVER_CREDITS) {
 		printf("# FAILED: the server took beyond its credits while completions waited\n");
 		goto out;
 	}
@@ -1667,7 +1669,7 @@ test_credits_bound_what_is_taken(void)
 		goto out;
 	}
 	t0 = ms_now();
-	if (!WAIT_FOR(__atomic_load_n(&c.chan.cq->tail, __ATOMIC_ACQUIRE) == n) ||
+	if (!WAIT_FOR(__atomic_load_n(&c.chan.cq->prod.tail, __ATOMIC_ACQUIRE) == n) ||
 	    (ms_now() - t0 > 300)) {
 		printf("# FAILED: the reap did not wake the server; %ld ms\n", ms_now() - t0);
 		goto out;
@@ -1694,8 +1696,8 @@ test_a_broken_ring_ends_the_connection(void)
 	if (client_open(&bad, 1)) {
 		return -1;
 	}
-	__atomic_store_n(&bad.chan.sq->tail, SERVER_SQ_NSLOTS + 1, __ATOMIC_RELEASE);
-	upcie_ipc_channel_wake_server(&bad.chan, UPCIE_IPC_RING_FLAG_NEED_WAKEUP);
+	__atomic_store_n(&bad.chan.sq->prod.tail, SERVER_SQ_NSLOTS + 1, __ATOMIC_RELEASE);
+	upcie_ipc_channel_wake_server(&bad.chan, &bad.chan.sq->cons.flags);
 	if (!WAIT_FOR(recv(bad.conn.sock, &byte, 1, MSG_DONTWAIT | MSG_PEEK) == 0)) {
 		printf("# FAILED: the server kept the connection\n");
 		goto out;
@@ -1766,8 +1768,8 @@ test_a_request_takes_several_slots(void)
 	memcpy(c.chan.sq_slots + (size_t)(c.chan.sq_tail & (SERVER_SQ_NSLOTS - 1)) * sizeof(struct req),
 	       &lr.r, sizeof(lr.r));
 	c.chan.sq_tail += 3;
-	__atomic_store_n(&c.chan.sq->tail, c.chan.sq_tail, __ATOMIC_SEQ_CST);
-	upcie_ipc_channel_wake_server(&c.chan, UPCIE_IPC_RING_FLAG_NEED_WAKEUP);
+	__atomic_store_n(&c.chan.sq->prod.tail, c.chan.sq_tail, __ATOMIC_SEQ_CST);
+	upcie_ipc_channel_wake_server(&c.chan, &c.chan.sq->cons.flags);
 	if (!WAIT_FOR(recv(c.conn.sock, &byte, 1, MSG_DONTWAIT | MSG_PEEK) == 0)) {
 		printf("# FAILED: the server took a request of 3 slots\n");
 		goto out;
@@ -1806,8 +1808,9 @@ test_a_client_that_does_not_reap_stalls_only_itself(void)
 			goto out;
 		}
 	}
-	if (__atomic_load_n(&idle.chan.sq->head, __ATOMIC_ACQUIRE) != SERVER_CREDITS) {
-		printf("# FAILED: the idle client's channel; head(%u)\n", idle.chan.sq->head);
+	if (__atomic_load_n(&idle.chan.sq->cons.head, __ATOMIC_ACQUIRE) != SERVER_CREDITS) {
+		printf("# FAILED: the idle client's channel; head(%" PRIu64 ")\n",
+		       idle.chan.sq->cons.head);
 		goto out;
 	}
 	ret = 0;
@@ -1899,7 +1902,7 @@ test_destroy_waits_for_the_device(void)
 	}
 	r = req_make(1, OP_FILL, 9, b.region, 0, 4096);
 	if ((upcie_ipc_channel_place(&c.chan, &r, 1) != 1) ||
-	    !WAIT_FOR(__atomic_load_n(&c.chan.sq->head, __ATOMIC_ACQUIRE) == 1) ||
+	    !WAIT_FOR(__atomic_load_n(&c.chan.sq->cons.head, __ATOMIC_ACQUIRE) == 1) ||
 	    pthread_create(&u.thread, NULL, unhold_main, &u)) {
 		goto out;
 	}
@@ -1946,7 +1949,7 @@ test_destroy_aborts_what_the_device_holds(void)
 		reqs[i] = req_make(i + 1, OP_FILL, 9, b.region, i * 4096, 4096);
 	}
 	if ((upcie_ipc_channel_place(&c.chan, reqs, 3) != 3) ||
-	    !WAIT_FOR(__atomic_load_n(&c.chan.sq->head, __ATOMIC_ACQUIRE) == 3)) {
+	    !WAIT_FOR(__atomic_load_n(&c.chan.sq->cons.head, __ATOMIC_ACQUIRE) == 3)) {
 		printf("# FAILED: the server did not take the requests\n");
 		goto out;
 	}
@@ -2007,7 +2010,7 @@ test_a_departed_client_is_unmapped_after_the_device(void)
 	}
 	r = req_make(1, OP_FILL, 1, b.region, 0, 4096);
 	if ((upcie_ipc_channel_place(&c.chan, &r, 1) != 1) ||
-	    !WAIT_FOR(__atomic_load_n(&c.chan.sq->head, __ATOMIC_ACQUIRE) == 1)) {
+	    !WAIT_FOR(__atomic_load_n(&c.chan.sq->cons.head, __ATOMIC_ACQUIRE) == 1)) {
 		domain_say(DOMAIN_UNHOLD);
 		return -1;
 	}
@@ -2736,12 +2739,12 @@ test_wake_notices_do_not_pile_up(void)
 		return -1;
 	}
 	// A client that asks to be woken and never reads its socket
-	__atomic_fetch_or(&c.chan.cq->flags, UPCIE_IPC_RING_FLAG_NEED_WAKEUP, __ATOMIC_SEQ_CST);
+	__atomic_fetch_or(&c.chan.cq->cons.flags, UPCIE_RING_FLAG_NEED_WAKEUP, __ATOMIC_SEQ_CST);
 	for (uint32_t i = 0; i < n; ++i) {
 		struct req r = req_make(i, OP_FILL, 1, b.region, 0, 64);
 
 		if ((upcie_ipc_channel_place(&c.chan, &r, 1) != 1) ||
-		    !WAIT_FOR(__atomic_load_n(&c.chan.cq->tail, __ATOMIC_ACQUIRE) !=
+		    !WAIT_FOR(__atomic_load_n(&c.chan.cq->prod.tail, __ATOMIC_ACQUIRE) !=
 			      c.chan.cq_head) ||
 		    (upcie_ipc_channel_reap(&c.chan, &cpl, 1) != 1)) {
 			printf("# FAILED: request %u\n", i);
@@ -3431,7 +3434,7 @@ test_a_late_put_outlives_the_client(void)
 	upcie_server_channel_publish(ch);
 	if ((__atomic_load_n(&held->region_state, __ATOMIC_ACQUIRE) &
 	     UPCIE_SERVER_REGION_HELD_MASK) ||
-	    (held->status.iova != 0x100000) || (ch->conn != conn) || (ch->cq->tail != 1)) {
+	    (held->status.iova != 0x100000) || (ch->conn != conn) || (ch->cq->prod.tail != 1)) {
 		printf("# FAILED: the put or the completion reached the wrong memory\n");
 		goto out;
 	}
@@ -3827,7 +3830,7 @@ out:
 
 struct wait_later {
 	struct upcie_ipc_channel *chan;
-	uint32_t count; ///< For upcie_ipc_channel_wait_for(), or 0 for upcie_ipc_channel_wait()
+	uint64_t count; ///< For upcie_ipc_channel_wait_for(), or 0 for upcie_ipc_channel_wait()
 	int err;
 	int done;
 };
@@ -3862,13 +3865,13 @@ publish_one(struct upcie_server_channel *ch, int client_fd)
 
 /**
  * A client that waits for the last of 8 requests in flight is woken once, at
- * the 8th completion, also when the tail wraps; without
- * UPCIE_IPC_RING_FLAG_WAKE_AT, at every completion
+ * the 8th completion, also past 2^32 completions; without
+ * UPCIE_RING_FLAG_WAKE_AT, at every completion
  */
 static int
 test_a_waiting_client_is_woken_once(void)
 {
-	static struct upcie_ipc_ring cq __attribute__((aligned(64)));
+	static struct upcie_ring cq __attribute__((aligned(64)));
 	struct upcie_server_channel ch = {0};
 	struct upcie_ipc_channel chan = {0};
 	struct wait_later w = {.chan = &chan};
@@ -3886,7 +3889,7 @@ test_a_waiting_client_is_woken_once(void)
 	chan.wake_fd = sv[1];
 	chan.info.cq_nslots = m;
 
-	cq.flags = UPCIE_IPC_RING_FLAG_NEED_WAKEUP;
+	cq.cons.flags = UPCIE_RING_FLAG_NEED_WAKEUP;
 	wakes = 0;
 	for (uint32_t i = 0; i < m; ++i) {
 		wakes += (uint32_t)publish_one(&ch, sv[1]);
@@ -3898,8 +3901,8 @@ test_a_waiting_client_is_woken_once(void)
 
 	ch.cq_tail = UINT32_MAX - 3;
 	ch.cq_published = ch.cq_tail;
-	cq.wake_at = ch.cq_tail + m;
-	cq.flags = UPCIE_IPC_RING_FLAG_NEED_WAKEUP | UPCIE_IPC_RING_FLAG_WAKE_AT;
+	cq.cons.wake_at = ch.cq_tail + m;
+	cq.cons.flags = UPCIE_RING_FLAG_NEED_WAKEUP | UPCIE_RING_FLAG_WAKE_AT;
 	wakes = 0;
 	at = 0;
 	for (uint32_t i = 1; i <= m; ++i) {
@@ -3913,19 +3916,20 @@ test_a_waiting_client_is_woken_once(void)
 		goto out;
 	}
 
-	cq.flags = 0;
+	cq.cons.flags = 0;
 	chan.cq_head = ch.cq_tail;
 	w.count = chan.cq_head + m;
 	if (pthread_create(&thr, NULL, wait_main, &w)) {
 		goto out;
 	}
-	for (int i = 0; (i < 1000) && !(__atomic_load_n(&cq.flags, __ATOMIC_ACQUIRE) &
-					UPCIE_IPC_RING_FLAG_WAKE_AT);
+	for (int i = 0; (i < 1000) && !(__atomic_load_n(&cq.cons.flags, __ATOMIC_ACQUIRE) &
+					UPCIE_RING_FLAG_WAKE_AT);
 	     ++i) {
 		usleep(1000);
 	}
-	if (!(cq.flags & UPCIE_IPC_RING_FLAG_WAKE_AT) || (cq.wake_at != w.count)) {
-		printf("# FAILED: wait_for asked for no threshold; wake_at(%u)\n", cq.wake_at);
+	if (!(cq.cons.flags & UPCIE_RING_FLAG_WAKE_AT) || (cq.cons.wake_at != w.count)) {
+		printf("# FAILED: wait_for asked for no threshold; wake_at(%" PRIu64 ")\n",
+		       cq.cons.wake_at);
 		ch.cq_tail += m;
 		upcie_server_channel_publish(&ch);
 		pthread_join(thr, NULL);
@@ -3944,15 +3948,16 @@ test_a_waiting_client_is_woken_once(void)
 	ch.cq_tail += 1;
 	upcie_server_channel_publish(&ch);
 	pthread_join(thr, NULL);
-	if (w.err || cq.flags) {
-		printf("# FAILED: wait_for; err(%d) flags(0x%x)\n", w.err, cq.flags);
+	if (w.err || cq.cons.flags) {
+		printf("# FAILED: wait_for; err(%d) flags(0x%x)\n", w.err, cq.cons.flags);
 		goto out;
 	}
 	chan.cq_head = ch.cq_tail;
 
 	if ((upcie_ipc_channel_wait_for(&chan, chan.cq_head - 1, 10) != 0) ||
 	    (upcie_ipc_channel_wait_for(&chan, chan.cq_head + m + 1, 10) != -EINVAL) ||
-	    (upcie_ipc_channel_wait_for(&chan, chan.cq_head + 1, 10) != -ETIMEDOUT) || cq.flags) {
+	    (upcie_ipc_channel_wait_for(&chan, chan.cq_head + 1, 10) != -ETIMEDOUT) ||
+	    cq.cons.flags) {
 		printf("# FAILED: wait_for beyond the ring, or a timeout\n");
 		goto out;
 	}

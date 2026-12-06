@@ -269,8 +269,8 @@ serve_channel_create(struct upcie_ipc_channel_info *info, int *fds, uint32_t *nf
 
 	info->sq_nslots = info->sq_nslots ? 2 * info->sq_nslots : 8;
 	info->cq_nslots = info->cq_nslots ? info->cq_nslots : 8;
-	info->sq_slot_nbytes = UPCIE_IPC_RING_SLOT_NBYTES_MIN;
-	info->cq_slot_nbytes = UPCIE_IPC_RING_SLOT_NBYTES_MIN;
+	info->sq_slot_nbytes = UPCIE_IPC_CHANNEL_SLOT_NBYTES_MIN;
+	info->cq_slot_nbytes = UPCIE_IPC_CHANNEL_SLOT_NBYTES_MIN;
 	info->sq_entry_slots_max = 1;
 	info->channel_id = 1;
 	info->flags = 0;
