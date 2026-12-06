@@ -145,8 +145,10 @@ order of xNVMe pull requests:
    I/O that an accelerator assists. The CUDA and HIP code becomes one
    library of GPU kernels per vendor, outside libxnvme, built on uPCIe's
    `cudamem_*` and `hipmem_*` helpers. In the served case a GPU client
-   still needs a way to reach the controller's doorbells, which the
-   protocol does not give yet.
+   imports the controller's doorbells as a dma-buf from
+   `UPCIE_IPC_OP_DEVICE_REGION_EXPORT`. The NVMe domain does not export
+   any range yet; it needs a `region_export` that exports the doorbells of
+   the client's own queues.
 7. `libxnvme_cplane.h` over the observer STATUS, with its signatures
    unchanged. It can land before step 5.
 8. One release later, the removal of the `nvme_cplane` listener, the

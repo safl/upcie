@@ -501,4 +501,23 @@ upcie_device_region_info(const struct upcie_device *dev, struct vfio_region_info
 	return sizeof(*info);
 }
 
+/**
+ * Export nbytes at offset of region index as a dma-buf
+ *
+ * Needs vfio-pci of Linux 6.19 or later, as vfio_device_bar_export_dmabuf().
+ *
+ * @return The dma-buf, which the caller closes, or a negative errno;
+ *         -EOPNOTSUPP for a device open through uio
+ */
+static inline int
+upcie_device_region_export(const struct upcie_device *dev, uint32_t index, uint64_t offset,
+			   uint64_t nbytes)
+{
+	if (dev->backend == UPCIE_IPC_BACKEND_UIO) {
+		return -EOPNOTSUPP;
+	}
+
+	return vfio_device_bar_export_dmabuf(dev->device_fd, index, offset, nbytes);
+}
+
 #endif /* __UPCIE_DEVICE_H */
