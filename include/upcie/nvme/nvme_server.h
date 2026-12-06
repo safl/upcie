@@ -649,6 +649,50 @@ nvme_server_status(void *arg, void *buf, size_t nbytes)
 }
 
 /**
+ * Export a range of a controller's doorbells as a dma-buf
+ *
+ * The range lies from SQ0TDBL to the end of the 4 KiB page that holds the
+ * last doorbell of the I/O queues the controller allocated, so that a range
+ * of whole pages holds every doorbell. It holds the doorbells of the admin
+ * queue and of every client's queues. The base returns EPERM to a mediated
+ * client before this is called, and a client in
+ * UPCIE_IPC_ARRANGEMENT_DELEGATED reaches all of BAR0 through
+ * UPCIE_IPC_OP_DEVICE_GET_REGION_INFO.
+ *
+ * @return 0 with *fd set; -EACCES for a range outside the doorbells; otherwise
+ *         as upcie_device_region_export()
+ */
+static inline int
+nvme_server_region_export(void *arg, struct upcie_server_conn *UPCIE_UNUSED(conn),
+			  uint32_t dev_index, uint32_t index, uint64_t offset, uint64_t nbytes,
+			  int *fd)
+{
+	struct nvme_server *ns = arg;
+	struct nvme_controller *ctrlr;
+	uint32_t qid_max;
+	uint64_t end;
+	int err;
+
+	if (dev_index >= ns->nctrlrs) {
+		return -ENODEV;
+	}
+	ctrlr = ns->ctrlrs[dev_index].ctrlr;
+	qid_max = (ctrlr->base.nsqa > ctrlr->base.ncqa) ? ctrlr->base.nsqa : ctrlr->base.ncqa;
+	end = (nvme_reg_cqhdbl(ctrlr->base.cap, qid_max) + 4 + 4095) & ~(uint64_t)4095;
+	if ((index != VFIO_PCI_BAR0_REGION_INDEX) || (offset < NVME_REG_SQ0TDBL) ||
+	    (offset > end) || (nbytes > end - offset)) {
+		return -EACCES;
+	}
+	err = upcie_device_region_export(&ctrlr->dev, index, offset, nbytes);
+	if (err < 0) {
+		return err;
+	}
+	*fd = err;
+
+	return 0;
+}
+
+/**
  * Make the NVMe domain the server's
  *
  * @param ns The domain
@@ -669,6 +713,7 @@ nvme_server_init(struct nvme_server *ns, struct upcie_server *srv, struct dmamem
 		.released = nvme_server_released,
 		.stop = nvme_server_stop,
 		.reset = nvme_server_reset,
+		.region_export = nvme_server_region_export,
 		.status = nvme_server_status,
 		.status_nbytes = sizeof(struct nvme_ipc_status),
 	};
