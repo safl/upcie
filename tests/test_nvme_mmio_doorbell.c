@@ -6,7 +6,8 @@
  * =============================
  *
  * Pure arithmetic on a CAP value, checked against offsets worked out from the
- * NVMe base specification, so no device is needed.
+ * NVMe base specification, so no device is needed. The queue descriptor's
+ * offsets are the same doorbells, counted from NVME_REG_SQ0TDBL.
  */
 #define _UPCIE_WITH_NVME
 #include <upcie/upcie.h>
@@ -46,6 +47,25 @@ main(void)
 		if (nvme_reg_cqhdbl(cap, e->qid) != e->cqhdbl) {
 			printf("FAILED: dstrd(%u) qid(%u): cqhdbl(0x%zx) != 0x%zx\n", e->dstrd,
 			       e->qid, nvme_reg_cqhdbl(cap, e->qid), e->cqhdbl);
+			return 1;
+		}
+		struct nvme_queue_desc desc;
+		int err = nvme_queue_desc_init(&desc, cap, e->qid, 64);
+		size_t sqdb = e->sqtdbl - NVME_REG_SQ0TDBL, cqdb = e->cqhdbl - NVME_REG_SQ0TDBL;
+
+		if (cqdb > UINT32_MAX) {
+			if (err != -EOVERFLOW) {
+				printf("FAILED: dstrd(%u) qid(%u): desc err(%d)\n", e->dstrd,
+				       e->qid, err);
+				return 1;
+			}
+			continue;
+		}
+		if (err || (desc.qid != e->qid) || (desc.depth != 64) || (desc.sqdb != sqdb) ||
+		    (desc.cqdb != cqdb) || (desc.phase != 1) || desc._rsvd[0] || desc._rsvd[1] ||
+		    desc._rsvd[2]) {
+			printf("FAILED: dstrd(%u) qid(%u): desc err(%d) sqdb(0x%x) cqdb(0x%x)\n",
+			       e->dstrd, e->qid, err, desc.sqdb, desc.cqdb);
 			return 1;
 		}
 	}
