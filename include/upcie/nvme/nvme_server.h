@@ -242,8 +242,8 @@ nvme_server_queue_hold(struct nvme_server *ns, struct upcie_server_conn *conn, u
 }
 
 /**
- * The queues of a QPAIR_ALLOC or QPAIR_ALLOC_AT, between
- * nvme_server_qpair_hold() and the queue pair's creation
+ * The queues of a QPAIR_ALLOC, between nvme_server_qpair_hold() and the queue
+ * pair's creation
  */
 struct nvme_server_qpair_hold {
 	uint16_t depth;
@@ -272,50 +272,44 @@ nvme_server_qpair_unhold(struct nvme_server_qpair_hold *hold)
 }
 
 /**
- * Check a QPAIR_ALLOC or QPAIR_ALLOC_AT, and hold the regions its placed
- * queues lie in
+ * Check a QPAIR_ALLOC, and hold the regions its placed queues lie in
  *
  * Called under the base's lock, as from handle(). A domain that creates queue
  * pairs on a thread of its own passes the hold to that thread, which creates
  * the queue pair at sq_iova and cq_iova and keeps the held regions with it, or
  * calls nvme_server_qpair_unhold().
  *
- * @param placed 1 for QPAIR_ALLOC_AT, 0 for QPAIR_ALLOC
- *
- * @return 0 with the regions held; -EINVAL for a short command, a depth below
- *         2, or a placed queue in another address space or off a 4 KiB page;
- *         -EOPNOTSUPP for a placed queue the controller does not reach at one
- *         address; an errno of upcie_server_region_get(); on error nothing is
- *         held
+ * @return 0 with the regions held; -EINVAL for a short command, flags not
+ *         zero, a depth below 2, a queue in the heap at an offset, or a placed
+ *         queue in another address space or off a 4 KiB page; -EOPNOTSUPP for
+ *         a placed queue the controller does not reach at one address; an
+ *         errno of upcie_server_region_get(); on error nothing is held
  */
 static inline int
 nvme_server_qpair_hold(struct nvme_server *ns, struct upcie_server_conn *conn, uint32_t dev_index,
-		       const struct upcie_ipc_hdr *msg, int placed,
-		       struct nvme_server_qpair_hold *hold)
+		       const struct upcie_ipc_hdr *msg, struct nvme_server_qpair_hold *hold)
 {
-	const struct nvme_ipc_qpair_alloc_at *at = (const void *)msg;
 	const struct nvme_ipc_qpair_alloc *q = (const void *)msg;
 	int err;
 
 	memset(hold, 0, sizeof(*hold));
-	if (msg->nbytes < (placed ? sizeof(*at) : sizeof(*q))) {
+	if ((msg->nbytes < sizeof(*q)) || q->flags || (q->depth < 2) ||
+	    ((q->sq.region == NVME_IPC_QUEUE_IN_HEAP) && q->sq.offset) ||
+	    ((q->cq.region == NVME_IPC_QUEUE_IN_HEAP) && q->cq.offset)) {
 		return -EINVAL;
 	}
-	hold->depth = placed ? at->depth : q->depth;
-	if (hold->depth < 2) {
-		return -EINVAL;
+	hold->depth = q->depth;
+	if (q->cq.region != NVME_IPC_QUEUE_IN_HEAP) {
+		err = nvme_server_queue_hold(
+			ns, conn, dev_index, q->cq.region, q->cq.offset,
+			(uint64_t)hold->depth * sizeof(struct nvme_completion),
+			UPCIE_IPC_DMA_MAP_FLAG_WRITE, &hold->cq_iova, &hold->cq_held);
+		if (err) {
+			return err;
+		}
 	}
-	if (!placed) {
-		return 0;
-	}
-	err = nvme_server_queue_hold(ns, conn, dev_index, at->region, at->cq_offset,
-				     (uint64_t)hold->depth * sizeof(struct nvme_completion),
-				     UPCIE_IPC_DMA_MAP_FLAG_WRITE, &hold->cq_iova, &hold->cq_held);
-	if (err) {
-		return err;
-	}
-	if (at->sq_offset != NVME_IPC_QUEUE_IN_HEAP) {
-		err = nvme_server_queue_hold(ns, conn, dev_index, at->region, at->sq_offset,
+	if (q->sq.region != NVME_IPC_QUEUE_IN_HEAP) {
+		err = nvme_server_queue_hold(ns, conn, dev_index, q->sq.region, q->sq.offset,
 					     (uint64_t)hold->depth * sizeof(struct nvme_command),
 					     UPCIE_IPC_DMA_MAP_FLAG_READ, &hold->sq_iova,
 					     &hold->sq_held);
@@ -340,9 +334,8 @@ nvme_server_qpair_hold(struct nvme_server *ns, struct upcie_server_conn *conn, u
 static inline int
 nvme_server_qpair_create(struct nvme_server *ns, struct upcie_server_conn *conn,
 			 struct nvme_server_ctrlr *c, struct nvme_server_qpair_hold *hold,
-			 struct upcie_ipc_hdr *msg, int placed)
+			 struct upcie_ipc_hdr *msg)
 {
-	struct nvme_ipc_qpair_alloc_at *at = (void *)msg;
 	struct nvme_ipc_qpair_alloc *q = (void *)msg;
 	struct nvme_server_qpair *e;
 	struct nvme_qpair qp;
@@ -370,10 +363,6 @@ nvme_server_qpair_create(struct nvme_server *ns, struct upcie_server_conn *conn,
 	e->cq_held = hold->cq_held;
 	hold->sq_held = NULL;
 	hold->cq_held = NULL;
-	if (placed) {
-		nvme_server_qpair_reply(&at->qpair, e);
-		return sizeof(*at);
-	}
 	nvme_server_qpair_reply(&q->qpair, e);
 
 	return sizeof(*q);
@@ -382,16 +371,16 @@ nvme_server_qpair_create(struct nvme_server *ns, struct upcie_server_conn *conn,
 static inline int
 nvme_server_op_qpair_alloc(struct nvme_server *ns, struct upcie_server_conn *conn,
 			   uint32_t dev_index, struct nvme_server_ctrlr *c,
-			   struct upcie_ipc_hdr *msg, int placed)
+			   struct upcie_ipc_hdr *msg)
 {
 	struct nvme_server_qpair_hold hold;
 	int n;
 
-	n = nvme_server_qpair_hold(ns, conn, dev_index, msg, placed, &hold);
+	n = nvme_server_qpair_hold(ns, conn, dev_index, msg, &hold);
 	if (n) {
 		return n;
 	}
-	n = nvme_server_qpair_create(ns, conn, c, &hold, msg, placed);
+	n = nvme_server_qpair_create(ns, conn, c, &hold, msg);
 	if (n < 0) {
 		nvme_server_qpair_unhold(&hold);
 	}
@@ -462,9 +451,7 @@ nvme_server_handle(void *arg, struct upcie_server_conn *conn, struct upcie_ipc_h
 	case NVME_IPC_OP_ADMIN_CMD:
 		return nvme_server_op_admin_cmd(ns, msg->dev_index, c, msg);
 	case NVME_IPC_OP_QPAIR_ALLOC:
-		return nvme_server_op_qpair_alloc(ns, conn, msg->dev_index, c, msg, 0);
-	case NVME_IPC_OP_QPAIR_ALLOC_AT:
-		return nvme_server_op_qpair_alloc(ns, conn, msg->dev_index, c, msg, 1);
+		return nvme_server_op_qpair_alloc(ns, conn, msg->dev_index, c, msg);
 	case NVME_IPC_OP_QPAIR_FREE:
 		return nvme_server_op_qpair_free(ns, conn, c, msg);
 	default:

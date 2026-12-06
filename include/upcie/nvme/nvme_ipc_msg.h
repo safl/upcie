@@ -58,11 +58,9 @@ enum nvme_ipc_op {
 	NVME_IPC_OP_CTRLR = 1,
 	/** An admin command, submitted on the client's behalf */
 	NVME_IPC_OP_ADMIN_CMD = 2,
-	/** An I/O queue pair in the heap */
+	/** An I/O queue pair, each queue in the heap or in memory the client mapped */
 	NVME_IPC_OP_QPAIR_ALLOC = 3,
-	/** An I/O queue pair placed in memory the client mapped */
-	NVME_IPC_OP_QPAIR_ALLOC_AT = 4,
-	/** An I/O queue pair handed back */
+	/** An I/O queue pair handed back; 4 is not used */
 	NVME_IPC_OP_QPAIR_FREE = 5,
 	/** Notice: the controller was reset, and the client's I/O queue pairs are gone */
 	NVME_IPC_OP_CTRLR_RESET = 6,
@@ -119,65 +117,62 @@ UPCIE_STATIC_ASSERT(sizeof(struct nvme_ipc_admin_cmd) == 120, "nvme_ipc_admin_cm
 UPCIE_STATIC_ASSERT(offsetof(struct nvme_ipc_admin_cmd, cmd) == 40, "nvme_ipc_admin_cmd.cmd")
 UPCIE_STATIC_ASSERT(offsetof(struct nvme_ipc_admin_cmd, cpl) == 104, "nvme_ipc_admin_cmd.cpl")
 
+/** In a queue's region: the server places the queue in the heap */
+#define NVME_IPC_QUEUE_IN_HEAP 0
+
 /**
- * NVME_IPC_OP_QPAIR_ALLOC: an I/O queue pair in the heap
+ * Where a queue of NVME_IPC_OP_QPAIR_ALLOC goes
+ */
+struct nvme_ipc_queue_place {
+	/**
+	 * The region, as UPCIE_IPC_OP_DMA_MAP or UPCIE_IPC_OP_HEAP_ALLOC named
+	 * it, or NVME_IPC_QUEUE_IN_HEAP, which no region handle is
+	 */
+	uint64_t region;
+	/** The queue's offset in the region, on a 4 KiB page; zero in the heap */
+	uint64_t offset;
+};
+
+UPCIE_STATIC_ASSERT(sizeof(struct nvme_ipc_queue_place) == 16, "nvme_ipc_queue_place")
+UPCIE_STATIC_ASSERT(offsetof(struct nvme_ipc_queue_place, offset) == 8, "nvme_ipc_queue_place.offset")
+
+/**
+ * NVME_IPC_OP_QPAIR_ALLOC: an I/O queue pair
+ *
+ * Each queue goes in the heap, or in a region of the client's, at an offset:
+ * memory it mapped with UPCIE_IPC_OP_DMA_MAP, as a memfd or the dma-buf of a
+ * GPU, or memory it took with UPCIE_IPC_OP_HEAP_ALLOC. A mapping the client
+ * reported has no handle, so a client maps memory for its queues with
+ * UPCIE_IPC_OP_DMA_MAP. A GPU that submits I/O itself needs both queues in
+ * memory it reads and writes, and a host doing P2P into device memory wants
+ * only the CQ there, beside the data. The server holds the regions until the
+ * queues are deleted. The reply gives the queues and the PRP scratch as heap
+ * offsets; a heap queue standing in for a placed one is never used by the
+ * controller.
  */
 struct nvme_ipc_qpair_alloc {
 	/** The header */
 	struct nvme_ipc_hdr hdr;
 	/** Reply: the queue pair, its queues and PRP scratch as heap offsets */
 	struct nvme_ioqpair qpair;
+	/** Command: where the SQ goes */
+	struct nvme_ipc_queue_place sq;
+	/** Command: where the CQ goes */
+	struct nvme_ipc_queue_place cq;
 	/** Command: entries wanted */
 	uint16_t depth;
 	/** Reserved, zero */
-	uint16_t _rsvd[3];
+	uint16_t _rsvd;
+	/** Command: none defined; zero */
+	uint32_t flags;
 };
 
-UPCIE_STATIC_ASSERT(sizeof(struct nvme_ipc_qpair_alloc) == 80, "nvme_ipc_qpair_alloc")
+UPCIE_STATIC_ASSERT(sizeof(struct nvme_ipc_qpair_alloc) == 112, "nvme_ipc_qpair_alloc")
 UPCIE_STATIC_ASSERT(offsetof(struct nvme_ipc_qpair_alloc, qpair) == 40, "nvme_ipc_qpair_alloc.qpair")
-UPCIE_STATIC_ASSERT(offsetof(struct nvme_ipc_qpair_alloc, depth) == 72, "nvme_ipc_qpair_alloc.depth")
-
-/** In sq_offset or cq_offset: the queue goes in the heap */
-#define NVME_IPC_QUEUE_IN_HEAP 0xFFFFFFFFFFFFFFFFULL
-
-/**
- * NVME_IPC_OP_QPAIR_ALLOC_AT: an I/O queue pair placed in memory the client
- * mapped
- *
- * The memory is named by its region handle, as the reply to
- * UPCIE_IPC_OP_DMA_MAP or UPCIE_IPC_OP_HEAP_ALLOC gave it, and the queues by
- * their offsets in it. The server holds the region until the queues are
- * deleted. A mapping the client reported has no handle, so a client maps
- * memory for its queues with UPCIE_IPC_OP_DMA_MAP. The CQ goes there, and the SQ
- * there or in the heap: a GPU issuing I/O needs both where it reads and
- * writes the entries, and a host doing P2P into device memory wants only the
- * CQ there, beside the data. The reply names the queues as
- * NVME_IPC_OP_QPAIR_ALLOC does; a heap queue standing in for a placed one is
- * never used by the controller.
- */
-struct nvme_ipc_qpair_alloc_at {
-	/** The header */
-	struct nvme_ipc_hdr hdr;
-	/** Reply: the queue pair, as for NVME_IPC_OP_QPAIR_ALLOC */
-	struct nvme_ioqpair qpair;
-	/** Command: the region the queues are placed in */
-	uint64_t region;
-	/** Command: the SQ in the mapping, or NVME_IPC_QUEUE_IN_HEAP */
-	uint64_t sq_offset;
-	/** Command: the CQ in the mapping */
-	uint64_t cq_offset;
-	/** Command: entries wanted */
-	uint16_t depth;
-	/** Reserved, zero */
-	uint16_t _rsvd[3];
-};
-
-UPCIE_STATIC_ASSERT(sizeof(struct nvme_ipc_qpair_alloc_at) == 104, "nvme_ipc_qpair_alloc_at")
-UPCIE_STATIC_ASSERT(offsetof(struct nvme_ipc_qpair_alloc_at, qpair) == 40, "nvme_ipc_qpair_alloc_at.qpair")
-UPCIE_STATIC_ASSERT(offsetof(struct nvme_ipc_qpair_alloc_at, region) == 72, "nvme_ipc_qpair_alloc_at.region")
-UPCIE_STATIC_ASSERT(offsetof(struct nvme_ipc_qpair_alloc_at, sq_offset) == 80, "nvme_ipc_qpair_alloc_at.sq_offset")
-UPCIE_STATIC_ASSERT(offsetof(struct nvme_ipc_qpair_alloc_at, cq_offset) == 88, "nvme_ipc_qpair_alloc_at.cq_offset")
-UPCIE_STATIC_ASSERT(offsetof(struct nvme_ipc_qpair_alloc_at, depth) == 96, "nvme_ipc_qpair_alloc_at.depth")
+UPCIE_STATIC_ASSERT(offsetof(struct nvme_ipc_qpair_alloc, sq) == 72, "nvme_ipc_qpair_alloc.sq")
+UPCIE_STATIC_ASSERT(offsetof(struct nvme_ipc_qpair_alloc, cq) == 88, "nvme_ipc_qpair_alloc.cq")
+UPCIE_STATIC_ASSERT(offsetof(struct nvme_ipc_qpair_alloc, depth) == 104, "nvme_ipc_qpair_alloc.depth")
+UPCIE_STATIC_ASSERT(offsetof(struct nvme_ipc_qpair_alloc, flags) == 108, "nvme_ipc_qpair_alloc.flags")
 
 /**
  * NVME_IPC_OP_QPAIR_FREE: an I/O queue pair handed back
