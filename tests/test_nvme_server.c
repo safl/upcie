@@ -508,6 +508,68 @@ out:
 	return ret;
 }
 
+/**
+ * The domain exports BAR0 from SQ0TDBL to the end of the page that holds the
+ * last doorbell, and nothing else; the fixture's controller, open through
+ * uio, then fails the export with EOPNOTSUPP
+ */
+static int
+test_the_doorbells_are_exported(void)
+{
+	struct fixture f;
+	struct upcie_ipc_region_export ex;
+	struct {
+		uint32_t index;
+		uint64_t offset;
+		uint64_t nbytes;
+		uint32_t dstrd;
+		int expected;
+	} cases[] = {
+		{VFIO_PCI_BAR0_REGION_INDEX, 0x1000, 0x1000, 0, -EOPNOTSUPP},
+		{VFIO_PCI_BAR0_REGION_INDEX, 0x1000, 0x2000, 0, -EACCES},
+		{VFIO_PCI_BAR0_REGION_INDEX, 0x0, 0x1000, 0, -EACCES},
+		{VFIO_PCI_BAR0_REGION_INDEX, 0x2000, 0x1000, 0, -EACCES},
+		{VFIO_PCI_BAR1_REGION_INDEX, 0x1000, 0x1000, 0, -EACCES},
+		// A stride of 2^(2+8) bytes puts the CQ 8 doorbell at 0x5400
+		{VFIO_PCI_BAR0_REGION_INDEX, 0x1000, 0x5000, 8, -EOPNOTSUPP},
+		{VFIO_PCI_BAR0_REGION_INDEX, 0x1000, 0x6000, 8, -EACCES},
+	};
+	int ret = -1;
+
+	if (fixture_init(&f)) {
+		return -1;
+	}
+	if (f.srv.domain.region_export != nvme_server_region_export) {
+		printf("# FAILED: the domain sets no region_export\n");
+		goto out;
+	}
+	f.a->fds_max = UPCIE_IPC_FDS_MAX;
+	for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+		int reply_fds[UPCIE_IPC_FDS_MAX];
+		uint32_t reply_nfds = 0;
+		int n;
+
+		memset(&ex, 0, sizeof(ex));
+		ex.hdr.op = UPCIE_IPC_OP_DEVICE_REGION_EXPORT;
+		ex.hdr.nbytes = sizeof(ex);
+		ex.hdr.flags = UPCIE_IPC_HDR_TYPE_COMMAND;
+		ex.index = cases[i].index;
+		ex.offset = cases[i].offset;
+		ex.nbytes = cases[i].nbytes;
+		f.ctrlr.base.cap = (uint64_t)cases[i].dstrd << 32;
+		n = upcie_server_dispatch(&f.srv, f.a, &ex.hdr, NULL, 0, reply_fds, &reply_nfds);
+		if ((n != cases[i].expected) || reply_nfds) {
+			printf("# FAILED: case %zu; n(%d) expected(%d)\n", i, n,
+			       cases[i].expected);
+			goto out;
+		}
+	}
+	ret = 0;
+out:
+	fixture_term(&f);
+	return ret;
+}
+
 int
 main(void)
 {
@@ -520,6 +582,7 @@ main(void)
 		{"a_controller_is_its_device", test_a_controller_is_its_device},
 		{"a_placed_queue_starts_on_a_page", test_a_placed_queue_starts_on_a_page},
 		{"a_hold_is_checked_and_let_go", test_a_hold_is_checked_and_let_go},
+		{"the_doorbells_are_exported", test_the_doorbells_are_exported},
 	};
 	int failed = 0;
 

@@ -14,6 +14,11 @@
  * commands, and creating and deleting I/O queues. A client keeps the data
  * plane: it submits I/O on its own queues and rings its own doorbells.
  *
+ * UPCIE_IPC_OP_DEVICE_REGION_EXPORT gives a dma-buf of the controller's
+ * doorbells in BAR0, from SQ0TDBL to the end of the 4 KiB page that holds the
+ * last doorbell of the I/O queues the controller allocated, as a GPU imports
+ * them to submit I/O itself.
+ *
  * A client in UPCIE_IPC_ARRANGEMENT_MEDIATED gets EPERM for every command of
  * the domain except NVME_IPC_OP_CTRLR. An admin command and an I/O queue
  * carry addresses that the controller accesses by DMA without validation by
