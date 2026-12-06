@@ -360,6 +360,9 @@ struct upcie_server_map {
 	uint32_t region_access; ///< Its UPCIE_IPC_DMA_MAP_FLAG_READ and UPCIE_IPC_DMA_MAP_FLAG_WRITE
 	uint32_t dev_index;     ///< A mapping: the device its command named
 	uint64_t cookie;        ///< A mapping made by dma_map: what dma_map set, for dma_unmap
+	/** A heap allocation in a heap without an IOMMU: the heap's dmamem, whose table the
+	 * server holds in memory no client maps */
+	struct dmamem *lut;
 };
 
 /**
@@ -1201,8 +1204,9 @@ upcie_server_region_set(struct upcie_server_conn *conn, struct upcie_server_map 
  *               UPCIE_IPC_DMA_MAP_FLAG_READ when it reads it, or both
  * @param iova Set to the range's address in the address space, when the
  *             mapping is contiguous there; when (*held)->desc_offset is not
- *             UPCIE_IPC_DMA_MAP_NO_DESC, or a heap allocation lies in a heap
- *             without an IOMMU, the domain translates the range itself
+ *             UPCIE_IPC_DMA_MAP_NO_DESC, the domain translates the range
+ *             itself. A heap allocation in a heap without an IOMMU is
+ *             translated from the server's own table of the heap's addresses
  * @param held Set to the region held, for upcie_server_region_put(); for a
  *             mapping, (*held)->dev_index names the device it was made for,
  *             which a domain whose devices do not share the address space
@@ -1211,7 +1215,9 @@ upcie_server_region_set(struct upcie_server_conn *conn, struct upcie_server_map 
  * @return 0 on success, with the region held; -ESTALE when the handle names no
  *         current mapping of the client, -EFAULT when the range is empty,
  *         lies outside the mapping or wraps around, -EACCES when the mapping
- *         does not allow the access; on error nothing is held
+ *         does not allow the access, -EOPNOTSUPP when the range lies in a
+ *         heap without an IOMMU and the device does not reach it at one
+ *         address; on error nothing is held
  */
 static inline int
 upcie_server_region_get(struct upcie_server_conn *conn, const struct upcie_ipc_ring_buf *buf,
@@ -1245,6 +1251,24 @@ upcie_server_region_get(struct upcie_server_conn *conn, const struct upcie_ipc_r
 		return -EACCES;
 	}
 	*iova = map->status.iova + buf->offset;
+	if (map->lut) {
+		uint64_t first = map->heap_offset + buf->offset, last = first + buf->nbytes - 1;
+		uint64_t base = (uintptr_t)map->lut->base_va,
+			 gran_mask = map->lut->registry.gran_mask;
+
+		// The table resolves per granule of the heap's virtual addresses
+		*iova = dmamem_offset_to_iova(map->lut, first);
+		for (uint64_t at = (((base + first) | gran_mask) + 1) - base;
+		     *iova && (at <= last); at += gran_mask + 1) {
+			if (dmamem_offset_to_iova(map->lut, at) != *iova + (at - first)) {
+				*iova = 0;
+			}
+		}
+		if (!*iova) {
+			__atomic_fetch_sub(&map->region_state, 1, __ATOMIC_RELEASE);
+			return -EOPNOTSUPP;
+		}
+	}
 	*held = map;
 
 	return 0;
@@ -2740,6 +2764,9 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 				return -ENOSPC;
 			}
 			map->heap_offset = offset;
+			if (srv->heap->dmem->translator == DMAMEM_XLATE_LUT) {
+				map->lut = srv->heap->dmem;
+			}
 			alloc->offset = offset;
 			alloc->region = upcie_server_region_set(
 				conn, map, UPCIE_IPC_DMA_MAP_FLAG_READ | UPCIE_IPC_DMA_MAP_FLAG_WRITE);
