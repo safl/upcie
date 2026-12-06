@@ -35,6 +35,7 @@ test_sources = files(
   'test_nvme_cplane_msg.c',
   'test_upcie_ipc.c',
   'test_upcie_ring.c',
+  'test_upcie_ring_alone.c',
   'test_upcie_ipc_mem.c',
   'test_upcie_server_nvme.c',
   'test_dmamem_iommu_map_pa_unwind.c',
@@ -58,6 +59,7 @@ hwfree_tests = [
   'test_nvme_cplane_msg',
   'test_upcie_ipc',
   'test_upcie_ring',
+  'test_upcie_ring_alone',
   'test_upcie_ipc_mem',
   'test_dmamem_iommu_map_pa_unwind',
   'test_nvme_fatal',
@@ -113,6 +115,22 @@ if zig.found()
       meson.current_source_dir() / 'test_musl_headers.c',
     ],
   )
+endif
+
+# upcie_ring.h as OpenCL C, as a GPU kernel includes it
+clang = find_program('clang', required: false)
+if clang.found()
+  foreach std : ['CL1.2', 'CL3.0']
+    test(
+      'test_upcie_ring_opencl_' + std.replace('.', ''),
+      clang,
+      args: [
+        '-x', 'cl', '-cl-std=' + std, '-fsyntax-only', '-Werror',
+        '-I', meson.project_source_root() / 'include',
+        meson.current_source_dir() / 'test_upcie_ring.cl',
+      ],
+    )
+  endforeach
 endif
 
 # Tests depending on linking with CUDA
