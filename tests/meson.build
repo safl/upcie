@@ -115,6 +115,22 @@ if zig.found()
   )
 endif
 
+# upcie_ring.h as OpenCL C, as a GPU kernel includes it
+clang = find_program('clang', required: false)
+if clang.found()
+  foreach std : ['CL1.2', 'CL3.0']
+    test(
+      'test_upcie_ring_opencl_' + std.replace('.', ''),
+      clang,
+      args: [
+        '-x', 'cl', '-cl-std=' + std, '-fsyntax-only', '-Werror',
+        '-I', meson.project_source_root() / 'include',
+        meson.current_source_dir() / 'test_upcie_ring.cl',
+      ],
+    )
+  endforeach
+endif
+
 # Tests depending on linking with CUDA
 cutest_sources = files(
   'test_cudamem_heap.c',
