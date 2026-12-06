@@ -513,6 +513,19 @@ serve(int sock, enum serve_mode mode)
 				upcie_server_reply_init(msg, &req, sizeof(*msg));
 				break;
 
+			// An export at offset 0 comes with two descriptors, any other with none
+			case UPCIE_IPC_OP_DEVICE_REGION_EXPORT:
+				upcie_ipc_fds_close(fds, &nfds);
+				if (!((struct upcie_ipc_region_export *)buf)->offset) {
+					fds[0] = open("/dev/null", O_RDONLY);
+					fds[1] = open("/dev/null", O_RDONLY);
+					nfds = 2;
+				}
+				upcie_server_reply_init(msg, &req,
+							sizeof(struct upcie_ipc_region_export));
+				reply_nfds = nfds;
+				break;
+
 			default:
 				upcie_server_reply_error(msg, &req, -ENOSYS);
 				break;
@@ -1218,6 +1231,38 @@ test_device_info_and_unknown_device(void)
 }
 
 /**
+ * An export answered with other than one descriptor is malformed, and the
+ * descriptors that came are closed
+ */
+static int
+test_an_export_takes_one_descriptor(void)
+{
+	struct upcie_ipc_conn conn = {0};
+	struct session s;
+	int err, fd = 0;
+
+	if (session_open(&s, &conn, SERVE_CURRENT)) {
+		return -1;
+	}
+	for (uint64_t offset = 0; offset < 2; ++offset) {
+		int before = nfds_open();
+
+		err = upcie_ipc_conn_region_export(&conn, 0, VFIO_PCI_BAR0_REGION_INDEX, offset,
+						   4096, &fd);
+		if ((err != -EPROTO) || (fd != -1)) {
+			printf("# FAILED: offset(%" PRIu64 "); err(%d) fd(%d)\n", offset, err, fd);
+			return -1;
+		}
+		if (nfds_open() != before) {
+			printf("# FAILED: offset(%" PRIu64 "); descriptors left open\n", offset);
+			return -1;
+		}
+	}
+
+	return session_end(&s);
+}
+
+/**
  * Region information that does not fit says how much room it needs; asked
  * again with that room, it carries the sparse mmap capability and the BAR's
  * descriptor
@@ -1696,6 +1741,7 @@ main(void)
 		{"notice_arrives_before_the_reply", test_notice_arrives_before_the_reply},
 		{"observer_reads_and_changes_nothing", test_observer_reads_and_changes_nothing},
 		{"device_info_and_unknown_device", test_device_info_and_unknown_device},
+		{"an_export_takes_one_descriptor", test_an_export_takes_one_descriptor},
 		{"region_info_grows_to_argsz", test_region_info_grows_to_argsz},
 		{"dma_map_overlap_and_unmap_by_region", test_dma_map_overlap_and_unmap_by_region},
 		{"status_of_another_version", test_status_of_another_version},

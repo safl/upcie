@@ -535,6 +535,17 @@ struct upcie_server_domain {
 			   size_t info_nbytes, int *fd);
 
 	/**
+	 * Export nbytes at offset of region index of a device as a dma-buf, for
+	 * UPCIE_IPC_OP_DEVICE_REGION_EXPORT; return 0 with *fd set to the
+	 * dma-buf, which the base closes once the reply is sent, or a negative
+	 * errno, -EACCES for a range the domain does not export to the client.
+	 * upcie_device_region_export() exports from a device of
+	 * upcie_server_dev_add(). When NULL, the base answers EOPNOTSUPP
+	 */
+	int (*region_export)(void *arg, struct upcie_server_conn *conn, uint32_t dev_index,
+			     uint32_t index, uint64_t offset, uint64_t nbytes, int *fd);
+
+	/**
 	 * Reset a device; 0 or a negative errno. When NULL, the base resets a
 	 * device of upcie_server_dev_add() with upcie_device_reset()
 	 */
@@ -2544,7 +2555,7 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 	if ((cmd.op == UPCIE_IPC_OP_DEVICE_GET_INFO) || (cmd.op == UPCIE_IPC_OP_DEVICE_RESET) ||
 	    (cmd.op == UPCIE_IPC_OP_DEVICE_GET_REGION_INFO) || (cmd.op == UPCIE_IPC_OP_ATTACH) ||
 	    (cmd.op == UPCIE_IPC_OP_CHANNEL_CREATE) || (cmd.op == UPCIE_IPC_OP_DMA_MAP) ||
-	    (cmd.op == UPCIE_IPC_OP_MAP_REPORT)) {
+	    (cmd.op == UPCIE_IPC_OP_MAP_REPORT) || (cmd.op == UPCIE_IPC_OP_DEVICE_REGION_EXPORT)) {
 		if (cmd.dev_index >= srv->ndevs) {
 			return -ENODEV;
 		}
@@ -2563,7 +2574,8 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 		}
 		// A mediated client reaches the device only through the server
 		if (conn->mediated && ((cmd.op == UPCIE_IPC_OP_DEVICE_RESET) ||
-				       (cmd.op == UPCIE_IPC_OP_DEVICE_GET_REGION_INFO))) {
+				       (cmd.op == UPCIE_IPC_OP_DEVICE_GET_REGION_INFO) ||
+				       (cmd.op == UPCIE_IPC_OP_DEVICE_REGION_EXPORT))) {
 			return -EPERM;
 		}
 	}
@@ -2609,6 +2621,31 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 			reply_fds[(*reply_nfds)++] = fd;
 		}
 		return (int)sizeof(*msg) + n;
+	}
+
+	case UPCIE_IPC_OP_DEVICE_REGION_EXPORT: {
+		struct upcie_ipc_region_export *ex = (void *)msg;
+		int fd = -1, err;
+
+		if (!srv->domain.region_export) {
+			return -EOPNOTSUPP;
+		}
+		if (ex->flags || !ex->nbytes || (ex->offset + ex->nbytes < ex->offset)) {
+			return -EINVAL;
+		}
+		if (conn->fds_max < 1) {
+			return -EMSGSIZE;
+		}
+		err = srv->domain.region_export(srv->domain.arg, conn, cmd.dev_index, ex->index,
+						ex->offset, ex->nbytes, &fd);
+		if (err) {
+			return (err < 0) ? err : -EIO;
+		}
+		if (fd < 0) {
+			return -EIO;
+		}
+		reply_fds[(*reply_nfds)++] = fd;
+		return sizeof(*ex);
 	}
 
 	case UPCIE_IPC_OP_DEVICE_RESET:
@@ -3024,7 +3061,7 @@ upcie_server_step_locked(struct upcie_server *srv, int fd, short revents)
 	int fds[UPCIE_IPC_RECV_FDS_MAX], reply_fds[UPCIE_IPC_FDS_MAX];
 	uint32_t nfds = 0, reply_nfds = 0;
 	struct upcie_ipc_hdr cmd;
-	int n, err, close_after = 0;
+	int n, err, close_after = 0, exported = -1;
 
 	if (fd == srv->sock) {
 		int sock;
@@ -3147,6 +3184,9 @@ upcie_server_step_locked(struct upcie_server *srv, int fd, short revents)
 		n = -EINVAL;
 	} else {
 		n = upcie_server_dispatch(srv, conn, msg, fds, nfds, reply_fds, &reply_nfds);
+		if ((cmd.op == UPCIE_IPC_OP_DEVICE_REGION_EXPORT) && reply_nfds) {
+			exported = reply_fds[0];
+		}
 		if ((n >= 0) && (reply_nfds > conn->fds_max)) {
 			n = -EMSGSIZE;
 		}
@@ -3189,6 +3229,9 @@ send:
 			close(ch->wake_peer);
 			ch->wake_peer = -1;
 		}
+	}
+	if (exported >= 0) {
+		close(exported);
 	}
 	if (err || close_after) {
 		upcie_server_release(srv, conn);

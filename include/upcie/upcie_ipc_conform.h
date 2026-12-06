@@ -690,8 +690,8 @@ out:
 }
 
 /**
- * Before ATTACH, HEAP_ALLOC fails with EPERM, and region information with EPERM, or ENODEV from a
- * server without device 0
+ * Before ATTACH, HEAP_ALLOC fails with EPERM, and region information and a region's export with
+ * EPERM, or ENODEV from a server without device 0
  */
 static inline int
 upcie_ipc_conform_unattached(struct upcie_ipc_conform *cf)
@@ -700,6 +700,7 @@ upcie_ipc_conform_unattached(struct upcie_ipc_conform *cf)
 	const uint32_t perm = EPERM, perm_or_nodev[] = {EPERM, ENODEV};
 	struct upcie_ipc_hdr *reply = (void *)buf;
 	struct upcie_ipc_heap_alloc alloc;
+	struct upcie_ipc_region_export ex;
 	struct upcie_ipc_region_info ri;
 	int sock, n, ret = -1;
 
@@ -717,6 +718,12 @@ upcie_ipc_conform_unattached(struct upcie_ipc_conform *cf)
 	ri.info.argsz = sizeof(ri.info);
 	n = upcie_ipc_conform_request(cf, sock, &ri.hdr, buf, sizeof(buf));
 	if (upcie_ipc_conform_failed_with(cf, &ri.hdr, reply, n, perm_or_nodev, 2)) {
+		goto out;
+	}
+	upcie_ipc_conform_cmd(&ex.hdr, UPCIE_IPC_OP_DEVICE_REGION_EXPORT, 22, sizeof(ex));
+	ex.nbytes = 4096;
+	n = upcie_ipc_conform_request(cf, sock, &ex.hdr, buf, sizeof(buf));
+	if (upcie_ipc_conform_failed_with(cf, &ex.hdr, reply, n, perm_or_nodev, 2)) {
 		goto out;
 	}
 	ret = 0;
