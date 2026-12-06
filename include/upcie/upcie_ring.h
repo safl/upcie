@@ -56,8 +56,8 @@
  * both of those pairs of accesses are sequentially consistent. How a party is
  * woken, a socket or a device's interrupt, is the ring's setup's.
  *
- * The header compiles as OpenCL C too, for a kernel to include on its own,
- * without the inline helpers.
+ * The header compiles on its own, without upcie/upcie.h, as C, C++ and
+ * OpenCL C; as OpenCL C without the inline helpers.
  *
  * @file upcie_ring.h
  */
@@ -76,6 +76,19 @@ typedef uchar uint8_t;
 #endif
 #ifndef offsetof
 #define offsetof(type, member) __builtin_offsetof(type, member)
+#endif
+#else
+#include <stddef.h>
+#include <stdint.h>
+#ifndef UPCIE_STATIC_ASSERT
+// As upcie/debug.h defines it, so that either may come first
+#if defined(__cplusplus)
+#define UPCIE_STATIC_ASSERT(cond, msg) static_assert(cond, msg);
+#elif defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
+#define UPCIE_STATIC_ASSERT(cond, msg) _Static_assert(cond, msg);
+#else
+#define UPCIE_STATIC_ASSERT(cond, msg)
+#endif
 #endif
 #endif
 
