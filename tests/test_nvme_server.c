@@ -108,6 +108,7 @@ test_commands_are_checked(void)
 		struct nvme_ipc_ctrlr ctrlr;
 		struct nvme_ipc_admin_cmd admin;
 		struct nvme_ipc_qpair_alloc alloc;
+		struct nvme_ipc_qpair_alloc_at alloc_at;
 		struct nvme_ipc_qpair_free free;
 		uint8_t buf[256];
 	} m;
@@ -155,6 +156,10 @@ test_commands_are_checked(void)
 		{"mediated admin", f.a, NVME_IPC_OP_ADMIN_CMD, sizeof(m.admin), 0, 0x06, 0, 0, 1,
 		 -EPERM},
 		{"mediated qpair", f.a, NVME_IPC_OP_QPAIR_ALLOC, sizeof(m.alloc), 0, 0, 64, 0, 1,
+		 -EPERM},
+		{"mediated qpair at", f.a, NVME_IPC_OP_QPAIR_ALLOC_AT, sizeof(m.alloc_at), 0, 0,
+		 64, 0, 1, -EPERM},
+		{"mediated free", f.a, NVME_IPC_OP_QPAIR_FREE, sizeof(m.free), 0, 0, 0, 1, 1,
 		 -EPERM},
 		{"depth 1", f.a, NVME_IPC_OP_QPAIR_ALLOC, sizeof(m.alloc), 0, 0, 1, 0, 0, -EINVAL},
 		{"short alloc", f.a, NVME_IPC_OP_QPAIR_ALLOC, sizeof(m.hdr), 0, 0, 64, 0, 0,
