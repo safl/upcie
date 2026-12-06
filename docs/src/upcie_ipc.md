@@ -641,8 +641,8 @@ Its own statuses:
 * `EPERM`: the client asks for `UPCIE_IPC_ARRANGEMENT_DELEGATED` and the server
   gives it `UPCIE_IPC_ARRANGEMENT_MEDIATED`.
 * `EOPNOTSUPP`: the client asks for `UPCIE_IPC_ARRANGEMENT_MEDIATED` and the
-  server does not give that arrangement, as a server without a limit on what
-  a client pins does not.
+  server cannot give that arrangement: it does not limit the bytes a client
+  pins, or it cannot confine the client to its own memory.
 
 An `UPCIE_IPC_OP_ATTACH` of a device the client is attached to answers as
 the first one did, and changes nothing. The server's domain MAY refuse the
@@ -1130,7 +1130,8 @@ The reply to `UPCIE_IPC_OP_ATTACH` says in `arrangement` how the client uses
 the device. The server chooses it per client, from the client's credentials
 and its own policy. A client MAY ask for an arrangement in the command. A
 server MUST give `UPCIE_IPC_ARRANGEMENT_MEDIATED` to a client that asks for
-it, when the server limits what a client pins, and MUST NOT give
+it, when the server limits the bytes a client pins and can confine the
+client to its own memory, and MUST NOT give
 `UPCIE_IPC_ARRANGEMENT_DELEGATED` to a client it would mediate. The first
 `UPCIE_IPC_OP_ATTACH` of a client fixes its arrangement for the connection. A
 device trusts its queues, its doorbells and every
@@ -1155,7 +1156,8 @@ The server MUST answer `UPCIE_IPC_OP_DEVICE_GET_REGION_INFO`,
 `UPCIE_IPC_OP_MAP_REPORT` with `EOPNOTSUPP`, and MUST NOT pass it the address
 space nor the heap, which every client of the device shares. The server
 chooses the IOVAs of its mappings, and answers with
-`UPCIE_IPC_IOVA_POLICY_ALLOC`. A server MUST limit what such a client pins.
+`UPCIE_IPC_IOVA_POLICY_ALLOC`. A server MUST limit the bytes such a client
+pins; a limit on the number of its mappings alone does not bound them.
 
 A device with addresses of its own, as a GPU with a context per client or a
 device emulated in software, translates them itself, and is in an address
@@ -1164,7 +1166,11 @@ addresses of that address space, as a GPU kernel computes them, since the
 device's translation confines it to what the server mapped there. A server
 that gives a mediated client's attachment such an address space MUST map into
 it only that client's regions and the memory its domain entered for that
-client.
+client. The server can confine a client there only when the address space is
+the client's own. In one that the device's clients share, such as one GPU
+context for every client of a card, code that a client runs on the device can
+compute the address of another client's memory, so the server MUST NOT give
+`UPCIE_IPC_ARRANGEMENT_MEDIATED` in it.
 
 A server MAY give this arrangement in an address space of
 `UPCIE_IPC_ASPACE_KIND_NONE`, of a device that reaches all of physical memory
