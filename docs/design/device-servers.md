@@ -714,7 +714,7 @@ in use and NVMe queues per client.
 
 uPCIe's tests prove DMA today by running uPCIe's NVMe driver: 29 files in
 `tests/` have `nvme` in their name, among them `test_dmamem_nvme_cq_iova.c`,
-`test_hipmem_nvme_readwrite.c` and `test_dmamem_nvme_vram.c`. When uPCIe's
+`test_dmamem_dmabuf_registry_nvme.c` and `test_dmamem_nvme_vram.c`. When uPCIe's
 NVMe driver moves to xNVMe (step 13 of section 8), the tests that run the
 driver move with it. uPCIe's own tests may still use NVMe controllers as PCIe
 devices, but no test of uPCIe's layers runs an NVMe driver.

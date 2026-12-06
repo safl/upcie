@@ -148,8 +148,8 @@ order of xNVMe pull requests:
    reach; the `cq_mirror` option creates a queue for I/O that an accelerator
    assists. The device code is xNVMe's aisio headers, which need neither
    libxnvme nor uPCIe and compile as C, C++, CUDA, HIP and OpenCL C, and
-   the host code per vendor is a library outside libxnvme, built on uPCIe's
-   `cudamem_*` and `hipmem_*` helpers. In the served case a GPU client
+   the host code per vendor is a library outside libxnvme. In the served
+   case a GPU client
    imports the controller's doorbells as a dma-buf from
    `UPCIE_IPC_OP_DEVICE_REGION_EXPORT`. The NVMe domain exports the
    doorbells of BAR0 to a delegated client, from SQ0TDBL to the end of the

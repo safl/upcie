@@ -26,6 +26,6 @@ implementation, header-only, at <https://github.com/safl/upcie>:
 - an NVMe library; the example is an example
 - aarch64 beyond type-checking
 
-The C headers also cover GPU memory through CUDA and HIP, and an NVMe control
-plane sharing one controller between processes. Expect the Rust API to change
+The C headers also cover memory registered by its dma-buf, such as a GPU's,
+and an NVMe control plane sharing one controller between processes. Expect the Rust API to change
 between 0.x releases.
