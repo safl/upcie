@@ -78,6 +78,7 @@ if not get_option('skip-install')
       'include/upcie/upcie_ipc.h',
       'include/upcie/upcie_ipc_conform.h',
       'include/upcie/upcie_ipc_mem.h',
+      'include/upcie/upcie_mem.h',
       'include/upcie/upcie_ipc_msg.h',
       'include/upcie/upcie_ring.h',
       'include/upcie/upcie_server.h',
