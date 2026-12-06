@@ -844,82 +844,8 @@ UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_channel_info, _rsvd) == 60, "upcie
 /** In the reply's flags: the server places the channel's completions in the order of their requests */
 #define UPCIE_IPC_CHANNEL_FLAG_IN_ORDER 0x1U
 
-/**
- * The head and the tail of a ring, in a channel's memory
- *
- * The head and the tail are on cache lines of their own, since the consumer
- * writes one and the producer the other.
- */
-struct upcie_ipc_ring {
-	/** Written by the consumer: the entries it has taken, from 0, wrapping at 2^32 */
-	uint32_t head;
-	/** Written by the consumer: UPCIE_IPC_RING_FLAG_* */
-	uint32_t flags;
-	/** Written by the consumer: the tail it waits for, with UPCIE_IPC_RING_FLAG_WAKE_AT */
-	uint32_t wake_at;
-	/** Reserved */
-	uint8_t _rsvd0[52];
-	/** Written by the producer: the entries it has placed, from 0, wrapping at 2^32 */
-	uint32_t tail;
-	/** Reserved */
-	uint8_t _rsvd1[60];
-};
-
-UPCIE_STATIC_ASSERT(sizeof(struct upcie_ipc_ring) == 128, "upcie_ipc_ring")
-UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_ring, head) == 0, "upcie_ipc_ring.head")
-UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_ring, flags) == 4, "upcie_ipc_ring.flags")
-UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_ring, wake_at) == 8, "upcie_ipc_ring.wake_at")
-UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_ring, tail) == 64, "upcie_ipc_ring.tail")
-
-/** In flags: the consumer waits for the producer's tail, and a wake-up */
-#define UPCIE_IPC_RING_FLAG_NEED_WAKEUP 0x1U
-/**
- * In the submission ring's flags: the server waits for the client's head of
- * the completion ring, since every credit is held, and a wake-up
- */
-#define UPCIE_IPC_RING_FLAG_NEED_CREDIT 0x2U
-/**
- * In the completion ring's flags, with NEED_WAKEUP: wake the client only once
- * tail has reached wake_at
- */
-#define UPCIE_IPC_RING_FLAG_WAKE_AT 0x4U
-
-/** The shortest slot of either ring */
-#define UPCIE_IPC_RING_SLOT_NBYTES_MIN 16
-
-/**
- * The start of every request in a submission ring
- */
-struct upcie_ipc_ring_req {
-	/** Chosen by the client, and returned in the request's completion */
-	uint64_t tag;
-	/** The consecutive slots the request takes, from 1 to the channel's sq_entry_slots_max */
-	uint32_t nslots;
-	/** Reserved, zero */
-	uint32_t _rsvd;
-};
-
-UPCIE_STATIC_ASSERT(sizeof(struct upcie_ipc_ring_req) == 16, "upcie_ipc_ring_req")
-UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_ring_req, tag) == 0, "upcie_ipc_ring_req.tag")
-UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_ring_req, nslots) == 8, "upcie_ipc_ring_req.nslots")
-UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_ring_req, _rsvd) == 12, "upcie_ipc_ring_req._rsvd")
-
-/**
- * The start of every completion in a completion ring
- */
-struct upcie_ipc_ring_cpl {
-	/** The tag of the request */
-	uint64_t tag;
-	/** 0 when the device completed the request, else a positive errno, ECANCELED for an aborted request */
-	uint32_t error;
-	/** The domain's, such as the device's status */
-	uint32_t status;
-};
-
-UPCIE_STATIC_ASSERT(sizeof(struct upcie_ipc_ring_cpl) == 16, "upcie_ipc_ring_cpl")
-UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_ring_cpl, tag) == 0, "upcie_ipc_ring_cpl.tag")
-UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_ring_cpl, error) == 8, "upcie_ipc_ring_cpl.error")
-UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_ring_cpl, status) == 12, "upcie_ipc_ring_cpl.status")
+/** The shortest slot of either ring of a channel: a request's header, or a completion */
+#define UPCIE_IPC_CHANNEL_SLOT_NBYTES_MIN 16
 
 /**
  * Memory a request names: a range of a region
@@ -947,7 +873,7 @@ UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_ring_buf, nbytes) == 16, "upcie_ip
 static inline uint64_t
 upcie_ipc_channel_cq_offset(const struct upcie_ipc_channel_info *info)
 {
-	return (sizeof(struct upcie_ipc_ring) +
+	return (sizeof(struct upcie_ring) +
 		(uint64_t)info->sq_nslots * info->sq_slot_nbytes + 63) & ~63ULL;
 }
 
@@ -961,7 +887,7 @@ upcie_ipc_channel_cq_offset(const struct upcie_ipc_channel_info *info)
 static inline uint64_t
 upcie_ipc_channel_nbytes(const struct upcie_ipc_channel_info *info)
 {
-	return upcie_ipc_channel_cq_offset(info) + sizeof(struct upcie_ipc_ring) +
+	return upcie_ipc_channel_cq_offset(info) + sizeof(struct upcie_ring) +
 	       (uint64_t)info->cq_nslots * info->cq_slot_nbytes;
 }
 
