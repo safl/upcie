@@ -139,11 +139,16 @@ order of xNVMe pull requests:
 6. The removal of the upcie-cuda and upcie-hip backends, decided on
    2026-12-05. It lands before step 5, so that the host client of step 5
    has no GPU backend to carry. The upcie backend keeps the setup that
-   names no GPU vendor: `xnvme_buf_register_dmabuf()` for memory,
-   `xnvme_queue_desc_create()` and `xnvme_queue_desc_doorbells()` for I/O
-   that an accelerator initiates, and `xnvme_queue_init_mirrored()` for
-   I/O that an accelerator assists. The CUDA and HIP code becomes one
-   library of GPU kernels per vendor, outside libxnvme, built on uPCIe's
+   names no GPU vendor: `xnvme_buf_register_dmabuf()` registers memory by
+   a description laid out as `struct upcie_mem_info`; `xnvme_queue_create()`
+   with the `external` option creates a queue pair that an accelerator
+   drives, and `xnvme_queue_get_info()` describes its queues and doorbells,
+   each as a `struct upcie_mem_info`, so that the host code of an
+   accelerator can turn down a queue whose memory the accelerator does not
+   reach; the `cq_mirror` option creates a queue for I/O that an accelerator
+   assists. The device code is xNVMe's aisio headers, which need neither
+   libxnvme nor uPCIe and compile as C, C++, CUDA, HIP and OpenCL C, and
+   the host code per vendor is a library outside libxnvme, built on uPCIe's
    `cudamem_*` and `hipmem_*` helpers. In the served case a GPU client
    imports the controller's doorbells as a dma-buf from
    `UPCIE_IPC_OP_DEVICE_REGION_EXPORT`. The NVMe domain exports the
