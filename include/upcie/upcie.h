@@ -111,6 +111,9 @@ extern "C" {
 #include <upcie/dmamem_hostmem.h>
 #include <upcie/dmamem_heap.h>
 #include <upcie/upcie_mem.h>
+/* EXPERIMENTAL: needs the out-of-tree dmabuf-import DKMS module. Must follow
+ * <upcie/upcie_mem.h> and <upcie/dmamem_iommu_map_pa.h>. */
+#include <upcie/dmamem_dmabuf_registry.h>
 #include <upcie/upcie_ring.h>
 #include <upcie/upcie_ipc_msg.h>
 #include <upcie/upcie_device.h>

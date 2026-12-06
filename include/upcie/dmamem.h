@@ -69,8 +69,6 @@ enum dmamem_backing {
 	DMAMEM_BACKING_MEMFD = 0x1,
 	DMAMEM_BACKING_DMABUF = 0x2,
 	DMAMEM_BACKING_HOSTMEM = 0x3, ///< wrapping an existing hostmem_hugepage
-	DMAMEM_BACKING_CUDAMEM = 0x4, ///< wrapping an existing cudamem_heap
-	DMAMEM_BACKING_HIPMEM = 0x5,  ///< wrapping an existing hipmem_heap
 	DMAMEM_BACKING_VADDR = 0x6,   ///< wrapping caller memory by its address
 	DMAMEM_BACKING_IOVA = 0x7,    ///< a range someone else mapped, no CPU view
 };
@@ -336,14 +334,14 @@ dmamem_map_at(const struct dmamem *dmem, void *at, uint64_t offset, size_t size)
  * registered. Registering from two threads at once is not; the caller
  * serialises that.
  *
- * Registration claims whole granules of what `vaddr` lies in: the buffer
- * object on ROCm, the mapping or else the allocation on CUDA, and the
- * registration itself for host memory. Small allocations that an allocator
- * packs into one object or mapping share it. When the base of what is claimed
- * is not granule aligned, the registration is refused with -EOPNOTSUPP. Note
- * also that translating an address in the unused remainder of a claimed
- * granule yields a wrong address rather than an error; do I/O only on ranges
- * that registered successfully.
+ * Registration claims whole granules of what `vaddr` lies in: what the
+ * registry's range callback recovers, such as the dma-buf a registration of
+ * dmamem_register_dmabuf() lies in, and otherwise the registration itself.
+ * Small allocations that an allocator packs into one object or mapping share
+ * it. When the base of what is claimed is not granule aligned, the
+ * registration is refused with -EOPNOTSUPP. Note also that translating an
+ * address in the unused remainder of a claimed granule yields a wrong address
+ * rather than an error; do I/O only on ranges that registered successfully.
  *
  * @return 0 on success, -EOPNOTSUPP when the dmamem does not translate through
  *         a registry, other negative errno on failure.
