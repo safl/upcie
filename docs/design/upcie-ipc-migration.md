@@ -146,9 +146,10 @@ order of xNVMe pull requests:
    library of GPU kernels per vendor, outside libxnvme, built on uPCIe's
    `cudamem_*` and `hipmem_*` helpers. In the served case a GPU client
    imports the controller's doorbells as a dma-buf from
-   `UPCIE_IPC_OP_DEVICE_REGION_EXPORT`. The NVMe domain does not export
-   any range yet; it needs a `region_export` that exports the doorbells of
-   the client's own queues.
+   `UPCIE_IPC_OP_DEVICE_REGION_EXPORT`. The NVMe domain exports the
+   doorbells of BAR0 to a delegated client, from SQ0TDBL to the end of the
+   page that holds the last I/O queue's doorbell, and not the doorbells of
+   the client's own queues alone, since a dma-buf outlives the queues.
 7. `libxnvme_cplane.h` over the observer STATUS, with its signatures
    unchanged. It can land before step 5.
 8. One release later, the removal of the `nvme_cplane` listener, the
