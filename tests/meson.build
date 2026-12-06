@@ -19,6 +19,8 @@ test_sources = files(
   'test_dmamem_vaddr.c',
   'test_dmamem_nvme_identify.c',
   'test_dmamem_nvme_cq_iova.c',
+  'test_dmamem_dmabuf_registry_nvme.c',
+  'test_dmamem_dmabuf_registry.c',
   'test_dmamem_nvme_qdepth.c',
   'test_dmamem_nvme_nqueues.c',
   'test_dmamem_vfio_bar.c',
@@ -54,6 +56,7 @@ incdir = include_directories('../include')
 hwfree_tests = [
   'test_dmamem_heap',
   'test_dmamem_registry',
+  'test_dmamem_dmabuf_registry',
   'test_nvme_qid',
   'test_nvme_mmio_doorbell',
   'test_nvme_mmio_cc',
@@ -131,67 +134,6 @@ if clang.found()
         '-I', meson.project_source_root() / 'include',
         meson.current_source_dir() / 'test_upcie_ring.cl',
       ],
-    )
-  endforeach
-endif
-
-# Tests depending on linking with CUDA
-cutest_sources = files(
-  'test_cudamem_heap.c',
-  'test_cudamem_dmabuf.c',
-  'test_cudamem_mapping.c',
-  'test_cudamem_nvme_readwrite.c',
-  'test_dmamem_cuda_registry_suballoc.c',
-  'test_dmamem_cuda_iommu_map_pa_nvme_readwrite.c',
-)
-
-cuda_dep = dependency(
-  'cuda', modules: ['cuda', 'cudart'],
-  required: false,
-)
-
-if cuda_dep.found()
-  foreach src : cutest_sources
-    bin_name = fs.stem(src)
-    exe = executable(
-      bin_name,
-      src,
-      include_directories: incdir,
-      dependencies: [cuda_dep],
-      install: true,
-    )
-  endforeach
-endif
-
-# Tests depending on linking with ROCm (HIP host API + HSA runtime)
-hiptest_sources = files(
-  'test_hipmem_producer.c',
-  'test_hipmem_nvme_readwrite.c',
-  'test_dmamem_hip_iommu_map_pa_nvme_readwrite.c',
-)
-
-cc = meson.get_compiler('c')
-hip_lib = cc.find_library('amdhip64', required: false)
-hip_hdr = cc.has_header('hip/hip_runtime_api.h', args: '-D__HIP_PLATFORM_AMD__')
-
-hsa_lib = cc.find_library(
-  'hsa-runtime64',
-  has_headers: ['hsa/hsa_ext_amd.h'],
-  required: hip_lib.found() and hip_hdr,
-)
-hip_deps = [hip_lib, hsa_lib]
-hip_cargs = ['-D__HIP_PLATFORM_AMD__']
-
-if hip_lib.found() and hip_hdr
-  foreach src : hiptest_sources
-    bin_name = fs.stem(src)
-    executable(
-      bin_name,
-      src,
-      include_directories: incdir,
-      dependencies: hip_deps,
-      c_args: hip_cargs,
-      install: true,
     )
   endforeach
 endif
