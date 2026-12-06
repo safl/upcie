@@ -2461,6 +2461,55 @@ out:
 }
 
 /**
+ * A server that does not limit the bytes a client pins answers a client that
+ * asks to be mediated with EOPNOTSUPP, and mediates it once it does
+ */
+static int
+test_mediated_needs_a_limit_on_bytes(void)
+{
+	struct upcie_server srv;
+	struct upcie_ipc_conn conn;
+	struct upcie_ipc_attach attach;
+	int heap_fd = -1, aspace_fd = -1, err, ret = -1;
+
+	if (upcie_server_init(&srv)) {
+		return -1;
+	}
+	srv.ndevs = 1;
+	srv.domain = (struct upcie_server_domain){.name = "local 1",
+						  .arg = &g_local,
+						  .handle = local_handle,
+						  .release = local_release};
+
+	for (int limit = 0; limit < 2; ++limit) {
+		int want = limit ? 0 : -EOPNOTSUPP;
+
+		srv.pin_max_nbytes = limit ? (1ULL << 20) : 0;
+		if (upcie_server_connect_local(&srv, &conn, 0)) {
+			printf("# FAILED: upcie_server_connect_local()\n");
+			goto out;
+		}
+		err = upcie_ipc_conn_attach_as(&conn, 0, UPCIE_IPC_ARRANGEMENT_MEDIATED, &attach,
+					       &heap_fd, &aspace_fd);
+		upcie_ipc_conn_close(&conn);
+		for (int i = 0; i < UPCIE_SERVER_CONNS_MAX; ++i) {
+			if (srv.conns[i].sock >= 0) {
+				upcie_server_step(&srv, srv.conns[i].sock, POLLHUP);
+			}
+		}
+		if (err != want) {
+			printf("# FAILED: pin_max_nbytes(%" PRIu64 "); err(%d)\n",
+			       srv.pin_max_nbytes, err);
+			goto out;
+		}
+	}
+	ret = 0;
+out:
+	upcie_server_term(&srv);
+	return ret;
+}
+
+/**
  * A domain checks the device its command names as the base checks its own
  */
 static int
@@ -3580,6 +3629,7 @@ main(void)
 		{"failed_version_closes", test_failed_version_closes},
 		{"the_server_sets_the_region_limit", test_the_server_sets_the_region_limit},
 		{"a_client_in_the_servers_process", test_a_client_in_the_servers_process},
+		{"mediated_needs_a_limit_on_bytes", test_mediated_needs_a_limit_on_bytes},
 		{"refusal_and_reclaim_under_the_lock", test_refusal_and_reclaim_under_the_lock},
 		{"the_domain_allocates_the_heap", test_the_domain_allocates_the_heap},
 		{"a_heap_without_an_iommu_translates_per_granule",
