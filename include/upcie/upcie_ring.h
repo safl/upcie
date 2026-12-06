@@ -12,8 +12,10 @@
  * where the party that polls it reads it fastest; the two lines and the slots
  * need not be adjacent. Each line starts on a 64-byte boundary.
  *
- * A ring has a power of two of slots, `nslots`, each of the same length. The
- * counters are 64 bits and never wrap. Request `n` starts in slot
+ * A ring has a power of two of slots, `nslots`, each of the same length, a
+ * power of two of at least UPCIE_RING_SLOT_NBYTES_MIN bytes, and the slots
+ * start on a 64-byte boundary, so a slot of up to 64 bytes is one aligned
+ * load. The counters are 64 bits and never wrap. Request `n` starts in slot
  * `n & (nslots - 1)`, and a request that takes more than one slot continues
  * in the slots that follow by count.
  *
@@ -28,10 +30,15 @@
  * By count, the consumer writes `completed`: every request below it has
  * succeeded and written its results. The consumer does not write `head`,
  * and the producer places request `n` only while `n - completed < nslots`.
- * A slot's content is the consumer's own, at least
- * UPCIE_RING_SLOT_NBYTES_MIN bytes. The first request that fails stops the
- * ring: the consumer moves `completed` up to it, writes `fail_req`,
- * `fail_status` and `fail_info`, and then `state`.
+ * A slot's content is the consumer's own. The first request that fails stops
+ * the ring: the consumer moves `completed` up to it, writes `fail_req`,
+ * `fail_status` and `fail_info`, and then `state` with release; the producer
+ * reads `state` with acquire before it reads the other three. Requests at or
+ * above `completed` may have run, in whole or in part, so the producer does
+ * not read their results, and a request must be safe to run again. Once the
+ * producer sets `stop`, the consumer completes every request below `tail`,
+ * unless the ring fails first, and then writes `state` as
+ * UPCIE_RING_STATE_STOPPED with release.
  *
  * Ordering, at system scope when the parties are on either side of PCIe: the
  * producer writes a request's slots, then `tail` with release; the consumer
@@ -49,11 +56,28 @@
  * both of those pairs of accesses are sequentially consistent. How a party is
  * woken, a socket or a device's interrupt, is the ring's setup's.
  *
+ * The header compiles as OpenCL C too, for a kernel to include on its own,
+ * without the inline helpers.
+ *
  * @file upcie_ring.h
  */
 
 #ifndef __UPCIE_RING_H
 #define __UPCIE_RING_H
+
+#ifdef __OPENCL_C_VERSION__
+// OpenCL C names the fixed-width types otherwise, and has no stdint.h or stddef.h
+typedef ulong uint64_t;
+typedef uint uint32_t;
+typedef ushort uint16_t;
+typedef uchar uint8_t;
+#ifndef UPCIE_STATIC_ASSERT
+#define UPCIE_STATIC_ASSERT(cond, msg) _Static_assert(cond, msg);
+#endif
+#ifndef offsetof
+#define offsetof(type, member) __builtin_offsetof(type, member)
+#endif
+#endif
 
 // clang-format off
 
@@ -191,6 +215,8 @@ UPCIE_STATIC_ASSERT(offsetof(struct upcie_ring_cpl, status) == 12, "upcie_ring_c
 
 // clang-format on
 
+#ifndef __OPENCL_C_VERSION__
+
 /**
  * The slot where request @p n starts, in @p slots of @p nslots slots of
  * @p slot_nbytes each
@@ -215,5 +241,7 @@ upcie_ring_room(uint64_t tail, uint64_t freed, uint32_t nslots)
 
 	return (used >= nslots) ? 0 : nslots - used;
 }
+
+#endif // __OPENCL_C_VERSION__
 
 #endif // __UPCIE_RING_H
