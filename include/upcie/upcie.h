@@ -110,6 +110,7 @@ extern "C" {
 #include <upcie/dmamem_vaddr.h>
 #include <upcie/dmamem_hostmem.h>
 #include <upcie/dmamem_heap.h>
+#include <upcie/upcie_mem.h>
 #include <upcie/upcie_ring.h>
 #include <upcie/upcie_ipc_msg.h>
 #include <upcie/upcie_device.h>
