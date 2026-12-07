@@ -453,7 +453,7 @@ serve(int sock, enum serve_mode mode)
 
 			case UPCIE_IPC_OP_MAP_REPORT:
 				err = serve_map_report(maps, &nmaps, (void *)buf);
-				serve_reply(msg, &req, sizeof(*msg), err);
+				serve_reply(msg, &req, sizeof(struct upcie_ipc_map_report), err);
 				break;
 
 			case UPCIE_IPC_OP_STATUS: {
