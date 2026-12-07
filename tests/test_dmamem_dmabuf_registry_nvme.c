@@ -22,8 +22,7 @@
  * Usage:
  *   test_dmamem_dmabuf_registry_nvme <PCI-BDF> [<vfio-cdev>]
  */
-#define _UPCIE_WITH_NVME
-#include <upcie/upcie.h>
+#include "nvme_min.h"
 
 /** The IOVA window of iommu_map_pa, inside the 39-bit aperture of VT-d */
 #define TEST_IOVA_BASE (256ULL << 30)
@@ -46,106 +45,26 @@ struct rte {
 	struct dmamem_dmabuf_backend backend;
 	struct dmamem dmem; ///< Translates the dma-buf's registrations
 	struct dmamem_iommu_map_pa imp;
-	struct nvme_controller ctrlr;
-	struct nvme_qpair ioq;
-	size_t ioq_sq, ioq_cq, ioq_prp;
+	struct upcie_device dev;
+	struct nvme_min ctrlr;
 	uint32_t lba_bytes;
-	int vfio, src_alive, dmem_alive, imp_alive, ctrlr_alive, ioq_alive;
+	int vfio, src_alive, dmem_alive, imp_alive, ctrlr_alive;
 };
 
 static int
 nvme_io(struct rte *rte, struct dmamem *dmem, uint8_t opc, void *buf, size_t nbytes)
 {
-	struct nvme_completion cpl = {0};
-	struct nvme_command cmd = {0};
-	struct nvme_request *req;
+	uint64_t iova = dmamem_va_to_iova(dmem, buf);
 	int err;
 
-	req = nvme_request_alloc(rte->ioq.rpool);
-	if (!req) {
-		return -ENOMEM;
+	if (!iova) {
+		printf("# FAILED: dmamem_va_to_iova(%p)\n", buf);
+		return -EINVAL;
 	}
-	cmd.cid = req->cid;
-	cmd.nsid = TEST_NSID;
-	cmd.opc = opc;
-	cmd.cdw12 = (uint32_t)(nbytes / rte->lba_bytes) - 1;
-
-	err = nvme_request_prep_command_prps_contig(req, dmem, buf, nbytes, &cmd);
+	err = nvme_min_rw(&rte->ctrlr, opc, TEST_NSID, 0, nbytes / rte->lba_bytes, iova, nbytes);
 	if (err) {
-		printf("# FAILED: prps_contig(%p); err(%d)\n", buf, err);
-		nvme_request_free(rte->ioq.rpool, req->cid);
-		return err;
+		printf("# FAILED: nvme_min_rw(opc(0x%x)); err(%d)\n", opc, err);
 	}
-	err = nvme_qpair_enqueue(&rte->ioq, &cmd);
-	if (err) {
-		nvme_request_free(rte->ioq.rpool, req->cid);
-		return err;
-	}
-	nvme_qpair_sqdb_update(&rte->ioq);
-
-	err = nvme_qpair_reap_cpl(&rte->ioq, rte->ctrlr.base.timeout_ms, &cpl);
-	if (err) {
-		// The command may still complete, so its cid stays taken
-		printf("# FAILED: nvme_qpair_reap_cpl(); err(%d)\n", err);
-		return err;
-	}
-	nvme_request_free(rte->ioq.rpool, cpl.cid);
-	if ((cpl.status >> 1) & 0x7FF) {
-		printf("# FAILED: opc(0x%x) status(0x%x)\n", opc, cpl.status);
-		return -EIO;
-	}
-
-	return 0;
-}
-
-/**
- * The LBA size of namespace TEST_NSID, from Identify Namespace
- */
-static int
-read_lba_bytes(struct rte *rte)
-{
-	struct nvme_completion cpl = {0};
-	struct nvme_command cmd = {0};
-	uint32_t lbaf, lbads;
-	size_t off = 0;
-	uint8_t *buf;
-	int err;
-
-	err = dmamem_heap_alloc_aligned(&rte->host_heap, 4096, 4096, &off);
-	if (err) {
-		return err;
-	}
-	buf = dmamem_heap_at_va(&rte->host_heap, off);
-	memset(buf, 0, 4096);
-
-	cmd.opc = 0x6;
-	cmd.cid = 1;
-	cmd.nsid = TEST_NSID;
-	cmd.prp1 = dmamem_heap_at_iova(&rte->host_heap, off);
-
-	err = nvme_qpair_enqueue(&rte->ctrlr.aq, &cmd);
-	if (!err) {
-		nvme_qpair_sqdb_update(&rte->ctrlr.aq);
-		err = nvme_qpair_reap_cpl(&rte->ctrlr.aq, rte->ctrlr.base.admin_timeout_ms, &cpl);
-		if (err) {
-			// The controller may still write the buffer, so it stays allocated
-			return err;
-		}
-	}
-	if (!err && ((cpl.status >> 1) & 0x7FF)) {
-		err = -EIO;
-	}
-	if (!err) {
-		// LBADS, byte 2 of the format FLBAS[3:0] names in the table at byte 128
-		memcpy(&lbaf, &buf[128 + (buf[26] & 0xF) * 4], sizeof(lbaf));
-		lbads = (lbaf >> 16) & 0xFF;
-		if ((lbads < 9) || (lbads > 12) || (TEST_XFER_BYTES % (1u << lbads))) {
-			err = -ENOTSUP;
-		} else {
-			rte->lba_bytes = 1u << lbads;
-		}
-	}
-	dmamem_heap_free(&rte->host_heap, off);
 
 	return err;
 }
@@ -193,26 +112,27 @@ rte_init(struct rte *rte, const char *bdf, const char *cdev)
 	}
 
 	if (rte->vfio) {
-		err = upcie_device_open_vfio_cdev(&rte->ctrlr.dev, cdev, &rte->iommufd);
+		err = upcie_device_open_vfio_cdev(&rte->dev, cdev, &rte->iommufd);
 	} else {
-		err = upcie_device_open_uio(&rte->ctrlr.dev, bdf);
+		err = upcie_device_open_uio(&rte->dev, bdf);
 	}
 	if (err) {
 		printf("# FAILED: opening %s; err(%d)\n", bdf, err);
 		return err;
 	}
-	err = nvme_controller_open(&rte->ctrlr, &rte->host_heap);
+	err = nvme_min_open(&rte->ctrlr, &rte->dev, &rte->host_heap);
 	if (err) {
-		printf("# FAILED: nvme_controller_open(); err(%d)\n", err);
-		upcie_device_close(&rte->ctrlr.dev);
+		printf("# FAILED: nvme_min_open(); err(%d)\n", err);
+		upcie_device_close(&rte->dev);
 		return err;
 	}
 	rte->ctrlr_alive = 1;
 
-	err = read_lba_bytes(rte);
-	if (err) {
-		printf("# FAILED: read_lba_bytes(); err(%d)\n", err);
-		return err;
+	err = nvme_min_lba_nbytes(&rte->ctrlr, TEST_NSID, &rte->lba_bytes);
+	if (err || (rte->lba_bytes > TEST_XFER_BYTES)) {
+		printf("# FAILED: nvme_min_lba_nbytes(); err(%d), lba_bytes(%u)\n", err,
+		       rte->lba_bytes);
+		return err ? err : -ENOTSUP;
 	}
 
 	if (rte->vfio) {
@@ -240,24 +160,12 @@ rte_init(struct rte *rte, const char *bdf, const char *cdev)
 	}
 	rte->dmem_alive = 1;
 
-	err = nvme_controller_create_io_qpair(&rte->ctrlr, &rte->ioq, 32, &rte->host_heap,
-					      &rte->ioq_sq, &rte->ioq_cq, &rte->ioq_prp);
-	if (err) {
-		printf("# FAILED: nvme_controller_create_io_qpair(); err(%d)\n", err);
-		return err;
-	}
-	rte->ioq_alive = 1;
-
 	return 0;
 }
 
 static void
 rte_term(struct rte *rte)
 {
-	if (rte->ioq_alive) {
-		nvme_controller_delete_io_qpair(&rte->ctrlr, &rte->ioq, &rte->host_heap,
-						rte->ioq_sq, rte->ioq_cq, rte->ioq_prp);
-	}
 	// Unmapped from the domain that closing the controller replaces
 	if (rte->dmem_alive) {
 		dmamem_destroy(&rte->dmem);
@@ -266,8 +174,8 @@ rte_term(struct rte *rte)
 		dmamem_iommu_map_pa_close(&rte->imp);
 	}
 	if (rte->ctrlr_alive) {
-		nvme_controller_close(&rte->ctrlr, &rte->host_heap);
-		upcie_device_close(&rte->ctrlr.dev);
+		nvme_min_close(&rte->ctrlr);
+		upcie_device_close(&rte->dev);
 	}
 	if (rte->dmabuf_fd >= 0) {
 		close(rte->dmabuf_fd);
