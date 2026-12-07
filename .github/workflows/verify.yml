@@ -173,6 +173,49 @@ jobs:
       run: tests/meson/check.sh
 
   #
+  # xNVMe built against this uPCIe, in place of the release its wrap names. Its
+  # upcie backend carries the NVMe driver and the driver's tests, in the meson
+  # suite "unit". XNVME_REF is xNVMe's wip until the backend's driver is on main.
+  #
+  xnvme:
+    runs-on: ubuntu-latest
+    container:
+      image: ubuntu:26.04
+    env:
+      XNVME_REPOSITORY: safl/xNVMe
+      XNVME_REF: wip
+
+    steps:
+    - name: Install build requirements
+      run: |
+        apt-get update -qy
+        apt-get install -qy build-essential git meson ninja-build pkg-config python3 \
+          linux-libc-dev libaio-dev liburing-dev libisal-dev libnuma-dev
+
+    - name: Grab source
+      uses: actions/checkout@v7.0.1
+      with:
+        path: upcie
+
+    - name: Grab xNVMe
+      uses: actions/checkout@v7.0.1
+      with:
+        repository: ${{ env.XNVME_REPOSITORY }}
+        ref: ${{ env.XNVME_REF }}
+        path: xnvme
+
+    - name: Use this uPCIe as xNVMe's subproject
+      run: ln -s "$GITHUB_WORKSPACE/upcie" xnvme/subprojects/upcie
+
+    - name: Configure and build
+      run: |
+        meson setup builddir xnvme -Dwerror=true -Dwith-spdk=disabled -Dwith-libvfn=disabled
+        meson compile -C builddir
+
+    - name: Run the tests that need no device
+      run: meson test -C builddir --print-errorlogs --no-suite enum
+
+  #
   # The test-suite under ThreadSanitizer, for races and lock-order inversions in
   # the server base
   #
