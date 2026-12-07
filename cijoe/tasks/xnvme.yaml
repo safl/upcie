@@ -5,10 +5,15 @@ doc: |
   xNVMe's upcie backend carries the NVMe driver that uPCIe used to, and the
   tests that drive a controller with it, so this is where that driver is
   tested on the guest's controller. Expects tasks/deploy.yaml to have run, for
-  the drivers and hugepages, and /tmp/artifacts to hold xnvme-src.tar.gz: an
-  xNVMe source tree with this uPCIe in subprojects/upcie. The tests are
-  xNVMe's cijoe tests, run from config.xnvme.repository.path, against the
-  devices in configs/xnvme.toml, e.g.:
+  the drivers and hugepages and /tmp/upcie_source, and /tmp/artifacts to hold
+  xnvme-src.tar.gz: an xNVMe source tree with this uPCIe in subprojects/upcie.
+  The tests are xNVMe's cijoe tests, run from config.xnvme.repository.path,
+  against the devices in configs/xnvme.toml. test_homi_upcie_ipc.py runs
+  through a HOMI server, xNVMe's device server on the uPCIe protocol. Its
+  dma-buf cases take host memory from udmabuf, and HOMI imports it with this
+  tree's experimental modules: with no IOMMU as a list of bus addresses, and
+  with an IOMMU through iommu_map_pa where IOMMU_IOAS_MAP_FILE refuses the
+  dma-buf. E.g.:
 
     cijoe tasks/xnvme.yaml --config configs/ubuntu-2604.toml \
       --config configs/iommu_disabled.toml --config configs/xnvme.toml
@@ -20,6 +25,19 @@ steps:
     artifacts: /tmp/artifacts
     source: /tmp/xnvme_source
     tarball: xnvme-src.tar.gz
+
+- name: experimental_modules
+  run: |
+    make -C /tmp/upcie_source/experimental/dmabuf_import/module
+    make -C /tmp/upcie_source/experimental/iommu_map_pa/module
+    install -m 0644 /tmp/upcie_source/experimental/dmabuf_import/module/dmabuf_import.h /tmp/upcie_source/experimental/iommu_map_pa/module/iommu_map_pa.h /usr/include/linux/
+    modprobe -r dmabuf_import iommu_map_pa || true
+    insmod /tmp/upcie_source/experimental/dmabuf_import/module/dmabuf_import.ko
+    insmod /tmp/upcie_source/experimental/iommu_map_pa/module/iommu_map_pa.ko
+    # CONFIG_UDMABUF is a bool, so udmabuf is built in or absent and modprobe cannot load it
+    test -c /dev/udmabuf || { grep UDMABUF "/boot/config-$(uname -r)"; false; }
+    test -c /dev/dmabuf_import
+    cat /sys/module/dmabuf_import/version /sys/module/iommu_map_pa/version
 
 - name: build
   run: |
@@ -36,4 +54,10 @@ steps:
   uses: core.testrunner
   with:
     args: '-k "upcie and not (homi or fabrics or rdma or kv or dual_be or qublk)" {{ config.xnvme.repository.path }}/cijoe/tests/logic'
+    random_order: false
+
+- name: test_homi
+  uses: core.testrunner
+  with:
+    args: '--homi-id 42 {{ config.xnvme.repository.path }}/cijoe/tests/tools/test_homi_upcie_ipc.py'
     random_order: false
