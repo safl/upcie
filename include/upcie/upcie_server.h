@@ -3260,7 +3260,6 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 	}
 
 	case UPCIE_IPC_OP_STATUS:
-		// The status lists every client's processes and addresses
 		if (conn->mediated) {
 			return -EPERM;
 		}

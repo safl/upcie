@@ -847,8 +847,8 @@ section 9 describes. Neither the command nor the reply carries a descriptor.
 
 Its own statuses:
 
-* `EPERM`: the client is in `UPCIE_IPC_ARRANGEMENT_MEDIATED`, and the status
-  lists the processes and the addresses of every client.
+* `EPERM`: the client is in `UPCIE_IPC_ARRANGEMENT_MEDIATED`, whatever the
+  server would withhold from it; section 11 gives the rule.
 
 A server MAY withhold from the asker what the status says about another
 client: its `pid`, `uid` and `comm`, and the `iova`, `st_dev` and `st_ino` of
