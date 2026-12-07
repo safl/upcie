@@ -1090,8 +1090,12 @@ given". The domain's blob follows the entries, at the offset `nbytes` from
 the start of `struct upcie_ipc_status`, and is `domain_nbytes` long. A reader
 MUST reject a status whose `hdr_nbytes` and entries together exceed `nbytes`,
 or whose `nbytes` and `domain_nbytes` together exceed the reply's payload. When the mappings do not fit in one message, the server lists part
-of them and sets `UPCIE_IPC_STATUS_FLAG_MAPS_CUT`. The server SHOULD cut the
-mappings rather than the domain's blob, which a reader may need whole.
+of them and sets `UPCIE_IPC_STATUS_FLAG_MAPS_CUT`. When the clients do not fit
+either, the server lists part of them too and sets
+`UPCIE_IPC_STATUS_FLAG_CLIENTS_CUT`. A message of
+`UPCIE_IPC_MSG_NBYTES_BASE` has room for at most 29 clients. The server SHOULD cut the mappings, and then the clients, rather
+than the domain's blob, which a reader may need whole. It MUST NOT cut the
+devices or the address spaces.
 
 The mappings include the regions of memory of the server's own that its domain
 gave a client, as `UPCIE_IPC_MAP_KIND_DOMAIN`.
@@ -1116,7 +1120,7 @@ map into it themselves nor report mappings.
 ```{literalinclude} ../../include/upcie/upcie_ipc_msg.h
 :language: c
 :start-at: "/** The server holds more mappings than listed */"
-:end-at: "#define UPCIE_IPC_STATUS_FLAG_MAPS_CUT "
+:end-at: "#define UPCIE_IPC_STATUS_FLAG_CLIENTS_CUT "
 ```
 
 ```{literalinclude} ../../include/upcie/upcie_ipc_msg.h

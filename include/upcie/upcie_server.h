@@ -2287,7 +2287,7 @@ upcie_server_status_fill(struct upcie_server *srv, const struct upcie_server_con
 	size_t avail = buf_nbytes - sizeof(*msg);
 	size_t blob = srv->domain.status ? srv->domain.status_nbytes : 0;
 	uint32_t nmaps = 0;
-	uint16_t nclients = 0, nmaps_fit;
+	uint16_t nclients = 0, nclients_fit, nmaps_fit;
 	int err, n;
 
 	for (int c = 0; c < UPCIE_SERVER_CONNS_MAX; ++c) {
@@ -2300,14 +2300,20 @@ upcie_server_status_fill(struct upcie_server *srv, const struct upcie_server_con
 	}
 
 	nmaps_fit = (nmaps < UINT16_MAX) ? (uint16_t)nmaps : UINT16_MAX;
-	// The maps give way to the domain's blob, which a reader may need whole
+	nclients_fit = nclients;
+	// The maps, then the clients, give way to the domain's blob, which a reader
+	// may need whole
 	for (;;) {
 		err = upcie_ipc_status_init(status, (blob < avail) ? avail - blob : 0, srv->ndevs,
-					    srv->naspaces, nmaps_fit, nclients);
-		if (!err || !nmaps_fit) {
+					    srv->naspaces, nmaps_fit, nclients_fit);
+		if (!err || (!nmaps_fit && !nclients_fit)) {
 			break;
 		}
-		nmaps_fit /= 2;
+		if (nmaps_fit) {
+			nmaps_fit /= 2;
+		} else {
+			nclients_fit -= 1;
+		}
 	}
 	if (err) {
 		return err;
@@ -2316,6 +2322,9 @@ upcie_server_status_fill(struct upcie_server *srv, const struct upcie_server_con
 	status->started_s = srv->started_s;
 	if (nmaps_fit < nmaps) {
 		status->flags |= UPCIE_IPC_STATUS_FLAG_MAPS_CUT;
+	}
+	if (nclients_fit < nclients) {
+		status->flags |= UPCIE_IPC_STATUS_FLAG_CLIENTS_CUT;
 	}
 
 	for (uint32_t d = 0; d < srv->ndevs; ++d) {
@@ -2371,7 +2380,7 @@ upcie_server_status_fill(struct upcie_server *srv, const struct upcie_server_con
 		const struct upcie_server_conn *conn = &srv->conns[i];
 		struct upcie_ipc_status_client *client;
 
-		if (conn->sock < 0) {
+		if ((conn->sock < 0) || (n >= nclients_fit)) {
 			continue;
 		}
 		client = upcie_ipc_status_entry(status, UPCIE_IPC_STATUS_PART_CLIENT, n++);
