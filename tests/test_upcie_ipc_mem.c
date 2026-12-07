@@ -12,6 +12,9 @@
  * three ways a translation reaches the registry gives addresses a test can
  * tell apart. Its domain reports how often it mapped and unmapped.
  *
+ * The first two devices are in the server's address space, and the third in
+ * one of its own, without the heap.
+ *
  * A second server takes UPCIE_IPC_IOVA_POLICY_VA and describes its heap by a
  * base address, as a server with an IOMMU does, for the tests of where a
  * client maps the heap.
@@ -156,6 +159,7 @@ serve(const char *path, enum upcie_ipc_iova_policy policy)
 	struct upcie_server *srv = &g_srv;
 	struct hostmem_shared_desc *desc;
 	size_t desc_offset = 0;
+	uint8_t own;
 
 	if (upcie_server_init(srv)) {
 		_exit(2);
@@ -190,7 +194,12 @@ serve(const char *path, enum upcie_ipc_iova_policy policy)
 	srv->aspaces[0].iova_policy = policy;
 	snprintf(srv->devs[0].status.bdf, sizeof(srv->devs[0].status.bdf), "0000:00:00.0");
 	snprintf(srv->devs[1].status.bdf, sizeof(srv->devs[1].status.bdf), "0000:00:01.0");
-	srv->ndevs = 2;
+	snprintf(srv->devs[2].status.bdf, sizeof(srv->devs[2].status.bdf), "0000:00:02.0");
+	srv->ndevs = 3;
+	if (upcie_server_aspace_add(srv, UPCIE_IPC_ASPACE_KIND_DEVICE, policy, 0, 0, &own) ||
+	    upcie_server_dev_aspace(srv, 2, own)) {
+		_exit(2);
+	}
 
 	srv->ops = (struct upcie_server_aspace_ops){.dma_map = test_dma_map,
 						    .dma_unmap = test_dma_unmap};
@@ -266,6 +275,9 @@ counts_moved(struct upcie_ipc_conn *conn, int maps, int unmaps)
 	return 1;
 }
 
+static void
+mem_close(struct upcie_ipc_conn *conn, struct upcie_ipc_mem *mem);
+
 static int
 mem_open_dev(const char *path, uint32_t dev_index, struct upcie_ipc_conn *conn,
 	     struct upcie_ipc_mem *mem)
@@ -277,10 +289,16 @@ mem_open_dev(const char *path, uint32_t dev_index, struct upcie_ipc_conn *conn,
 		printf("# FAILED: upcie_ipc_conn_open(); err(%d)\n", err);
 		return err;
 	}
-	err = upcie_ipc_mem_init(mem, conn, dev_index, PAGE_NBYTES, 0);
+	err = upcie_ipc_mem_init(mem, conn, PAGE_NBYTES, 0);
 	if (err) {
 		printf("# FAILED: upcie_ipc_mem_init(); err(%d)\n", err);
 		upcie_ipc_conn_close(conn);
+		return err;
+	}
+	err = upcie_ipc_mem_attach(mem, dev_index);
+	if (err) {
+		printf("# FAILED: upcie_ipc_mem_attach(%u); err(%d)\n", dev_index, err);
+		mem_close(conn, mem);
 		return err;
 	}
 
@@ -802,6 +820,105 @@ out:
 }
 
 /**
+ * Two devices in one address space share the heap and the registrations,
+ * which outlive the device they were made through; a device in another
+ * address space is refused
+ */
+static int
+test_devices_share_the_heap_and_registrations(void)
+{
+	const uint32_t rw = UPCIE_IPC_DMA_MAP_FLAG_READ | UPCIE_IPC_DMA_MAP_FLAG_WRITE;
+	const size_t nbytes = 4 * PAGE_NBYTES;
+	struct upcie_ipc_conn conn;
+	struct upcie_ipc_mem mem;
+	void *heap;
+	uint8_t *buf;
+	int err, fd, rc = -1;
+
+	if (mem_open(&conn, &mem)) {
+		return -1;
+	}
+	buf = memfd_map(nbytes, &fd);
+	if (!buf) {
+		mem_close(&conn, &mem);
+		return -1;
+	}
+	heap = mem.heap;
+
+	err = upcie_ipc_mem_attach(&mem, 1);
+	if (err || (mem.heap != heap) || (mem.ndevs != 2) || upcie_ipc_mem_attach(&mem, 1) ||
+	    (mem.ndevs != 2)) {
+		printf("# FAILED: a second device; err(%d) ndevs(%u)\n", err, mem.ndevs);
+		goto out;
+	}
+	err = upcie_ipc_mem_detach(&mem, 0);
+	if (err || (upcie_ipc_mem_detach(&mem, 0) != -ENOENT)) {
+		printf("# FAILED: detaching the first device; err(%d)\n", err);
+		goto out;
+	}
+	if (dmamem_va_to_iova(&mem.dmem, heap) != heap_phys(0)) {
+		printf("# FAILED: the heap went with the first device\n");
+		goto out;
+	}
+	err = upcie_ipc_mem_register(&mem, buf, nbytes, fd, 0, rw);
+	if (err || !counts_moved(&conn, 1, 0) || (g_seen.last_dev != 1)) {
+		printf("# FAILED: registering after the first device; err(%d) dev(%u)\n", err,
+		       g_seen.last_dev);
+		goto out;
+	}
+	err = upcie_ipc_mem_attach(&mem, 2);
+	if ((err != -EXDEV) || (mem.ndevs != 1)) {
+		printf("# FAILED: a device in another address space; err(%d) ndevs(%u)\n", err,
+		       mem.ndevs);
+		goto out;
+	}
+	if (upcie_ipc_mem_unregister(&mem, buf) || !counts_moved(&conn, 0, 1)) {
+		goto out;
+	}
+	rc = 0;
+out:
+	munmap(buf, nbytes);
+	close(fd);
+	mem_close(&conn, &mem);
+	return rc;
+}
+
+/**
+ * Nothing is registered before a device is attached, as no request can name one
+ */
+static int
+test_register_needs_a_device(void)
+{
+	const uint32_t rw = UPCIE_IPC_DMA_MAP_FLAG_READ | UPCIE_IPC_DMA_MAP_FLAG_WRITE;
+	struct upcie_ipc_conn conn;
+	struct upcie_ipc_mem mem;
+	uint8_t *buf;
+	int err, fd;
+
+	if (upcie_ipc_conn_open(&conn, g_path)) {
+		return -1;
+	}
+	if (upcie_ipc_mem_init(&mem, &conn, PAGE_NBYTES, 0)) {
+		upcie_ipc_conn_close(&conn);
+		return -1;
+	}
+	buf = memfd_map(PAGE_NBYTES, &fd);
+	if (!buf) {
+		mem_close(&conn, &mem);
+		return -1;
+	}
+	err = upcie_ipc_mem_register(&mem, buf, PAGE_NBYTES, fd, 0, rw);
+	if (err != -ENODEV) {
+		printf("# FAILED: registering without a device; err(%d)\n", err);
+	}
+	munmap(buf, PAGE_NBYTES);
+	close(fd);
+	mem_close(&conn, &mem);
+
+	return (err == -ENODEV) ? 0 : -1;
+}
+
+/**
  * Under UPCIE_IPC_IOVA_POLICY_VA a dma-buf goes at an IOVA of the server's
  * choosing, so that the server can map it for more than one device
  */
@@ -944,7 +1061,11 @@ main(void)
 		 test_heap_stays_when_the_address_is_taken},
 		{"registrations_name_their_device_and_region",
 		 test_registrations_name_their_device_and_region},
-		{"a_dmabuf_goes_where_the_server_puts_it", test_a_dmabuf_goes_where_the_server_puts_it},
+		{"a_dmabuf_goes_where_the_server_puts_it",
+		 test_a_dmabuf_goes_where_the_server_puts_it},
+		{"devices_share_the_heap_and_registrations",
+		 test_devices_share_the_heap_and_registrations},
+		{"register_needs_a_device", test_register_needs_a_device},
 	};
 	char dir[] = "/tmp/upcie-test-ipc-mem-XXXXXX";
 	int nfailed = 0;

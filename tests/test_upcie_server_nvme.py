@@ -67,10 +67,10 @@ def test_server_base_vfio(cijoe, bdf):
 )
 @pytest.mark.parametrize("bdf", uio_devices())
 def test_server_base_type1(cijoe, bdf):
-    """The same in a type1 container, where the server maps a client's memfd.
+    """The same in a type1 container.
 
-    No descriptor of the address space is passed, so the client maps nothing
-    itself.
+    The server maps a client's memfd, and the client maps memory of its own
+    through the passed container.
     """
 
     err, _ = cijoe.run("devbind --bind vfio-pci")

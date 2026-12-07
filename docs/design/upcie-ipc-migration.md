@@ -41,12 +41,9 @@ Items 5 to 8 concern channels only, which HOMI does not use, since its
 clients drive their NVMe queues themselves. They go into 0.1, as decided, so
 that oXIO's step 5 needs no new version.
 
-Two items are not about the wire and stay with the projects. Neither
+One item is not about the wire and stays with the projects. Neither
 `struct upcie_ipc_conn` nor a connection's notices are safe to use from two
 threads, so xNVMe serialises its idle check with its requests.
-`upcie_ipc_mem` serves one device; mapping the heap once for several
-devices, and mapping through a type1 container, are client-side changes in
-uPCIe that xNVMe's GPU paths need.
 
 ## 2. xNVMe and HOMI
 
