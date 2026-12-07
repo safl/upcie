@@ -35,6 +35,8 @@ def test_server_base_uio(cijoe, bdf):
 
     Without an IOMMU the heap is described by physical addresses, and the
     server refuses DMA_MAP, since it cannot make a passed memfd reachable.
+    The controller also writes into memory the client reports by the
+    physical address of each page.
     """
 
     err, _ = cijoe.run("devbind --bind uio_pci_generic")
