@@ -24,11 +24,9 @@
  *
  * On success prints "OK: SN='...' MN='...' FR='...'" and exits 0.
  */
-#define _UPCIE_WITH_NVME
-#include <upcie/upcie.h>
+#include "nvme_min.h"
 
 #define IDENTIFY_BUF_SIZE 4096
-#define NVME_ADMIN_IDENTIFY 0x06
 #define NVME_IDENTIFY_CNS_CTRL 0x01
 
 static void
@@ -44,10 +42,8 @@ trim_ascii_field(char *dst, const char *src, size_t n)
 }
 
 static int
-run_identify(struct nvme_controller *ctrlr, struct dmamem_heap *heap)
+run_identify(struct nvme_min *ctrlr, struct dmamem_heap *heap)
 {
-	struct nvme_command cmd = {0};
-	struct nvme_completion cpl = {0};
 	size_t buf_offset = 0;
 	uint64_t buf_iova;
 	uint8_t *buf;
@@ -64,29 +60,9 @@ run_identify(struct nvme_controller *ctrlr, struct dmamem_heap *heap)
 	buf_iova = dmamem_heap_at_iova(heap, buf_offset);
 	memset(buf, 0, IDENTIFY_BUF_SIZE);
 
-	cmd.opc = NVME_ADMIN_IDENTIFY;
-	cmd.cid = 1;
-	cmd.prp1 = buf_iova;
-	cmd.cdw10 = NVME_IDENTIFY_CNS_CTRL;
-
-	err = nvme_qpair_enqueue(&ctrlr->aq, &cmd);
+	err = nvme_min_identify(ctrlr, 0, NVME_IDENTIFY_CNS_CTRL, buf_iova);
 	if (err) {
-		fprintf(stderr, "FAIL: nvme_qpair_enqueue() err(%d)\n", err);
-		goto out_free;
-	}
-
-	nvme_qpair_sqdb_update(&ctrlr->aq);
-
-	err = nvme_qpair_reap_cpl(&ctrlr->aq, 5000, &cpl);
-	if (err) {
-		fprintf(stderr, "FAIL: nvme_qpair_reap_cpl() err(%d)\n", err);
-		goto out_free;
-	}
-
-	if ((cpl.status >> 1) & 0x7FF) {
-		fprintf(stderr, "FAIL: IDENTIFY CQE status(0x%x) sc(0x%x) sct(0x%x)\n", cpl.status,
-			(cpl.status >> 1) & 0xFF, (cpl.status >> 9) & 0x7);
-		err = -EIO;
+		fprintf(stderr, "FAIL: nvme_min_identify() err(%d)\n", err);
 		goto out_free;
 	}
 
@@ -107,7 +83,8 @@ main(int argc, char *argv[])
 	struct iommufd iommufd = {0};
 	struct dmamem dmem = {0};
 	struct dmamem_heap heap = {0};
-	struct nvme_controller ctrlr = {0};
+	struct upcie_device dev = {0};
+	struct nvme_min ctrlr = {0};
 	size_t hugepgsz = 2ULL * 1024 * 1024;
 	size_t nhugepages = 4;
 	const char *cdev_path;
@@ -146,24 +123,24 @@ main(int argc, char *argv[])
 		goto out_dmamem;
 	}
 
-	err = upcie_device_open_vfio_cdev(&ctrlr.dev, cdev_path, &iommufd);
+	err = upcie_device_open_vfio_cdev(&dev, cdev_path, &iommufd);
 	if (err) {
 		fprintf(stderr, "FAIL: upcie_device_open_vfio_cdev() err(%d): %s\n", err,
 			strerror(-err));
 		goto out_heap;
 	}
 
-	err = nvme_controller_open(&ctrlr, &heap);
+	err = nvme_min_open(&ctrlr, &dev, &heap);
 	if (err) {
-		fprintf(stderr, "FAIL: nvme_controller_open() err(%d): %s\n", err, strerror(-err));
+		fprintf(stderr, "FAIL: nvme_min_open() err(%d): %s\n", err, strerror(-err));
 		goto out_dev;
 	}
 
 	err = run_identify(&ctrlr, &heap);
 
-	nvme_controller_close(&ctrlr, &heap);
+	nvme_min_close(&ctrlr);
 out_dev:
-	upcie_device_close(&ctrlr.dev);
+	upcie_device_close(&dev);
 out_heap:
 	dmamem_heap_term(&heap);
 out_dmamem:
