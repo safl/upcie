@@ -29,6 +29,24 @@
 #define IDENTIFY_OFFSET 0x2000 /* 8 KiB into VRAM, arbitrary */
 #define WRITE_NBYTES 4096u
 
+static uint8_t
+pattern_at(size_t i)
+{
+	return (uint8_t)(0xA5 ^ (i & 0xFF));
+}
+
+static int
+pattern_differs(const uint8_t *buf, size_t nbytes)
+{
+	for (size_t i = 0; i < nbytes; i++) {
+		if (buf[i] != pattern_at(i)) {
+			return 1;
+		}
+	}
+
+	return 0;
+}
+
 static int
 open_gpu_and_import_bar(struct iommufd *iommufd, const char *gpu_cdev, uint32_t bar_index,
 			uint64_t bar_size, struct vfio_cdev *dev_out, struct dmamem *bar_dmem_out,
@@ -186,26 +204,37 @@ main(int argc, char *argv[])
 		goto out_ctrlr;
 	}
 
-	/* Peek at the VRAM at IDENTIFY_OFFSET via the BAR mmap and confirm the
-	 * identify data landed. The identify buffer layout:
-	 *   [4..23]  SN  (20 bytes)
-	 *   [24..63] MN  (40 bytes)
-	 *   [64..71] FR  (8 bytes)
+	/*
+	 * The identify data in VRAM must equal an identify of the same controller
+	 * into host memory. A BAR that is no plain window onto VRAM reads back
+	 * something else, and a check of a single byte would not see it.
 	 */
 	{
 		uint8_t *view = (uint8_t *)gpu_bar_va + IDENTIFY_OFFSET;
-		char sn[21] = {0}, mn[41] = {0}, fr[9] = {0};
+		size_t host_off = 0;
+		uint8_t *host;
 
-		memcpy(sn, view + 4, 20);
-		memcpy(mn, view + 24, 40);
-		memcpy(fr, view + 64, 8);
-		printf("VRAM peek: SN='%.20s' MN='%.40s' FR='%.8s'\n", sn, mn, fr);
-
-		if (sn[0] == 0 || (sn[0] == (char)0x00 && sn[1] == 0)) {
-			fprintf(stderr, "FAIL: VRAM at IDENTIFY_OFFSET still zeroed after DMA\n");
+		err = dmamem_heap_alloc_aligned(&admin_heap, 4096, 4096, &host_off);
+		if (err) {
+			fprintf(stderr, "FAIL: dmamem_heap_alloc_aligned(identify) err(%d)\n",
+				err);
+			goto out_ctrlr;
+		}
+		host = dmamem_heap_at_va(&admin_heap, host_off);
+		err = nvme_min_identify(&ctrlr, 0, 1, dmamem_heap_at_iova(&admin_heap, host_off));
+		if (err) {
+			fprintf(stderr, "FAIL: nvme_min_identify(host) err(%d)\n", err);
+			goto out_ctrlr;
+		}
+		printf("VRAM peek: SN='%.20s' host SN='%.20s'\n", (char *)view + 4,
+		       (char *)host + 4);
+		if (memcmp(view, host, 4096)) {
+			fprintf(stderr,
+				"FAIL: the identify data in VRAM differs from the host's\n");
 			err = -EIO;
 			goto out_ctrlr;
 		}
+		dmamem_heap_free(&admin_heap, host_off);
 	}
 
 	printf("OK: NVMe DMAed IDENTIFY response into GPU VRAM through iommufd IOAS\n");
@@ -251,7 +280,7 @@ main(int argc, char *argv[])
 
 		/* Prime the VRAM source with a recognizable pattern. */
 		for (size_t i = 0; i < WRITE_NBYTES; i++) {
-			vram[i] = (uint8_t)(0xA5 ^ (i & 0xFF));
+			vram[i] = pattern_at(i);
 		}
 
 		/* WRITE LBA 0 from VRAM: the controller reads GPU memory. */
@@ -270,14 +299,13 @@ main(int argc, char *argv[])
 				  dmamem_heap_at_iova(&admin_heap, verify_off), WRITE_NBYTES);
 		if (err) {
 			fprintf(stderr, "FAIL: verify READ LBA 0 err(%d)\n", err);
-		} else if (memcmp(verify_va, vram, WRITE_NBYTES) == 0) {
+		} else if (pattern_differs(verify_va, WRITE_NBYTES) == 0) {
 			printf("OK: NVMe WRITE from VRAM round-tripped through LBA 0"
 			       " (device read GPU memory over PCIe)\n");
 		} else {
 			fprintf(stderr, "FAIL: LBA 0 readback does not match the VRAM pattern\n");
 			err = -EIO;
 		}
-
 	}
 
 out_ctrlr:
