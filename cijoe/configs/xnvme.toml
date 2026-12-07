@@ -11,3 +11,4 @@ path = "{{ local.env.HOME }}/git/xnvme"
 uri = "0000:01:00.0"
 nsid = 1
 labels = ["dev", "pcie", "nvm"]
+driver_attachment = "userspace"
