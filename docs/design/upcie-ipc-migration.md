@@ -46,9 +46,9 @@ threads, so xNVMe serialises its idle check with its requests.
 
 ## 2. xNVMe and HOMI
 
-xNVMe ships its client and server together, and serves the old socket beside
-the new one for one release, as section 3 of `device-servers.md` says. The
-order of xNVMe pull requests:
+xNVMe ships its client and server together, and drops the old socket in the
+release that moves HOMI to the new protocol, as section 3 of
+`device-servers.md` says. The order of xNVMe pull requests:
 
 1. Build against uPCIe's `wip`, and bump `subprojects/upcie.wrap` to the
    release of section 1 once it exists. The NVMe backend opens a `struct upcie_aspace` with the heap's memory, opens
@@ -153,10 +153,10 @@ order of xNVMe pull requests:
    the client's own queues alone, since a dma-buf outlives the queues.
 7. `libxnvme_cplane.h` over the observer STATUS, with its signatures
    unchanged. It can land before step 5.
-8. One release later, the removal of the `nvme_cplane` listener, the
-   fallback and the raw `nvme_cplane` tests. Since step 5 serves the process
-   itself, nothing in xNVMe uses `nvme_cplane_iommu_*` any more, and xNVMe
-   removes `nvme_cplane.h` after this step.
+8. The removal of the `nvme_cplane` listener, the fallback and the raw
+   `nvme_cplane` tests, in the same xNVMe release as step 5. Since step 5
+   serves the process itself, nothing in xNVMe uses `nvme_cplane_iommu_*`
+   any more, and xNVMe removes `nvme_cplane.h` in this step.
 
 xNVMe copied `include/upcie/nvme/` unchanged into its upcie backend, private
 and not installed, before step 5, and uPCIe removed it. The NVMe domain,

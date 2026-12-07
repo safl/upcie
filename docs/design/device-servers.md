@@ -434,9 +434,9 @@ sub-range grant of a BAR is the first candidate.
 operation numbers, not the socket. A server serves both, each on a socket of
 its own, while its clients move to `upcie_ipc.h`, and `nvme_cplane.h` stays
 unchanged until no client uses it. xNVMe ships its client and server
-together, so HOMI's clients move in one xNVMe release, and HOMI serves the
-old socket for one release more for clients built against the release
-before.
+together, so HOMI's clients move in one xNVMe release. That release drops
+the old socket, so a client built against an earlier xNVMe release does not
+connect to its HOMI, and a host upgrades the client and the server together.
 
 ### Serving a virtual machine
 
