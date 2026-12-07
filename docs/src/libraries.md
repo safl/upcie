@@ -86,6 +86,10 @@ The descriptions below follow the bottom-up layering.
   every flavour, and which applies follows the shape of the region: arithmetic
   from a base where it resolves as one contiguous range, a registry lookup
   where it resolves per granule.
+  A device without an IOMMU consumes physical addresses, so a hugepage region
+  mapped through iommufd for it is switched to them with
+  `dmamem_resolve_noiommu()` once the device is attached: the mapping then only
+  pins the pages.
 
 `dmamem_registry.h`
 : Resolves arbitrarily many registered regions through a granule-indexed

@@ -57,6 +57,7 @@ dmamem_from_hostmem_iommufd(struct dmamem *dmem, struct iommufd *iommufd,
 	dmem->cpu_va = hp->virt;
 	dmem->base_va = dmem->cpu_va;
 	dmem->size = hp->size;
+	dmem->hugepgsz = hp->config ? (size_t)hp->config->hugepgsz : 0;
 	dmem->iommufd = iommufd;
 	dmem->backing = DMAMEM_BACKING_HOSTMEM;
 	dmem->translator = DMAMEM_XLATE_ARITHMETIC;
