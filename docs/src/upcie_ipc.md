@@ -272,10 +272,32 @@ arrangement and the IOVA policy. A server MUST answer
 `UPCIE_IPC_OP_DEVICE_GET_REGION_INFO`, `UPCIE_IPC_OP_DEVICE_REGION_EXPORT`,
 `UPCIE_IPC_OP_DEVICE_RESET`, `UPCIE_IPC_OP_DMA_MAP`, `UPCIE_IPC_OP_MAP_REPORT`
 and `UPCIE_IPC_OP_CHANNEL_CREATE` with `EPERM` for a device the client is not
-attached to.
+attached to. The client stays attached until `UPCIE_IPC_OP_DETACH` for the
+device succeeds, or the connection closes.
 
 When the connection closes, the server releases what the client held, in
 section 10.
+
+### Devices that come and go
+
+A server MAY add a device, and MAY remove one, at any time, as when a device
+is plugged in or unplugged. It adds a device at the lowest free index and
+sends every connected client an `UPCIE_IPC_OP_DEVICE_EVENT` notice with
+`UPCIE_IPC_DEVICE_EVENT_ADDED`, as section 7 says.
+
+Before it removes a device that is still there, the server stops the device's
+DMA. Its domain fails what the device held of each client, and puts the
+regions the requests held, as section 11 says. The server then marks the
+device `UPCIE_IPC_DEV_FLAG_REMOVED` in the status, and sends every connected
+client an `UPCIE_IPC_OP_DEVICE_EVENT` notice with
+`UPCIE_IPC_DEVICE_EVENT_REMOVED`. From then on it answers every operation that
+names the device with `ENODEV`, except `UPCIE_IPC_OP_DETACH` and
+`UPCIE_IPC_OP_CHANNEL_DESTROY`.
+
+A removed device's index is free once no client is attached to it. Until
+then, the server MUST NOT give the index to another device, so that an index
+never names two devices to one client. A client attached to a removed device
+destroys its channels on it and detaches, or closes the connection.
 
 ## 6. Operations
 
@@ -313,7 +335,7 @@ operation says so.
 |---|---|---|
 | `EPROTO` | yes | the message is not a command, the command comes before `VERSION`, or a `VERSION` comes after it |
 | `EINVAL` | no | the command is shorter than its operation's structure |
-| `ENODEV` | no | `DEVICE_GET_INFO`, `DEVICE_GET_REGION_INFO`, `DEVICE_REGION_EXPORT`, `DEVICE_RESET`, `ATTACH`, `DMA_MAP`, `MAP_REPORT`, `CHANNEL_CREATE`, or a `DOMAIN` command that acts on a device, names no device with `dev_index` |
+| `ENODEV` | no | `DEVICE_GET_INFO`, `DEVICE_GET_REGION_INFO`, `DEVICE_REGION_EXPORT`, `DEVICE_RESET`, `ATTACH`, `DETACH`, `DMA_MAP`, `MAP_REPORT`, `CHANNEL_CREATE`, or a `DOMAIN` command that acts on a device, names no device with `dev_index`; every one but `DETACH`, a device marked `UPCIE_IPC_DEV_FLAG_REMOVED` too |
 | `EIO` | no | `DEVICE_GET_REGION_INFO`, `DEVICE_REGION_EXPORT`, `ATTACH`, `DMA_MAP`, `CHANNEL_CREATE`, or a `DOMAIN` command that acts on a device, names a device marked `UPCIE_IPC_DEV_FLAG_FAILED`, as section 10 says |
 | `EPERM` | no | an observer sends an operation it may not send, or a client sends an operation that needs it attached, as section 5 says, and is not |
 | `ENOSYS` | no | the server does not know the operation |
@@ -655,7 +677,9 @@ Under `UPCIE_IPC_IOVA_POLICY_VA` the heap's IOVA is the server's address of
 it, and a description by base address names that address. A client that maps
 memory at an IOVA equal to its own address SHOULD map the heap at the
 server's address, so that the client's memory and the heap do not collide in
-the address space.
+the address space. A client in the server's own process finds that address
+taken by the server's own mapping of the heap, which keeps the client's memory
+from those addresses just the same.
 
 ```{literalinclude} ../../include/upcie/upcie_ipc_msg.h
 :language: c
@@ -680,6 +704,25 @@ the address space.
 :start-at: "enum upcie_ipc_arrangement {"
 :end-at: "};"
 ```
+
+### UPCIE_IPC_OP_DETACH
+
+The client ends its attachment to the device that `dev_index` names. The
+command and the reply are the header alone. The client MUST have destroyed
+its channels on the device first. The client's mappings and heap allocations
+stay, since they belong to the address space and the connection, and are
+released with the connection or with `UPCIE_IPC_OP_DMA_UNMAP`,
+`UPCIE_IPC_OP_MAP_REPORT` and `UPCIE_IPC_OP_HEAP_FREE`. A later
+`UPCIE_IPC_OP_ATTACH` of the device is a first one again. A client MAY detach
+from a device marked `UPCIE_IPC_DEV_FLAG_REMOVED`, which frees its index once
+no other client is attached.
+
+Its own statuses:
+
+* `EBUSY`: the client has a channel on the device, or the server's domain still
+  holds something of the client's for the device, as a queue it made for it.
+
+A refused `UPCIE_IPC_OP_DETACH` changes nothing of the client's.
 
 ### UPCIE_IPC_OP_HEAP_ALLOC
 
@@ -944,8 +987,20 @@ A server MAY send a client a notice, a command with
 `UPCIE_IPC_HDR_FLAG_NO_REPLY`, at any time. A client MUST handle a notice
 that arrives while it waits for a reply, and wait on. A server MUST NOT send
 a command that wants a reply, and MUST NOT wait for a client on the
-connection. This version defines no notice of its own; a domain MAY define
-notices. A client MUST ignore a notice it does not know.
+connection. This version defines one notice, `UPCIE_IPC_OP_DEVICE_EVENT`, and a
+domain MAY define notices of its own. A client MUST ignore a notice it does
+not know.
+
+A server sends `UPCIE_IPC_OP_DEVICE_EVENT` to every connected client, observers
+included, when it adds or removes a device, as section 5 says. `dev_index`
+names the device, `event` says what happened, and `bdf` names the device as
+the status does. A server MUST NOT drop it.
+
+```{literalinclude} ../../include/upcie/upcie_ipc_msg.h
+:language: c
+:start-at: "/** In a UPCIE_IPC_OP_DEVICE_EVENT: a device was added"
+:end-at: "};"
+```
 
 A client's commands MUST want a reply, with one exception: a client MAY post a
 `UPCIE_IPC_OP_DOMAIN` command, with `UPCIE_IPC_HDR_FLAG_NO_REPLY`, where the

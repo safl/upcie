@@ -613,6 +613,15 @@ struct upcie_server_domain {
 		      uint8_t arrangement);
 
 	/**
+	 * Called for UPCIE_IPC_OP_DETACH of a device by a client that has no
+	 * channel on it, before the base ends the attachment; undo what attach
+	 * did. Return 0, or a negative errno, as -EBUSY while the client holds
+	 * something of the domain's on the device, and the attachment stays.
+	 * NULL ends every attachment
+	 */
+	int (*detach)(void *arg, struct upcie_server_conn *conn, uint32_t dev_index);
+
+	/**
 	 * A slot of a channel's submission ring, a power of two of at least
 	 * UPCIE_IPC_CHANNEL_SLOT_NBYTES_MIN; 0 when the domain takes no requests
 	 */
@@ -697,8 +706,9 @@ struct upcie_server_domain {
  * outbox_max_nbytes.
  *
  * The server adds its devices with upcie_server_dev_add(), or sets ndevs and
- * devs itself, sets its address space in aspaces[0] with
- * upcie_server_use_aspace(), or aspace_fd and ops itself, sets heap,
+ * devs itself before the first step, and adds and removes devices at any time
+ * with upcie_server_dev_add() and upcie_server_dev_remove(). It sets its address space in
+ * aspaces[0] with upcie_server_use_aspace(), or aspace_fd and ops itself, sets heap,
  * heap_desc_offset, domain and admit, and adds address spaces with
  * upcie_server_aspace_add(), after
  * upcie_server_init() and before the first step. upcie_server_send() and
@@ -1481,6 +1491,16 @@ upcie_server_aspace_add(struct upcie_server *srv, uint8_t kind, uint8_t iova_pol
 }
 
 /**
+ * Whether a device is at the index, not removed
+ */
+static inline int
+upcie_server_dev_present(const struct upcie_server *srv, uint32_t dev_index)
+{
+	return (dev_index < srv->ndevs) &&
+	       !(srv->devs[dev_index].status.flags & UPCIE_IPC_DEV_FLAG_REMOVED);
+}
+
+/**
  * Remove an address space that upcie_server_aspace_add() added, once no
  * device, attachment or mapping is in it, as after the release of its last
  * client; with the base's lock held
@@ -1495,7 +1515,7 @@ upcie_server_aspace_remove(struct upcie_server *srv, uint8_t aspace)
 		return -EINVAL;
 	}
 	for (uint32_t d = 0; d < srv->ndevs; ++d) {
-		if (srv->devs[d].status.aspace == aspace) {
+		if (upcie_server_dev_present(srv, d) && (srv->devs[d].status.aspace == aspace)) {
 			return -EBUSY;
 		}
 	}
@@ -1523,33 +1543,98 @@ upcie_server_aspace_remove(struct upcie_server *srv, uint8_t aspace)
 	return 0;
 }
 
+static inline int
+upcie_server_notice(struct upcie_server *srv, struct upcie_server_conn *conn,
+		    struct upcie_ipc_hdr *msg, uint32_t drop_at);
+
 /**
- * Serve a device the server opened, as the next device index; before the
- * first step
+ * Whether a client is attached to the device at the index, a client whose
+ * release waits for its regions included
+ */
+static inline int
+upcie_server_dev_held(const struct upcie_server *srv, uint32_t dev_index)
+{
+	for (int c = 0; c < UPCIE_SERVER_CONNS_MAX; ++c) {
+		const struct upcie_server_conn *conn = &srv->conns[c];
+
+		// A released client keeps its devs until the slot is taken again
+		if (((conn->sock >= 0) || conn->maps) && (conn->devs & (1ULL << dev_index))) {
+			return 1;
+		}
+	}
+
+	return 0;
+}
+
+/**
+ * Tell every connected client that a device was added or removed; with the
+ * base's lock held
+ */
+static inline void
+upcie_server_dev_event(struct upcie_server *srv, uint32_t dev_index, uint32_t event)
+{
+	for (int c = 0; c < UPCIE_SERVER_CONNS_MAX; ++c) {
+		struct upcie_server_conn *conn = &srv->conns[c];
+		struct upcie_ipc_device_event msg = {
+			.hdr = {.op = UPCIE_IPC_OP_DEVICE_EVENT,
+				.nbytes = sizeof(msg),
+				.dev_index = dev_index},
+			.event = event,
+		};
+
+		if ((conn->sock < 0) || conn->closing || !conn->version_done) {
+			continue;
+		}
+		snprintf(msg.bdf, sizeof(msg.bdf), "%s", srv->devs[dev_index].status.bdf);
+		upcie_server_notice(srv, conn, &msg.hdr, 0);
+	}
+}
+
+/**
+ * Serve a device the server opened, at the lowest free device index; at any
+ * time, from any thread and from inside a callback
  *
- * The status, the device information and the properties are filled from it,
- * and the base answers UPCIE_IPC_OP_DEVICE_GET_REGION_INFO and
- * UPCIE_IPC_OP_DEVICE_RESET from it where the domain does not, and clears Bus
- * Master Enable through it. The device stays the caller's, open until the
- * server ends.
+ * An index is free when no device was added at it, or when its device was
+ * removed and no client is attached to it any more. The status, the device
+ * information and the properties are filled from the device, and the base
+ * answers UPCIE_IPC_OP_DEVICE_GET_REGION_INFO and UPCIE_IPC_OP_DEVICE_RESET
+ * from it where the domain does not, and clears Bus Master Enable through it.
+ * Every connected client is sent UPCIE_IPC_OP_DEVICE_EVENT with
+ * UPCIE_IPC_DEVICE_EVENT_ADDED. The device stays the caller's, open until the
+ * server ends or upcie_server_dev_remove() returns.
  *
- * @return The device index, -ENOSPC when the server serves as many as it can,
- *         or the errno of upcie_device_info()
+ * @return The device index, -ENOSPC when no index is free, the errno of
+ *         upcie_device_info(), or a negative errno when taking the base's lock
+ *         failed
  */
 static inline int
 upcie_server_dev_add(struct upcie_server *srv, struct upcie_device *device)
 {
 	struct upcie_server_dev *d;
-	int err;
+	uint32_t index;
+	int locked, err;
 
-	if (srv->ndevs >= UPCIE_SERVER_DEVS_MAX) {
-		return -ENOSPC;
+	// Error-checking, so a callback, which holds the lock, gets EDEADLK
+	locked = pthread_mutex_lock(&srv->lock);
+	if (locked && (locked != EDEADLK)) {
+		return -locked;
 	}
-	d = &srv->devs[srv->ndevs];
+	for (index = 0; index < srv->ndevs; ++index) {
+		if ((srv->devs[index].status.flags & UPCIE_IPC_DEV_FLAG_REMOVED) &&
+		    !upcie_server_dev_held(srv, index)) {
+			break;
+		}
+	}
+	if (index >= UPCIE_SERVER_DEVS_MAX) {
+		err = -ENOSPC;
+		goto out;
+	}
+	d = &srv->devs[index];
 	memset(d, 0, sizeof(*d));
 	err = upcie_device_info(device, &d->info);
 	if (err) {
-		return err;
+		d->status.flags = UPCIE_IPC_DEV_FLAG_REMOVED;
+		goto out;
 	}
 	d->device = device;
 	snprintf(d->status.bdf, sizeof(d->status.bdf), "%s", device->func.bdf);
@@ -1565,9 +1650,57 @@ upcie_server_dev_add(struct upcie_server *srv, struct upcie_device *device)
 	d->props.device_id = device->func.ident.device_id;
 	d->props.class_code = device->func.ident.classcode & 0xFFFFFF;
 	d->props.numa_node = -1;
-	srv->ndevs += 1;
+	if (index == srv->ndevs) {
+		srv->ndevs += 1;
+	}
+	upcie_server_dev_event(srv, index, UPCIE_IPC_DEVICE_EVENT_ADDED);
+	err = (int)index;
+out:
+	if (!locked) {
+		pthread_mutex_unlock(&srv->lock);
+	}
 
-	return (int)(srv->ndevs - 1);
+	return err;
+}
+
+/**
+ * Stop serving a device, as when it was unplugged; at any time, from any
+ * thread and from inside a callback
+ *
+ * The server first stops the device's DMA, when the device is still there,
+ * and has its domain fail what the device held of every client. The base then
+ * marks the device UPCIE_IPC_DEV_FLAG_REMOVED, answers every operation that
+ * names it with ENODEV, but UPCIE_IPC_OP_DETACH and
+ * UPCIE_IPC_OP_CHANNEL_DESTROY, and sends every connected client
+ * UPCIE_IPC_OP_DEVICE_EVENT with UPCIE_IPC_DEVICE_EVENT_REMOVED. The index
+ * stays the removed device's until no client is attached to it; only then may
+ * upcie_server_dev_add() give it to another device. The device is the
+ * caller's to close once this returns.
+ *
+ * @return 0 on success, -ENODEV for an index with no device, or a negative
+ *         errno when taking the base's lock failed
+ */
+static inline int
+upcie_server_dev_remove(struct upcie_server *srv, uint32_t dev_index)
+{
+	int locked, err = 0;
+
+	locked = pthread_mutex_lock(&srv->lock);
+	if (locked && (locked != EDEADLK)) {
+		return -locked;
+	}
+	if (!upcie_server_dev_present(srv, dev_index)) {
+		err = -ENODEV;
+	} else {
+		srv->devs[dev_index].status.flags |= UPCIE_IPC_DEV_FLAG_REMOVED;
+		srv->devs[dev_index].device = NULL;
+		upcie_server_dev_event(srv, dev_index, UPCIE_IPC_DEVICE_EVENT_REMOVED);
+	}
+	if (!locked) {
+		pthread_mutex_unlock(&srv->lock);
+	}
+
+	return err;
 }
 
 /**
@@ -1583,7 +1716,7 @@ upcie_server_dev_add(struct upcie_server *srv, struct upcie_device *device)
 static inline int
 upcie_server_dev_aspace(struct upcie_server *srv, uint32_t dev_index, uint8_t aspace)
 {
-	if (dev_index >= srv->ndevs) {
+	if (!upcie_server_dev_present(srv, dev_index)) {
 		return -ENODEV;
 	}
 	if ((aspace >= srv->naspaces) || !srv->aspaces[aspace].kind) {
@@ -1704,7 +1837,8 @@ upcie_server_devices_stop(struct upcie_server *srv, struct upcie_server_conn *co
 	for (uint32_t i = 0; i < srv->ndevs; ++i) {
 		int err = -ENOSYS;
 
-		if (!(conn->devs & (1ULL << i))) {
+		// The server stopped a removed device before it removed it
+		if (!(conn->devs & (1ULL << i)) || !upcie_server_dev_present(srv, i)) {
 			continue;
 		}
 		if (srv->domain.stop) {
@@ -2165,7 +2299,10 @@ upcie_server_status_fill(struct upcie_server *srv, const struct upcie_server_con
 		*aspace = srv->aspaces[a];
 		aspace->ndevs = 0;
 		for (uint32_t d = 0; d < srv->ndevs; ++d) {
-			aspace->ndevs += (srv->devs[d].status.aspace == a) ? 1 : 0;
+			aspace->ndevs += (upcie_server_dev_present(srv, d) &&
+					  (srv->devs[d].status.aspace == a))
+						 ? 1
+						 : 0;
 		}
 		if ((srv->aspace_flags[a] & UPCIE_SERVER_ASPACE_HEAP) && srv->heap) {
 			aspace->heap_nbytes = srv->heap->dmem->size;
@@ -2497,7 +2634,7 @@ static inline int
 upcie_server_dev_check(const struct upcie_server *srv, const struct upcie_server_conn *conn,
 		       uint32_t dev_index)
 {
-	if (dev_index >= srv->ndevs) {
+	if (!upcie_server_dev_present(srv, dev_index)) {
 		return -ENODEV;
 	}
 	if (!(conn->devs & (1ULL << dev_index))) {
@@ -2520,19 +2657,20 @@ upcie_server_dev_check(const struct upcie_server *srv, const struct upcie_server
 static inline int
 upcie_server_dev_recovered(struct upcie_server *srv, uint32_t dev_index)
 {
-	int locked = pthread_mutex_lock(&srv->lock);
+	int locked = pthread_mutex_lock(&srv->lock), err;
 
 	if (locked && (locked != EDEADLK)) {
 		return -locked;
 	}
-	if (dev_index < srv->ndevs) {
+	err = upcie_server_dev_present(srv, dev_index) ? 0 : -ENODEV;
+	if (!err) {
 		srv->devs[dev_index].status.flags &= ~UPCIE_IPC_DEV_FLAG_FAILED;
 	}
 	if (!locked) {
 		pthread_mutex_unlock(&srv->lock);
 	}
 
-	return (dev_index < srv->ndevs) ? 0 : -ENODEV;
+	return err;
 }
 
 static inline struct upcie_server_channel *
@@ -2555,8 +2693,11 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 	if ((cmd.op == UPCIE_IPC_OP_DEVICE_GET_INFO) || (cmd.op == UPCIE_IPC_OP_DEVICE_RESET) ||
 	    (cmd.op == UPCIE_IPC_OP_DEVICE_GET_REGION_INFO) || (cmd.op == UPCIE_IPC_OP_ATTACH) ||
 	    (cmd.op == UPCIE_IPC_OP_CHANNEL_CREATE) || (cmd.op == UPCIE_IPC_OP_DMA_MAP) ||
-	    (cmd.op == UPCIE_IPC_OP_MAP_REPORT) || (cmd.op == UPCIE_IPC_OP_DEVICE_REGION_EXPORT)) {
-		if (cmd.dev_index >= srv->ndevs) {
+	    (cmd.op == UPCIE_IPC_OP_MAP_REPORT) || (cmd.op == UPCIE_IPC_OP_DEVICE_REGION_EXPORT) ||
+	    (cmd.op == UPCIE_IPC_OP_DETACH)) {
+		if ((cmd.dev_index >= srv->ndevs) ||
+		    (!upcie_server_dev_present(srv, cmd.dev_index) &&
+		     (cmd.op != UPCIE_IPC_OP_DETACH))) {
 			return -ENODEV;
 		}
 		// ATTACH of a failed device fails, so its reset needs no attachment
@@ -2746,6 +2887,23 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 		}
 		return sizeof(*attach);
 	}
+
+	case UPCIE_IPC_OP_DETACH:
+		for (int i = 0; i < UPCIE_SERVER_CHANNELS_MAX; ++i) {
+			if (conn->channels[i] && (conn->channels[i]->dev_index == cmd.dev_index)) {
+				return -EBUSY;
+			}
+		}
+		if (srv->domain.detach) {
+			int err = srv->domain.detach(srv->domain.arg, conn, cmd.dev_index);
+
+			if (err) {
+				return err;
+			}
+		}
+		conn->devs &= ~(1ULL << cmd.dev_index);
+		conn->aspaces[cmd.dev_index] = 0;
+		return sizeof(*msg);
 
 	case UPCIE_IPC_OP_HEAP_ALLOC:
 	case UPCIE_IPC_OP_HEAP_FREE: {
@@ -4089,6 +4247,41 @@ upcie_server_connect_local(struct upcie_server *srv, struct upcie_ipc_conn *conn
 	}
 
 	return err;
+}
+
+/**
+ * Close a client of upcie_server_connect_local(), and step the server for it
+ *
+ * The client's socket is closed and the server stepped with what is ready
+ * then, the client's end included, so the server starts its release without
+ * waiting for the process to step it. The rest is as for any client: when the
+ * domain's release answers later, the release finishes once it does.
+ *
+ * @param srv The server
+ * @param conn The connection that upcie_server_connect_local() set up
+ *
+ * @return 0, or a negative errno of poll()
+ */
+static inline int
+upcie_server_disconnect_local(struct upcie_server *srv, struct upcie_ipc_conn *conn)
+{
+	struct pollfd fds[UPCIE_SERVER_CONNS_MAX + 2];
+	int n, ready;
+
+	upcie_ipc_conn_close(conn);
+
+	n = upcie_server_pollfds(srv, fds, UPCIE_SERVER_CONNS_MAX + 2);
+	ready = poll(fds, (nfds_t)n, 0);
+	if (ready < 0) {
+		return (errno == EINTR) ? 0 : -errno;
+	}
+	for (int i = 0; i < n; ++i) {
+		if (fds[i].revents) {
+			upcie_server_step(srv, fds[i].fd, fds[i].revents);
+		}
+	}
+
+	return 0;
 }
 
 #endif /* __UPCIE_SERVER_H */
