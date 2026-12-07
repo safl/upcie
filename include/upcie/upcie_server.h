@@ -3885,7 +3885,8 @@ upcie_server_type1_dma_map(void *arg, int fd, const struct upcie_ipc_dma_map *cm
 }
 
 /**
- * Remove a mapping made by upcie_server_type1_dma_map()
+ * Remove a mapping made by upcie_server_type1_dma_map(), or one a client made
+ * through the passed container and reported
  */
 static inline int
 upcie_server_type1_dma_unmap(void *arg, const struct upcie_server_map *map)
@@ -3895,7 +3896,7 @@ upcie_server_type1_dma_unmap(void *arg, const struct upcie_server_map *map)
 	struct vfio_iommu_type1_dma_unmap unmap = {.argsz = sizeof(unmap)};
 	int err = 0;
 
-	if (!m) {
+	if (!m && !map->reported) {
 		return -EINVAL;
 	}
 	unmap.iova = map->status.iova;
@@ -3903,8 +3904,10 @@ upcie_server_type1_dma_unmap(void *arg, const struct upcie_server_map *map)
 	if (vfio_iommu_unmap_dma(srv->container, &unmap) < 0) {
 		err = -errno;
 	}
-	munmap(m->va, m->nbytes);
-	free(m);
+	if (m) {
+		munmap(m->va, m->nbytes);
+		free(m);
+	}
 
 	return err;
 }
@@ -3977,7 +3980,9 @@ upcie_server_use_iommufd(struct upcie_server *srv, struct iommufd *iommufd,
  *
  * @param iova_policy UPCIE_IPC_IOVA_POLICY_VA or UPCIE_IPC_IOVA_POLICY_ALLOC
  *                    for an iommufd; the others take theirs from the kind
- * @param pass_fd     For an iommufd, as upcie_server_use_iommufd() takes it
+ * @param pass_fd     For an iommufd or a type1 container, whether
+ *                    UPCIE_IPC_OP_ATTACH passes its descriptor, as
+ *                    upcie_server_use_iommufd() takes it
  */
 static inline void
 upcie_server_use_aspace(struct upcie_server *srv, struct upcie_aspace *aspace,
@@ -4000,6 +4005,7 @@ upcie_server_use_aspace(struct upcie_server *srv, struct upcie_aspace *aspace,
 	srv->aspace_fd = -1;
 	memset(&srv->ops, 0, sizeof(srv->ops));
 	if (aspace->kind == UPCIE_IPC_ASPACE_KIND_TYPE1) {
+		srv->aspace_fd = pass_fd ? aspace->container.fd : -1;
 		srv->container = &aspace->container;
 		srv->ops = (struct upcie_server_aspace_ops){
 			.dma_map = upcie_server_type1_dma_map,
