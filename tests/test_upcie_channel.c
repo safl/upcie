@@ -5022,7 +5022,12 @@ test_the_mappers_of_an_address_space(void)
 	cmd.offset = 0;
 	err = upcie_server_iommufd_dma_map(&srv, fd, &cmd, 0, UPCIE_IPC_IOVA_POLICY_ALLOC, &iova,
 					   &desc, &cookie);
+#ifdef IOMMU_IOAS_MAP_FILE
 	if ((err == -EOPNOTSUPP) || !err) {
+#else
+	// Headers without the ioctl give iommufd_ioas_map_file() a stub that returns -ENOTSUP
+	if (err != -ENOTSUP) {
+#endif
 		printf("# FAILED: iommufd, a dma-buf; err(%d)\n", err);
 		return -1;
 	}
