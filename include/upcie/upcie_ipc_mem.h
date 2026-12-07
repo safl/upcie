@@ -26,7 +26,13 @@
  * the memory is mapped once. Memory in the heap is reachable from the start,
  * and registering it only takes a reference.
  *
- * Registration is not thread-safe, as for the registry; translation is.
+ * Allocations from the heap of up to half of UPCIE_IPC_MEM_CHUNK_NBYTES are
+ * carved from chunks of that size, each one allocation of the server's, since
+ * the server limits the regions a client holds. A larger allocation is a chunk
+ * of its own size.
+ *
+ * Registration and allocation are not thread-safe, as for the registry;
+ * translation is.
  *
  * @file upcie_ipc_mem.h
  * @version 0.13.0
@@ -47,6 +53,25 @@ struct upcie_ipc_mem_map {
 	struct upcie_ipc_mem_map *next; ///< List linkage
 };
 
+/**
+ * A chunk of the server's heap, from which upcie_ipc_mem_heap_alloc() carves
+ */
+struct upcie_ipc_mem_chunk {
+	uint64_t vaddr;                   ///< Start, in this process's mapping of the heap
+	uint64_t nbytes;                  ///< Length
+	uint64_t region;                  ///< Its region handle
+	struct dmamem dmem;               ///< Only the size, which heap carves
+	struct dmamem_heap heap;          ///< The allocations carved from the chunk
+	uint32_t nallocs;                 ///< The allocations not yet freed
+	struct upcie_ipc_mem_chunk *next; ///< List linkage
+};
+
+/**
+ * The size of the chunks upcie_ipc_mem_heap_alloc() takes from the server's
+ * heap and carves allocations of up to half of it from
+ */
+#define UPCIE_IPC_MEM_CHUNK_NBYTES (2ULL << 20)
+
 /** Devices one upcie_ipc_mem attaches, as many as a server of upcie_server.h serves */
 #define UPCIE_IPC_MEM_DEVS_MAX 64
 
@@ -63,6 +88,7 @@ struct upcie_ipc_mem {
 	struct iommufd aspace;
 	struct dmamem_registry_registration *heap_reg; ///< The heap's own registration
 	struct upcie_ipc_mem_map *maps;                ///< Mappings made by this client
+	struct upcie_ipc_mem_chunk *chunks;            ///< Chunks of the heap, newest first
 	uint32_t devs[UPCIE_IPC_MEM_DEVS_MAX];         ///< The attached devices
 	uint32_t ndevs;                                ///< Entries in devs
 	uint32_t dev_index; ///< The device requests name: an attached one, else the last
@@ -447,7 +473,8 @@ upcie_ipc_mem_map_pages(struct upcie_ipc_mem *mem, void *vaddr, uint64_t nbytes,
 }
 
 /**
- * Undo what this client mapped, unmap the heap, and close the descriptors
+ * Undo what this client mapped, hand the chunks of the heap back, unmap the
+ * heap, and close the descriptors
  *
  * The connection stays open. The caller must quiesce I/O over the memory
  * first, as for dmamem_unregister().
@@ -455,6 +482,14 @@ upcie_ipc_mem_map_pages(struct upcie_ipc_mem *mem, void *vaddr, uint64_t nbytes,
 static inline void
 upcie_ipc_mem_term(struct upcie_ipc_mem *mem)
 {
+	while (mem->chunks) {
+		struct upcie_ipc_mem_chunk *c = mem->chunks;
+
+		mem->chunks = c->next;
+		upcie_ipc_conn_heap_free(mem->conn, c->vaddr - (uint64_t)mem->heap);
+		dmamem_heap_term(&c->heap);
+		free(c);
+	}
 	while (mem->maps) {
 		struct upcie_ipc_mem_map *map = mem->maps;
 		int err;
@@ -855,9 +890,9 @@ upcie_ipc_mem_register(struct upcie_ipc_mem *mem, void *vaddr, uint64_t nbytes, 
  * @param nbytes Length of the range
  * @param buf Set to the range
  *
- * @return 0 on success, -ENOENT when no mapping with a region handle covers
- *         the range, as for memory this process mapped itself; memory from
- *         upcie_ipc_mem_heap_alloc() is named by the region it gives
+ * @return 0 on success, -ENOENT when no mapping with a region handle nor a
+ *         chunk of the heap covers the range, as for memory this process
+ *         mapped itself
  */
 static inline int
 upcie_ipc_mem_region(const struct upcie_ipc_mem *mem, const void *vaddr, uint64_t nbytes,
@@ -870,6 +905,15 @@ upcie_ipc_mem_region(const struct upcie_ipc_mem *mem, const void *vaddr, uint64_
 		    (nbytes <= map->nbytes - (va - map->vaddr))) {
 			buf->region = map->region;
 			buf->offset = va - map->vaddr;
+			buf->nbytes = nbytes;
+			return 0;
+		}
+	}
+	for (const struct upcie_ipc_mem_chunk *c = mem->chunks; c; c = c->next) {
+		if ((va >= c->vaddr) && (va - c->vaddr < c->nbytes) &&
+		    (nbytes <= c->nbytes - (va - c->vaddr))) {
+			buf->region = c->region;
+			buf->offset = va - c->vaddr;
 			buf->nbytes = nbytes;
 			return 0;
 		}
@@ -927,61 +971,144 @@ upcie_ipc_mem_unregister(struct upcie_ipc_mem *mem, void *vaddr)
 }
 
 /**
+ * A chunk of nbytes from the server's heap, at the front of mem->chunks
+ *
+ * @return The chunk, or NULL with errno set
+ */
+static inline struct upcie_ipc_mem_chunk *
+upcie_ipc_mem_chunk_alloc(struct upcie_ipc_mem *mem, uint64_t nbytes, uint64_t align)
+{
+	const uint64_t heap_nbytes = mem->attach.heap_nbytes;
+	struct upcie_ipc_mem_chunk *c;
+	uint64_t offset = 0;
+	int err;
+
+	c = calloc(1, sizeof(*c));
+	if (!c) {
+		errno = ENOMEM;
+		return NULL;
+	}
+	err = upcie_ipc_conn_heap_alloc(mem->conn, nbytes, align, &offset, &c->region);
+	if (!err && ((offset > heap_nbytes) || (nbytes > (heap_nbytes - offset)))) {
+		upcie_ipc_conn_heap_free(mem->conn, offset);
+		err = -EPROTO;
+	}
+	if (!err) {
+		c->vaddr = (uint64_t)mem->heap + offset;
+		c->nbytes = nbytes;
+		c->dmem.size = nbytes;
+		err = dmamem_heap_init(&c->heap, &c->dmem, 4096);
+		if (err) {
+			upcie_ipc_conn_heap_free(mem->conn, offset);
+		}
+	}
+	if (err) {
+		free(c);
+		errno = -err;
+		return NULL;
+	}
+	c->next = mem->chunks;
+	mem->chunks = c;
+
+	return c;
+}
+
+/**
  * Allocate memory from the server's heap
+ *
+ * An allocation of up to half of UPCIE_IPC_MEM_CHUNK_NBYTES, with an alignment
+ * of up to UPCIE_IPC_MEM_CHUNK_NBYTES, is carved from a chunk. A larger one is
+ * a chunk of its own size, and so is a small one when the server has no whole
+ * chunk left. Name the memory in requests with upcie_ipc_mem_region().
  *
  * @param mem The client's memory
  * @param nbytes Length
- * @param align Alignment, or 0 for the heap's
- * @param region Set to the allocation's region handle, which names it in
- *               requests at offset 0; or NULL
+ * @param align Alignment, or 0 for 4096
  *
  * @return The memory, reachable and translatable already, or NULL with errno
- *         set: EOPNOTSUPP without a heap, EPROTO when the server gives an
- *         offset outside the heap, otherwise as upcie_ipc_conn_heap_alloc()
+ *         set: EOPNOTSUPP without a heap, EINVAL for a zero nbytes or an
+ *         alignment that is not a power of two, EPROTO when the server gives
+ *         an offset outside the heap, otherwise as upcie_ipc_conn_heap_alloc()
  */
 static inline void *
-upcie_ipc_mem_heap_alloc(struct upcie_ipc_mem *mem, uint64_t nbytes, uint64_t align,
-			 uint64_t *region)
+upcie_ipc_mem_heap_alloc(struct upcie_ipc_mem *mem, uint64_t nbytes, uint64_t align)
 {
-	const uint64_t heap_nbytes = mem->attach.heap_nbytes;
-	uint64_t offset = 0;
-	int err;
+	const int carve = (nbytes <= UPCIE_IPC_MEM_CHUNK_NBYTES / 2) &&
+			  (align <= UPCIE_IPC_MEM_CHUNK_NBYTES);
+	struct upcie_ipc_mem_chunk *c = NULL;
+	size_t offset = 0;
+	int err = -ENOMEM;
 
 	if (!mem->heap) {
 		errno = EOPNOTSUPP;
 		return NULL;
 	}
+	align = align ? align : 4096;
+	if (!nbytes || (align & (align - 1))) {
+		errno = EINVAL;
+		return NULL;
+	}
 
-	err = upcie_ipc_conn_heap_alloc(mem->conn, nbytes, align, &offset, region);
+	for (c = mem->chunks; c && carve; c = c->next) {
+		err = dmamem_heap_alloc_aligned(&c->heap, nbytes, align, &offset);
+		if (err != -ENOMEM) {
+			break;
+		}
+	}
+	if (err == -ENOMEM) {
+		c = carve ? upcie_ipc_mem_chunk_alloc(mem, UPCIE_IPC_MEM_CHUNK_NBYTES,
+						      UPCIE_IPC_MEM_CHUNK_NBYTES)
+			  : NULL;
+		if (!c) {
+			c = upcie_ipc_mem_chunk_alloc(mem, (nbytes + 4095) & ~4095ULL, align);
+		}
+		err = c ? dmamem_heap_alloc_aligned(&c->heap, nbytes, align, &offset) : -errno;
+	}
 	if (err) {
 		errno = -err;
 		return NULL;
 	}
-	if ((offset > heap_nbytes) || (nbytes > (heap_nbytes - offset))) {
-		upcie_ipc_conn_heap_free(mem->conn, offset);
-		errno = EPROTO;
-		return NULL;
-	}
+	c->nallocs += 1;
 
-	return (uint8_t *)mem->heap + offset;
+	return (uint8_t *)c->vaddr + offset;
 }
 
 /**
  * Hand memory from upcie_ipc_mem_heap_alloc() back
  *
- * @return 0 on success, -EINVAL when vaddr is not in the heap, negative errno
- *         as upcie_ipc_conn_heap_free()
+ * A chunk with nothing left in it goes back to the server, except a whole
+ * chunk that is the only chunk, which the next allocation would ask for again.
+ *
+ * @return 0 on success, -EINVAL when vaddr is in no chunk, negative errno as
+ *         upcie_ipc_conn_heap_free()
  */
 static inline int
 upcie_ipc_mem_heap_free(struct upcie_ipc_mem *mem, void *vaddr)
 {
-	const uint64_t va = (uint64_t)vaddr, heap = (uint64_t)mem->heap;
+	const uint64_t va = (uint64_t)vaddr;
+	struct upcie_ipc_mem_chunk **prev, *c;
+	int err;
 
-	if (!mem->heap || (va < heap) || ((va - heap) >= mem->attach.heap_nbytes)) {
+	for (prev = &mem->chunks; (c = *prev); prev = &c->next) {
+		if ((va >= c->vaddr) && (va - c->vaddr < c->nbytes)) {
+			break;
+		}
+	}
+	if (!c) {
 		return -EINVAL;
 	}
+	dmamem_heap_free(&c->heap, va - c->vaddr);
+	c->nallocs -= 1;
+	if (c->nallocs ||
+	    ((c->nbytes == UPCIE_IPC_MEM_CHUNK_NBYTES) && (c == mem->chunks) && !c->next)) {
+		return 0;
+	}
+	*prev = c->next;
+	err = upcie_ipc_conn_heap_free(mem->conn, c->vaddr - (uint64_t)mem->heap);
+	dmamem_heap_term(&c->heap);
+	free(c);
 
-	return upcie_ipc_conn_heap_free(mem->conn, va - heap);
+	return err;
 }
 
 #endif /* __UPCIE_IPC_MEM_H */
