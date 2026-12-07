@@ -9,15 +9,15 @@
  * builds commands, and asks the server only to make memory reachable. This
  * file holds that part of a client, for one connection. It attaches to the
  * server's devices, maps the heap once, and makes the client's own memory
- * reachable, either with UPCIE_IPC_OP_DMA_MAP or, when the server passed the
+ * reachable: with UPCIE_IPC_OP_DMA_MAP; or, when the server passed the
  * descriptor of the address space, an iommufd or a type1 container, by mapping
- * it into the address space and reporting it with UPCIE_IPC_OP_MAP_REPORT.
+ * it into the address space and reporting it with UPCIE_IPC_OP_MAP_REPORT; or,
+ * in an address space without an IOMMU, by reporting its physical addresses
+ * with UPCIE_IPC_OP_MAP_REPORT. Every registration has a region handle.
  *
  * The devices share the address space of the first attachment, and so the
  * heap and every registration, which outlive the device they were made
  * through. A device whose attachment is in another address space is refused.
- * The protocol has no detach: upcie_ipc_mem_detach() only stops naming the
- * device, and the server holds the attachment until the connection closes.
  *
  * The heap and every registration go into the registry of one dmamem, so
  * dmamem_va_to_iova() on mem->dmem translates an address in any of them with
@@ -42,8 +42,8 @@ struct upcie_ipc_mem_map {
 	uint64_t vaddr;                 ///< Start, where the registry's backing starts
 	uint64_t nbytes;                ///< Length
 	uint64_t iova;                  ///< Where the devices reach it
-	uint64_t region;                ///< Its region handle, 0 when reported
-	int reported;                   ///< 1: mapped by this process; 0: by UPCIE_IPC_OP_DMA_MAP
+	uint64_t region;                ///< Its region handle
+	int reported; ///< 1: reported with UPCIE_IPC_OP_MAP_REPORT; 0: by UPCIE_IPC_OP_DMA_MAP
 	struct upcie_ipc_mem_map *next; ///< List linkage
 };
 
@@ -252,13 +252,14 @@ upcie_ipc_mem_unmap_type1(struct upcie_ipc_mem *mem, uint64_t iova, uint64_t nby
  */
 static inline int
 upcie_ipc_mem_map_self(struct upcie_ipc_mem *mem, void *vaddr, uint64_t nbytes, uint32_t flags,
-		       uint64_t *iova)
+		       uint64_t *iova, uint64_t *region)
 {
 	const int type1 = mem->attach.aspace_kind == UPCIE_IPC_ASPACE_KIND_TYPE1;
 	struct upcie_ipc_map_report report = {
 		.hdr = {.dev_index = mem->dev_index},
 		.nbytes = nbytes,
 		.kind = UPCIE_IPC_MAP_KIND_HOST,
+		.flags = flags & (UPCIE_IPC_DMA_MAP_FLAG_READ | UPCIE_IPC_DMA_MAP_FLAG_WRITE),
 	};
 	int err;
 
@@ -290,6 +291,7 @@ upcie_ipc_mem_map_self(struct upcie_ipc_mem *mem, void *vaddr, uint64_t nbytes, 
 
 	report.iova = *iova;
 	err = upcie_ipc_conn_map_report(mem->conn, &report);
+	*region = report.region;
 	if (err && type1) {
 		upcie_ipc_mem_unmap_type1(mem, *iova, nbytes);
 	} else if (err) {
@@ -297,6 +299,122 @@ upcie_ipc_mem_map_self(struct upcie_ipc_mem *mem, void *vaddr, uint64_t nbytes, 
 		iommufd_ioas_unmap(&mem->aspace, *iova, nbytes);
 #endif
 	}
+
+	return err;
+}
+
+/**
+ * Read the physical address of each page of page_nbytes from va on, from
+ * /proc/self/pagemap
+ *
+ * @return 0 on success, -EPERM when the kernel hides physical addresses from
+ *         this process, which lacks CAP_SYS_ADMIN, -EFAULT when a page is not
+ *         present, -EINVAL when a page is not physically contiguous or not
+ *         aligned to page_nbytes, negative errno as open() or pread()
+ */
+static inline int
+upcie_ipc_mem_pagemap(uint64_t va, uint32_t npages, uint64_t page_nbytes, uint64_t *pages)
+{
+	const uint64_t pgsz = (uint64_t)sysconf(_SC_PAGESIZE);
+	const uint64_t per_page = page_nbytes / pgsz, n = npages * per_page;
+	uint64_t entries[512];
+	int fd, err = 0;
+
+	if (!per_page || (page_nbytes % pgsz)) {
+		return -EINVAL;
+	}
+	fd = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
+	if (fd < 0) {
+		return -errno;
+	}
+	for (uint64_t at = 0; !err && (at < n);) {
+		const uint64_t chunk = ((n - at) < 512) ? (n - at) : 512;
+		const ssize_t want = (ssize_t)(chunk * sizeof(*entries));
+		ssize_t got = pread(fd, entries, (size_t)want,
+				    (off_t)(((va / pgsz) + at) * sizeof(*entries)));
+
+		if (got != want) {
+			err = (got < 0) ? -errno : -EIO;
+			break;
+		}
+		for (uint64_t i = 0; (i < chunk) && !err; ++i, ++at) {
+			const uint64_t phys = (entries[i] & ((1ULL << 55) - 1)) * pgsz;
+			const uint64_t page = at / per_page, within = (at % per_page) * pgsz;
+
+			if (!(entries[i] >> 63)) {
+				err = -EFAULT;
+			} else if (!phys) {
+				err = -EPERM;
+			} else if (!within) {
+				pages[page] = phys;
+				err = (phys & (page_nbytes - 1)) ? -EINVAL : 0;
+			} else if (phys != pages[page] + within) {
+				err = -EINVAL;
+			}
+		}
+	}
+	close(fd);
+
+	return err;
+}
+
+/**
+ * Report memory of this process by its physical addresses, one per granule of
+ * the registry, for an address space without an IOMMU
+ *
+ * @param desc Set to a description of the addresses, for the caller to adopt
+ *             and free
+ *
+ * @return 0 on success, -ENOMEM, negative errno as upcie_ipc_mem_pagemap() or
+ *         upcie_ipc_conn_map_report()
+ */
+static inline int
+upcie_ipc_mem_map_pages(struct upcie_ipc_mem *mem, void *vaddr, uint64_t nbytes, uint32_t flags,
+			struct upcie_ipc_mem_map *map, struct hostmem_shared_desc **desc)
+{
+	const uint64_t gran = mem->dmem.registry.gran_mask + 1;
+	const uint64_t npages = (nbytes + gran - 1) / gran;
+	struct upcie_ipc_map_report *report;
+	int err;
+
+	*desc = NULL;
+	if (npages > UINT32_MAX) {
+		return -EMSGSIZE;
+	}
+	report = calloc(1, sizeof(*report) + npages * sizeof(uint64_t));
+	*desc = calloc(1, hostmem_shared_desc_nbytes(npages));
+	if (!report || !*desc) {
+		free(report);
+		free(*desc);
+		*desc = NULL;
+		return -ENOMEM;
+	}
+	err = upcie_ipc_mem_pagemap((uint64_t)vaddr, (uint32_t)npages, gran,
+				    (uint64_t *)(report + 1));
+	if (!err) {
+		report->hdr.dev_index = mem->dev_index;
+		report->nbytes = nbytes;
+		report->kind = UPCIE_IPC_MAP_KIND_HOST;
+		report->flags =
+			flags & (UPCIE_IPC_DMA_MAP_FLAG_READ | UPCIE_IPC_DMA_MAP_FLAG_WRITE);
+		report->npages = (uint32_t)npages;
+		report->page_nbytes = gran;
+		err = upcie_ipc_conn_map_report(mem->conn, report);
+	}
+	if (!err) {
+		(*desc)->version = HOSTMEM_SHARED_DESC_VERSION;
+		(*desc)->kind = HOSTMEM_SHARED_LUT;
+		(*desc)->nbytes = nbytes;
+		(*desc)->nphys = (uint32_t)npages;
+		(*desc)->gran_shift = (uint32_t)mem->dmem.registry.gran_shift;
+		memcpy((*desc)->phys, report + 1, npages * sizeof(uint64_t));
+		map->iova = (*desc)->phys[0];
+		map->region = report->region;
+	} else {
+		free(*desc);
+		*desc = NULL;
+	}
+	free(report);
 
 	return err;
 }
@@ -584,8 +702,11 @@ upcie_ipc_mem_detach(struct upcie_ipc_mem *mem, uint32_t dev_index)
  *
  * Memory inside a live registration, the heap included, only takes a
  * reference. Other memory is mapped once: by this process when the server
- * passed an iommufd or a type1 container and the memory is not a dma-buf, and
- * otherwise by the server, from fd. Every attached device reaches it.
+ * passed an iommufd or a type1 container and the memory is not a dma-buf;
+ * not at all in an address space without an IOMMU when there is no fd, where
+ * this process reports the physical addresses of memory it keeps pinned, as
+ * hugetlb memory, one per granule of the registry; and otherwise by the
+ * server, from fd. Every attached device reaches it.
  *
  * @param mem The client's memory
  * @param vaddr Start, aligned to the registry's granule; for device memory,
@@ -601,9 +722,10 @@ upcie_ipc_mem_detach(struct upcie_ipc_mem *mem, uint32_t dev_index)
  *
  * @return 0 on success, -ENODEV before a device is attached, -EEXIST when the
  *         range partly overlaps a registration, -EOPNOTSUPP when memory
- *         without fd cannot be mapped by this process, -EPROTO when the server's description does
- * not cover the range, negative errno as upcie_ipc_conn_dma_map(), iommufd_ioas_map() or
- * dmamem_registry_adopt()
+ *         without fd cannot be mapped by this process, -EPROTO when the
+ *         server's description does not cover the range, negative errno as
+ *         upcie_ipc_conn_dma_map(), iommufd_ioas_map(), upcie_ipc_mem_pagemap(),
+ *         upcie_ipc_conn_map_report() or dmamem_registry_adopt()
  */
 static inline int
 upcie_ipc_mem_register(struct upcie_ipc_mem *mem, void *vaddr, uint64_t nbytes, int fd,
@@ -611,6 +733,7 @@ upcie_ipc_mem_register(struct upcie_ipc_mem *mem, void *vaddr, uint64_t nbytes, 
 {
 	struct dmamem_registry *registry = &mem->dmem.registry;
 	const struct hostmem_shared_desc *desc = NULL;
+	struct hostmem_shared_desc *paged = NULL;
 	struct hostmem_shared_desc linear;
 	struct upcie_ipc_mem_map *map;
 	const uint64_t va = (uint64_t)vaddr;
@@ -642,7 +765,12 @@ upcie_ipc_mem_register(struct upcie_ipc_mem *mem, void *vaddr, uint64_t nbytes, 
 	     (mem->attach.aspace_kind == UPCIE_IPC_ASPACE_KIND_TYPE1)) &&
 	    !(flags & (UPCIE_IPC_DMA_MAP_FLAG_DMABUF | UPCIE_IPC_MEM_FLAG_REGION))) {
 		map->reported = 1;
-		err = upcie_ipc_mem_map_self(mem, vaddr, nbytes, flags, &map->iova);
+		err = upcie_ipc_mem_map_self(mem, vaddr, nbytes, flags, &map->iova, &map->region);
+	} else if ((fd < 0) && (mem->attach.aspace_kind == UPCIE_IPC_ASPACE_KIND_NONE) &&
+		   !(flags & UPCIE_IPC_DMA_MAP_FLAG_DMABUF)) {
+		map->reported = 1;
+		err = upcie_ipc_mem_map_pages(mem, vaddr, nbytes, flags, map, &paged);
+		desc = paged;
 	} else if (fd >= 0) {
 		const int va_policy = mem->attach.iova_policy == UPCIE_IPC_IOVA_POLICY_VA;
 		const int dmabuf = !!(flags & UPCIE_IPC_DMA_MAP_FLAG_DMABUF);
@@ -679,6 +807,7 @@ upcie_ipc_mem_register(struct upcie_ipc_mem *mem, void *vaddr, uint64_t nbytes, 
 		desc = &linear;
 	}
 	err = upcie_ipc_mem_adopt(mem, vaddr, nbytes, desc, NULL);
+	free(paged);
 	if (err) {
 		upcie_ipc_mem_unmap(mem, map);
 		free(map);

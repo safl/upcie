@@ -74,6 +74,7 @@ thread_test_sources = files(
   'test_upcie_channel.c',
   'test_upcie_server.c',
   'test_upcie_server_hotplug.c',
+  'test_upcie_server_report.c',
   'test_upcie_ipc_conform.c',
 )
 foreach src : thread_test_sources
