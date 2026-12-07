@@ -1401,6 +1401,26 @@ upcie_ipc_conn_attach(struct upcie_ipc_conn *conn, uint32_t dev_index,
 }
 
 /**
+ * End the attachment to a device
+ *
+ * The client destroys its channels on the device first. Its mappings and heap
+ * allocations stay, as they belong to the address space and the connection. A
+ * removed device keeps its index for the client until it detaches or closes.
+ *
+ * @return 0 on success, -EPERM when the client is not attached, -EBUSY while
+ *         it has channels on the device or the domain still holds something
+ *         of the client's for it, negative errno as upcie_ipc_conn_request()
+ */
+static inline int
+upcie_ipc_conn_detach(struct upcie_ipc_conn *conn, uint32_t dev_index)
+{
+	struct upcie_ipc_hdr hdr = {
+		.op = UPCIE_IPC_OP_DETACH, .nbytes = sizeof(hdr), .dev_index = dev_index};
+
+	return upcie_ipc_conn_request(conn, &hdr, sizeof(hdr), NULL, 0, NULL, NULL);
+}
+
+/**
  * Allocate memory from the server's heap
  *
  * @param conn The connection

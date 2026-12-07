@@ -547,21 +547,27 @@ upcie_ipc_mem_attach(struct upcie_ipc_mem *mem, uint32_t dev_index)
 }
 
 /**
- * Stop naming a device in requests
+ * Detach from a device, with UPCIE_IPC_OP_DETACH
  *
- * The heap and the registrations stay, and requests name another attached
- * device. The server holds the attachment until the connection closes, since
- * the protocol has no detach, so with no device left, requests still name the
- * last one.
+ * The client destroys its channels on the device first. The heap and the
+ * registrations stay, and requests name another attached device; with no
+ * device left, requests still name the last one.
  *
- * @return 0 on success, -ENOENT when the device is not attached
+ * @return 0 on success, -ENOENT when the device is not attached, negative
+ *         errno as upcie_ipc_conn_detach(), and then the device stays attached
  */
 static inline int
 upcie_ipc_mem_detach(struct upcie_ipc_mem *mem, uint32_t dev_index)
 {
 	for (uint32_t i = 0; i < mem->ndevs; ++i) {
+		int err;
+
 		if (mem->devs[i] != dev_index) {
 			continue;
+		}
+		err = upcie_ipc_conn_detach(mem->conn, dev_index);
+		if (err) {
+			return err;
 		}
 		mem->devs[i] = mem->devs[--mem->ndevs];
 		if ((mem->dev_index == dev_index) && mem->ndevs) {
