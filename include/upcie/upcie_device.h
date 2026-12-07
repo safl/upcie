@@ -212,9 +212,12 @@ upcie_device_open_vfio_cdev(struct upcie_device *dev, const char *bdf, struct io
 
 	upcie_device_init(dev);
 	if (bdf[0] == '/') {
-		if (snprintf(path, sizeof(path), "%s", bdf) >= (int)sizeof(path)) {
+		size_t len = strlen(bdf);
+
+		if (len >= sizeof(path)) {
 			err = -ENAMETOOLONG;
 		} else {
+			memcpy(path, bdf, len + 1);
 			err = upcie_device_vfio_cdev_bdf(path, addr, sizeof(addr));
 			bdf = addr;
 		}

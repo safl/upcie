@@ -334,6 +334,7 @@ upcie_ipc_send(int sock, const struct upcie_ipc_hdr *msg, const int *fds, int fl
 
 	if (msg->nfds) {
 		struct cmsghdr *cmsg;
+		int *dst;
 
 		hdr.msg_control = control;
 		hdr.msg_controllen = CMSG_SPACE(sizeof(int) * msg->nfds);
@@ -342,7 +343,11 @@ upcie_ipc_send(int sock, const struct upcie_ipc_hdr *msg, const int *fds, int fl
 		cmsg->cmsg_level = SOL_SOCKET;
 		cmsg->cmsg_type = SCM_RIGHTS;
 		cmsg->cmsg_len = CMSG_LEN(sizeof(int) * msg->nfds);
-		memcpy(CMSG_DATA(cmsg), fds, sizeof(int) * msg->nfds);
+		// A loop, not memcpy(): GCC 14 warns -Wnonnull in clones where fds is NULL
+		dst = (int *)CMSG_DATA(cmsg);
+		for (uint32_t i = 0; i < msg->nfds; ++i) {
+			dst[i] = fds[i];
+		}
 	}
 
 	do {
