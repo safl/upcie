@@ -22,7 +22,7 @@
  * the sysfs config file once the controller is disabled.
  *
  * @file nvme_controller_dmamem_uio.h
- * @version 0.13.0
+ * @version 0.13.1
  */
 
 /**

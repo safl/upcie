@@ -31,7 +31,7 @@
  *   #include <upcie/upcie.h>
  *
  * @file upcie.h
- * @version 0.13.0
+ * @version 0.13.1
  */
 #ifndef UPCIE_H
 #define UPCIE_H

@@ -47,7 +47,7 @@
  * released by the registry.
  *
  * @file dmamem_registry.h
- * @version 0.13.0
+ * @version 0.13.1
  */
 
 /**
