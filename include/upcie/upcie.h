@@ -20,16 +20,6 @@
  * required by your driver. This pattern is intentional: the bundle is a convenience, not a
  * requirement.
  *
- * Extension: NVMe
- * ---------------
- *
- * The NVMe extension provides data structures and helpers for building an NVMe driver using uPCIe.
- * It builds on uPCIe's libraries for bitfield manipulation, memory-mapped I/O (MMIO), and direct
- * memory access (DMA). To enable it, define the following before including this bundle:
- *
- *   #define _UPCIE_WITH_NVME
- *   #include <upcie/upcie.h>
- *
  * @file upcie.h
  * @version 0.13.1
  */
@@ -122,19 +112,6 @@ extern "C" {
 #include <upcie/upcie_ipc_mem.h>
 #include <upcie/upcie_server.h>
 #include <upcie/upcie_ipc_conform.h>
-
-// uPCIe NVMe libraries
-#ifdef _UPCIE_WITH_NVME
-#include <upcie/nvme/nvme_command.h>
-#include <upcie/nvme/nvme_request.h>
-#include <upcie/nvme/nvme_mmio.h>
-#include <upcie/nvme/nvme_qid.h>
-#include <upcie/nvme/nvme_qpair.h>
-#include <upcie/nvme/nvme_controller.h>
-#include <upcie/nvme/nvme_cplane.h>
-#include <upcie/nvme/nvme_ipc_msg.h>
-#include <upcie/nvme/nvme_server.h>
-#endif
 
 #ifdef __cplusplus
 }

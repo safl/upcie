@@ -3,8 +3,8 @@
 
 //! A small NVMe driver: identify the controller and namespace 1, read its first block
 //!
-//! The Rust counterpart of `example/upcie_nvme_driver.c`. The path follows the driver the
-//! function is bound to: `vfio-pci` goes through its VFIO character device, iommufd and a memfd
+//! The Rust counterpart of `tests/nvme_min.h`. The path follows the driver the function is
+//! bound to: `vfio-pci` goes through its VFIO character device, iommufd and a memfd
 //! buffer; `uio_pci_generic` maps BAR 0 through sysfs and gives the controller a hugepage by its
 //! physical address, which needs root.
 //!

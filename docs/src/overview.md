@@ -7,7 +7,7 @@ path (`vfio-pci`) and the raw-physical path (`uio_pci_generic` with hugepages).
 
 The libraries are header-only, idiomatic, zero-dependency beyond the Linux UAPI
 headers, minimalistic, low-coupling, and C11. The umbrella header `upcie.h`
-bundles all non-NVMe components. Include it for convenience, or
+bundles all components. Include it for convenience, or
 include individual headers to control exactly which toolchain and UAPI headers
 are pulled in.
 
@@ -21,7 +21,7 @@ The headers build bottom-up:
 4. Host memory: hugepage allocation, virt-to-phys resolution, a heap allocator,
    and a DMA malloc interface.
 5. dma-buf: share a dma-buf across devices and resolve its physical pages.
-6. NVMe (optional): a minimal user-space NVMe driver built on the above.
+6. Device servers: the upcie_ipc protocol, its client and the server base.
 
 ## Errors and ownership
 

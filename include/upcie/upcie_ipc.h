@@ -59,9 +59,6 @@
  * in its reply to UPCIE_IPC_OP_VERSION, and receives the domain's messages in
  * UPCIE_IPC_OP_DOMAIN, whose payload only the domain reads.
  *
- * This protocol is separate from that of nvme_cplane.h, on a socket of its
- * own, so a server can serve both while clients move to this one.
- *
  * @file upcie_ipc.h
  * @version 0.13.0
  */

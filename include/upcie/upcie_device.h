@@ -5,7 +5,7 @@
  * A PCIe function opened through one of the kernel's user-space drivers
  *
  * struct upcie_device is the handle a device server keeps for each device it
- * serves, and embeds in a handle of its own, as the NVMe controller does. It
+ * serves, and embeds in a handle of its own, as xNVMe's NVMe controller does. It
  * holds the function's identity and BARs, in a struct pci_func, and how the
  * function was opened: vfio-pci through a device cdev bound to an iommufd,
  * vfio-pci through a type1 group, or uio_pci_generic through sysfs. Its
