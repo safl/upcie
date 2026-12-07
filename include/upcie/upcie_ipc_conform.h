@@ -677,8 +677,8 @@ out:
 }
 
 /**
- * Before ATTACH, HEAP_ALLOC fails with EPERM, and region information and a region's export with
- * EPERM, or ENODEV from a server without device 0
+ * Before ATTACH, HEAP_ALLOC fails with EPERM, and region information, a region's export and
+ * DETACH with EPERM, or ENODEV from a server without device 0
  */
 static inline int
 upcie_ipc_conform_unattached(struct upcie_ipc_conform *cf)
@@ -689,6 +689,7 @@ upcie_ipc_conform_unattached(struct upcie_ipc_conform *cf)
 	struct upcie_ipc_heap_alloc alloc;
 	struct upcie_ipc_region_export ex;
 	struct upcie_ipc_region_info ri;
+	struct upcie_ipc_hdr detach;
 	int sock, n, ret = -1;
 
 	sock = upcie_ipc_conform_open(cf, 0);
@@ -711,6 +712,11 @@ upcie_ipc_conform_unattached(struct upcie_ipc_conform *cf)
 	ex.nbytes = 4096;
 	n = upcie_ipc_conform_request(cf, sock, &ex.hdr, buf, sizeof(buf));
 	if (upcie_ipc_conform_failed_with(cf, &ex.hdr, reply, n, perm_or_nodev, 2)) {
+		goto out;
+	}
+	upcie_ipc_conform_cmd(&detach, UPCIE_IPC_OP_DETACH, 23, sizeof(detach));
+	n = upcie_ipc_conform_request(cf, sock, &detach, buf, sizeof(buf));
+	if (upcie_ipc_conform_failed_with(cf, &detach, reply, n, perm_or_nodev, 2)) {
 		goto out;
 	}
 	ret = 0;

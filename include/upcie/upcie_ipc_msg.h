@@ -50,6 +50,10 @@ enum upcie_ipc_op {
 	UPCIE_IPC_OP_CHANNEL_DESTROY = 14,
 	/** A dma-buf of a range of a region */
 	UPCIE_IPC_OP_DEVICE_REGION_EXPORT = 15,
+	/** End the client's attachment to a device */
+	UPCIE_IPC_OP_DETACH = 16,
+	/** A notice of the server's: a device was added or removed */
+	UPCIE_IPC_OP_DEVICE_EVENT = 17,
 };
 
 /** The longest message before VERSION */
@@ -501,6 +505,31 @@ UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_attach, aspace_fd) == 54, "upcie_i
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_attach, arrangement) == 55, "upcie_ipc_attach.arrangement")
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_attach, bdf) == 56, "upcie_ipc_attach.bdf")
 
+/** In a UPCIE_IPC_OP_DEVICE_EVENT: a device was added at hdr.dev_index */
+#define UPCIE_IPC_DEVICE_EVENT_ADDED 1U
+/** In a UPCIE_IPC_OP_DEVICE_EVENT: the device at hdr.dev_index was removed */
+#define UPCIE_IPC_DEVICE_EVENT_REMOVED 2U
+
+/**
+ * UPCIE_IPC_OP_DEVICE_EVENT: a notice that the device hdr.dev_index names was
+ * added or removed
+ */
+struct upcie_ipc_device_event {
+	/** The header */
+	struct upcie_ipc_hdr hdr;
+	/** UPCIE_IPC_DEVICE_EVENT_* */
+	uint32_t event;
+	/** Reserved, zero */
+	uint32_t _rsvd;
+	/** The device, as the status lists it */
+	char bdf[16];
+};
+
+UPCIE_STATIC_ASSERT(sizeof(struct upcie_ipc_device_event) == 56, "upcie_ipc_device_event")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_device_event, event) == 32, "upcie_ipc_device_event.event")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_device_event, _rsvd) == 36, "upcie_ipc_device_event._rsvd")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_device_event, bdf) == 40, "upcie_ipc_device_event.bdf")
+
 /**
  * UPCIE_IPC_OP_HEAP_ALLOC and UPCIE_IPC_OP_HEAP_FREE: memory from the server's
  * heap
@@ -761,6 +790,11 @@ UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_status_map, _rsvd) == 38, "upcie_i
 
 /** In a device's flags: the server stopped its DMA, and it takes no attachment until a reset */
 #define UPCIE_IPC_DEV_FLAG_FAILED 0x1U
+/**
+ * In a device's flags: no device is at this index; it was removed, and a
+ * client attached to it still holds the index until it detaches
+ */
+#define UPCIE_IPC_DEV_FLAG_REMOVED 0x2U
 /** In a client's flags: the client is an observer */
 #define UPCIE_IPC_CLIENT_FLAG_OBSERVER 0x1U
 /** The server withheld the client's pid, uid and comm, and its mappings' addresses */
@@ -939,6 +973,8 @@ upcie_ipc_op_observable(uint32_t op)
 	case UPCIE_IPC_OP_CHANNEL_CREATE:
 	case UPCIE_IPC_OP_CHANNEL_DESTROY:
 	case UPCIE_IPC_OP_DEVICE_REGION_EXPORT:
+	case UPCIE_IPC_OP_DETACH:
+	case UPCIE_IPC_OP_DEVICE_EVENT:
 		return 0;
 	}
 	return 0;
@@ -985,6 +1021,10 @@ upcie_ipc_op_cmd_nbytes(uint32_t op)
 		return sizeof(struct upcie_ipc_channel_info);
 	case UPCIE_IPC_OP_DEVICE_REGION_EXPORT:
 		return sizeof(struct upcie_ipc_region_export);
+	case UPCIE_IPC_OP_DETACH:
+		return sizeof(struct upcie_ipc_hdr);
+	case UPCIE_IPC_OP_DEVICE_EVENT:
+		return sizeof(struct upcie_ipc_device_event);
 	}
 	return 0;
 }
@@ -1024,7 +1064,10 @@ upcie_ipc_op_reply_nbytes(uint32_t op)
 	case UPCIE_IPC_OP_STATUS:
 	case UPCIE_IPC_OP_DOMAIN:
 	case UPCIE_IPC_OP_CHANNEL_DESTROY:
+	case UPCIE_IPC_OP_DETACH:
 		return sizeof(struct upcie_ipc_hdr);
+	case UPCIE_IPC_OP_DEVICE_EVENT:
+		return 0;
 	}
 	return 0;
 }
