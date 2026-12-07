@@ -237,6 +237,52 @@ test_no_server(void)
 	return 0;
 }
 
+/**
+ * A server that closes the connection before it reads a command has left it unanswered, though
+ * send() fails; a server that answered before it closed has not
+ */
+static int
+test_a_close_before_the_command_is_seen(void)
+{
+	struct upcie_ipc_conform cf = {.path = g_path, .timeout_ms = TIMEOUT_MS};
+	struct upcie_ipc_hdr cmd, reply;
+	int sv[2], err;
+
+	upcie_ipc_conform_cmd(&cmd, UPCIE_IPC_OP_DOMAIN, 1, sizeof(cmd));
+	cmd.flags |= UPCIE_IPC_HDR_FLAG_NO_REPLY;
+
+	if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv)) {
+		return -1;
+	}
+	close(sv[1]);
+	err = upcie_ipc_conform_ends_on(&cf, sv[0], &cmd, sizeof(cmd), -1);
+	close(sv[0]);
+	if (err) {
+		printf("# FAILED: closed unanswered: %s\n", cf.why);
+		return -1;
+	}
+
+	if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv)) {
+		return -1;
+	}
+	reply = cmd;
+	reply.flags = UPCIE_IPC_HDR_TYPE_REPLY;
+	if (send(sv[1], &reply, sizeof(reply), MSG_NOSIGNAL) != (ssize_t)sizeof(reply)) {
+		close(sv[0]);
+		close(sv[1]);
+		return -1;
+	}
+	close(sv[1]);
+	err = upcie_ipc_conform_ends_on(&cf, sv[0], &cmd, sizeof(cmd), -1);
+	close(sv[0]);
+	if (!err) {
+		printf("# FAILED: a reply before the close was not seen\n");
+		return -1;
+	}
+
+	return 0;
+}
+
 int
 main(void)
 {
@@ -247,6 +293,7 @@ main(void)
 		{"the_server_base_conforms", test_the_server_base_conforms},
 		{"a_wrong_server_fails", test_a_wrong_server_fails},
 		{"no_server", test_no_server},
+		{"a_close_before_the_command_is_seen", test_a_close_before_the_command_is_seen},
 	};
 	int failed = 0;
 

@@ -493,6 +493,28 @@ upcie_ipc_conform_version_low_limits(struct upcie_ipc_conform *cf)
 }
 
 /**
+ * Send nbytes of cmd on sock and expect the close as upcie_ipc_conform_ends() describes
+ *
+ * A server that closes the connection before it reads cmd makes send() fail with EPIPE or
+ * ECONNRESET; what the server sent before it closed then decides the check.
+ */
+static inline int
+upcie_ipc_conform_ends_on(struct upcie_ipc_conform *cf, int sock, struct upcie_ipc_hdr *cmd,
+			  size_t nbytes, int answered)
+{
+	int err = upcie_ipc_conform_send(sock, cmd, nbytes);
+
+	if (err && (err != -EPIPE) && (err != -ECONNRESET)) {
+		return upcie_ipc_conform_fail(cf, "send(); err(%d)", err);
+	}
+	if (answered < 0) {
+		return upcie_ipc_conform_closes_unanswered(cf, sock);
+	}
+
+	return upcie_ipc_conform_closes(cf, sock, answered ? cmd : NULL, EPROTO);
+}
+
+/**
  * Send nbytes of cmd on a connection in the given state, -1 for Admitted, else VERSION flags, and
  * expect the close: after an EPROTO reply when answered is 1, after none or an EPROTO reply when
  * it is 0, and after none when it is -1
@@ -501,7 +523,7 @@ static inline int
 upcie_ipc_conform_ends(struct upcie_ipc_conform *cf, int version_flags, struct upcie_ipc_hdr *cmd,
 		       size_t nbytes, int answered)
 {
-	int sock, err, ret;
+	int sock, ret;
 
 	sock = (version_flags < 0) ? upcie_ipc_conform_connect(cf)
 				   : upcie_ipc_conform_open(cf, (uint32_t)version_flags);
@@ -509,16 +531,7 @@ upcie_ipc_conform_ends(struct upcie_ipc_conform *cf, int version_flags, struct u
 		return (version_flags < 0) ? upcie_ipc_conform_fail(cf, "connect(); err(%d)", sock)
 					   : -1;
 	}
-	err = upcie_ipc_conform_send(sock, cmd, nbytes);
-	if (err) {
-		close(sock);
-		return upcie_ipc_conform_fail(cf, "send(); err(%d)", err);
-	}
-	if (answered < 0) {
-		ret = upcie_ipc_conform_closes_unanswered(cf, sock);
-	} else {
-		ret = upcie_ipc_conform_closes(cf, sock, answered ? cmd : NULL, EPROTO);
-	}
+	ret = upcie_ipc_conform_ends_on(cf, sock, cmd, nbytes, answered);
 	close(sock);
 
 	return ret;
