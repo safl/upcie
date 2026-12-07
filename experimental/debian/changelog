@@ -1,3 +1,9 @@
+upcie-experimental (0.13.1) unstable; urgency=medium
+
+  * Track upcie 0.13.1.
+
+ -- Karl Bonde Torp <k.torp@samsung.com>  Mon, 07 Dec 2026 09:58:40 +0100
+
 upcie-experimental (0.13.0) unstable; urgency=medium
 
   * Track upcie 0.13.0.

@@ -19,7 +19,7 @@
  * - Sets and clears Bus Master via /sys/bus/pci/devices/<PCI_ADDR>/config
  *
  * @file pci.h
- * @version 0.13.0
+ * @version 0.13.1
  */
 
 #include <linux/pci_regs.h>

@@ -6,7 +6,7 @@
  * =====================
  *
  * @file hostmem.h
- * @version 0.13.0
+ * @version 0.13.1
  */
 
 enum hostmem_backend {
