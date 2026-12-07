@@ -184,6 +184,8 @@ basic NVMe over PCIe.
 : Opening and closing a controller with its queues on a `dmamem_heap`, one per
   way of reaching the device: a vfio device file with iommufd, `resource0`
   under `uio_pci_generic` with physical addresses, and a vfio type1 container.
+  The vfio device file may be that of a device without an IOMMU
+  (`noiommu-vfioN`, Linux 7.3), which the open then gives physical addresses.
   The first also holds what all three share once BAR0 is mapped: the admin
   queue, `nvme_admin_sync_dmamem()`, and creating and deleting I/O queue pairs.
 
