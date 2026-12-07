@@ -316,7 +316,7 @@ does not hold it passes the memory as a descriptor, and the server maps it.
 Every registration has an owning client, and the layer removes a client's
 registrations when the client disconnects or dies.
 
-The client's half is `upcie_ipc_mem.h`, so xNVMe, oXIO and urdma do not each
+The client's half is `upcie_ipc_mem.h`, so xNVMe, a GPU device server and urdma do not each
 write it. It attaches to the devices of one connection, maps the heap once
 for all of them, chooses between the two ways for each registration, and puts
 the heap's translation and every registration's into the registry of one

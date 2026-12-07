@@ -1,16 +1,15 @@
-# Moving HOMI and oXIO to the uPCIe device server protocol
+# Moving HOMI and a GPU device server to the uPCIe device server protocol
 
 This plan is kept out of `docs/src`, as `device-servers.md` is. It takes the
-protocol on `wip` as its base, and the inventories the xNVMe and oXIO
-sessions made of their code on 2026-12-04: xNVMe at b5bd6b989, oXIO at
-fb07cb80. On 2026-12-05 xNVMe has steps 1 to 3 of section 2 running on a lab
-host and step 4 built, and oXIO has step 1 of section 3 committed and step 2
-running locally; neither project has merged any of it.
+protocol on `wip` as its base, and the inventories made on 2026-12-04 of
+xNVMe at b5bd6b989 and of a GPU device server that serves GPU contexts to its
+clients. On 2026-12-05 xNVMe has steps 1 to 3 of section 2 running on a lab
+host and step 4 built; the GPU device server keeps its own plan.
 
 ## 1. What the protocol must settle before 0.1
 
 A release of uPCIe that carries upcie_ipc, as protocol version 0.1, comes
-after both migrations: xNVMe with HOMI and oXIO work end to end on the
+after both migrations: xNVMe with HOMI and the GPU device server work end to end on the
 protocol first, built against the unreleased `wip`, so that what they find
 changes the wire format before anything is released. A version 0.x is not
 stable, and both ends must speak the same one, so each change of the wire
@@ -21,14 +20,14 @@ maintainer.
 
 | # | Item | Needed by | Proposal |
 |---|---|---|---|
-| 1 | Payloads longer than 64 KiB: oXIO's status blob is 80672 bytes, its profile summary 64 KiB plus 296, its batches 128 KiB | oXIO | Decided: no. A message stays within the agreed length, at most `UPCIE_IPC_MSG_NBYTES_MAX`, 64 KiB. A domain returns a longer result in parts, over several `DOMAIN` commands, as oXIO's status blob and profile summary. Batches go to channels in step 5, and until then are posted `DOMAIN` commands split at 64 KiB. A payload in a memfd was built and dropped: it added a second framing rule and a second way for a client to make the server read a descriptor |
+| 1 | Payloads longer than 64 KiB: the GPU device server's status blob is 80672 bytes, its profile summary 64 KiB plus 296, its batches 128 KiB | GPU device server | Decided: no. A message stays within the agreed length, at most `UPCIE_IPC_MSG_NBYTES_MAX`, 64 KiB. A domain returns a longer result in parts, over several `DOMAIN` commands, as the GPU device server's status blob and profile summary. Batches go to channels, and until then are posted `DOMAIN` commands split at 64 KiB. A payload in a memfd was built and dropped: it added a second framing rule and a second way for a client to make the server read a descriptor |
 | 2 | The domain decides how the heap is allocated, under one lock | HOMI (2 MiB granules, queue memory from the same heap) | `heap_alloc` and `heap_free` callbacks of the domain, called by the base under its lock; the base's allocator is the default. Decided: `dmamem_heap` takes no lock of its own. A domain whose heap is also allocated from without a server guards it with a lock of its own, taken inside the base's, and reports the bytes allocated through `heap_used`. The queue-pair create and delete of `nvme_controller.h` split into heap phases and admin phases, so that no admin command runs under the lock that guards the heap |
 | 3 | A domain command names a device that need not exist | HOMI | A base helper the domain calls, which answers `ENODEV`, `EPERM` and `EIO` as the base does for its own operations. No wire change |
-| 4 | Address spaces other than the IOMMU's: a GPU VA per context, and no IOMMU at all (oXIO's emulated card) | oXIO | Done: a server holds an address space per client besides its own at index 0, added and removed while it serves. `upcie_server_aspace_add()` adds one, of the new kind `UPCIE_IPC_ASPACE_KIND_DEVICE` for a device's own addresses or of an IOMMU kind, and says whether the server mapped the heap into it and whether an IOMMU translates the device's addresses; `upcie_server_dev_aspace()` puts a device in it, and the domain's attach puts one client's attachment in it with `upcie_server_conn_aspace()`, as a GPU context per client. ATTACH answers with the attachment's address space, and passes the heap and the address-space descriptor only where they hold. `DMA_MAP` lands there, with its IOVA policy, and the mapper is told which; overlaps are checked per address space. `upcie_server_region_enter()` takes the address space. `MAP_REPORT` applies to attachments in address space 0, whose descriptor alone is passed. A mediated client learns and names addresses in a device's own address space, and the emulated card is one. Decided: the mediated arrangement may run without an IOMMU, with a pin limit; in an address space of `UPCIE_IPC_ASPACE_KIND_NONE` the server checks every address a request names |
-| 5 | Channel entries longer than one slot (oXIO's operations run to 5704 bytes) | oXIO | Done: a request takes consecutive slots, `nslots` in `struct upcie_ring_req`, up to the channel's `sq_entry_slots_max`, which the domain sets; a request holds one credit whatever its slots |
-| 6 | Channels that complete in order (oXIO's queues run in order, and clients pipeline 128 operations) | oXIO | A `CHANNEL_CREATE` flag by which the domain promises completion in order |
-| 7 | A wake that does not wait behind a pending command | oXIO | A `SOCK_SEQPACKET` socketpair per channel, one end passed in the reply to `CHANNEL_CREATE`; wake-ups in both directions are one-byte messages on it, the `CHANNEL_WAKE` operation is gone, and the server sends and reads with `MSG_DONTWAIT` on its own end, which nothing the client does to its end can block. Done: a channel no longer uses the connection after its creation. Not an eventfd, for the reason section 11 of the specification gives: a client that reads it between the server's `poll()` and `read()` would block the server |
-| 8 | `CHANNEL_DESTROY` waits without bound for the device | oXIO | The domain may abort what the device holds, and completes each aborted request with `ECANCELED` |
+| 4 | Address spaces other than the IOMMU's: a GPU VA per context, and no IOMMU at all (the GPU device server's emulated card) | GPU device server | Done: a server holds an address space per client besides its own at index 0, added and removed while it serves. `upcie_server_aspace_add()` adds one, of the new kind `UPCIE_IPC_ASPACE_KIND_DEVICE` for a device's own addresses or of an IOMMU kind, and says whether the server mapped the heap into it and whether an IOMMU translates the device's addresses; `upcie_server_dev_aspace()` puts a device in it, and the domain's attach puts one client's attachment in it with `upcie_server_conn_aspace()`, as a GPU context per client. ATTACH answers with the attachment's address space, and passes the heap and the address-space descriptor only where they hold. `DMA_MAP` lands there, with its IOVA policy, and the mapper is told which; overlaps are checked per address space. `upcie_server_region_enter()` takes the address space. `MAP_REPORT` applies to attachments in address space 0, whose descriptor alone is passed. A mediated client learns and names addresses in a device's own address space, and the emulated card is one. Decided: the mediated arrangement may run without an IOMMU, with a pin limit; in an address space of `UPCIE_IPC_ASPACE_KIND_NONE` the server checks every address a request names |
+| 5 | Channel entries longer than one slot (the GPU device server's operations run to 5704 bytes) | GPU device server | Done: a request takes consecutive slots, `nslots` in `struct upcie_ring_req`, up to the channel's `sq_entry_slots_max`, which the domain sets; a request holds one credit whatever its slots |
+| 6 | Channels that complete in order (the GPU device server's queues run in order, and clients pipeline 128 operations) | GPU device server | A `CHANNEL_CREATE` flag by which the domain promises completion in order |
+| 7 | A wake that does not wait behind a pending command | GPU device server | A `SOCK_SEQPACKET` socketpair per channel, one end passed in the reply to `CHANNEL_CREATE`; wake-ups in both directions are one-byte messages on it, the `CHANNEL_WAKE` operation is gone, and the server sends and reads with `MSG_DONTWAIT` on its own end, which nothing the client does to its end can block. Done: a channel no longer uses the connection after its creation. Not an eventfd, for the reason section 11 of the specification gives: a client that reads it between the server's `poll()` and `read()` would block the server |
+| 8 | `CHANNEL_DESTROY` waits without bound for the device | GPU device server | The domain may abort what the device holds, and completes each aborted request with `ECANCELED` |
 | 9 | The teardown order: `upcie_server_term()` closes a client's socket after the domain's release, while HOMI's clients fail their in-flight commands only when the socket goes | HOMI | `upcie_server_term()` shuts every client's socket down first |
 | 10 | 1024 regions per client, counting mappings, heap allocations and domain memory together | HOMI (not measured whether any workload exceeds it) | A server field for the limit |
 | 11 | The heap's descriptor is -1 for a heap without an IOMMU | HOMI | The hostmem heap keeps its memfd, so that ATTACH can pass it |
@@ -39,7 +38,7 @@ Items 2 to 13 are done on `wip`, and item 1 is decided against.
 
 Items 5 to 8 concern channels only, which HOMI does not use, since its
 clients drive their NVMe queues themselves. They go into 0.1, as decided, so
-that oXIO's step 5 needs no new version.
+that the GPU device server's queues need no new version.
 
 One item is not about the wire and stays with the projects. Neither
 `struct upcie_ipc_conn` nor a connection's notices are safe to use from two
@@ -164,42 +163,7 @@ and not installed, before step 5, and uPCIe removed it. The NVMe domain,
 `nvme_server.h`, serves controllers the application opened and handed to it,
 which is what HOMI does today.
 
-## 3. oXIO
-
-oXIO ships its server, its C client and its tools in one repository, so each
-step switches all of them at once. The order:
-
-1. A Rust mirror of `upcie_ipc_msg.h` with layout tests against the C
-   header, and tests of the specification's MUSTs over a socket pair. No
-   behaviour changes.
-2. The transport. VERSION, admission with refusal by text, the outbox and
-   observers; every oXIO request becomes a `DOMAIN` command with its payload
-   unchanged, the counter and client pages pass through a `DOMAIN` command,
-   and batches are posted `DOMAIN` commands split at 64 KiB. The server, the
-   C client, the `oxio` tool, `oxio-mgmt-server` and the tests switch
-   together, and fuzzing moves to the new framing. The status blob and the
-   profile summary are read in parts, as item 1 decides. oXIO stops
-   telling a dma-buf by `fstatfs()` on the serving thread.
-3. ATTACH with the domain's attach callback for context quotas, and release
-   with the stop callback, which destroys or resets the context.
-4. Memory as regions: registered memfds and imports become `DMA_MAP` and
-   `DMA_UNMAP`, and the client drains its queues before it unmaps, since
-   `DMA_UNMAP` answers `EBUSY` instead of waiting. VRAM, the heap and globals
-   are entered as domain memory into the session's address space of
-   `UPCIE_IPC_ASPACE_KIND_DEVICE`, which the attach callback creates for each
-   `CONTEXT_ATTACH`, on the card and on the emulated card alike.
-5. Queues as channels: `CHANNEL_CREATE` with oXIO's payload, submission
-   entries for batches, completion entries for the counter page, and the
-   wake path for `NOTIFY_FD`. Needs items 5 to 8. oXIO's server honours
-   `UPCIE_RING_FLAG_WAKE_AT`, and its clients wait for an armed ticket
-   with `upcie_ipc_channel_wait_for()`. On WSL2, waiting for the last of 8
-   requests at 1 us each took 37 us against 19 us when woken at every
-   completion, while 32 and more requests gained; the step measures this on
-   a lab host before oXIO's clients wait so for small batches.
-6. The removal of oXIO's own operations, its framing and the old fuzz
-   harness.
-
-## 4. Decisions taken
+## 3. Decisions taken
 
 The protocol is named the uPCIe device server protocol; its C definitions
 keep the prefix `upcie_ipc`. The library starts no thread; a domain answers

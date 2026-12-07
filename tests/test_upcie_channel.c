@@ -1298,7 +1298,7 @@ out:
 }
 
 /**
- * A client has as many channels as oXIO has queues per client, 32, and the next
+ * A client has as many channels as a GPU device server has queues per client, 32, and the next
  * one is refused
  */
 static int

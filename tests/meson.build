@@ -89,7 +89,7 @@ foreach src : thread_test_sources
   test(fs.stem(src), exe)
 endforeach
 
-# The headers against musl, as oXIO builds them with zig
+# The headers against musl, built with zig
 zig = find_program('zig', required: false)
 if zig.found()
   test(
