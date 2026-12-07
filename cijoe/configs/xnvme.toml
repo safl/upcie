@@ -1,0 +1,13 @@
+# xNVMe's cijoe tests, run by tasks/xnvme.yaml, against the guest's controller
+#
+# Pair with a release and an IOMMU mode, as for tasks/test.yaml. The device is
+# the one rigs/upcie-nvme.toml gives the guest; the test of a case runs only
+# when the device carries every label the case asks for.
+
+[xnvme.repository]
+path = "{{ local.env.HOME }}/git/xnvme"
+
+[[devices]]
+uri = "0000:01:00.0"
+nsid = 1
+labels = ["dev", "pcie", "nvm"]

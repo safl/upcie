@@ -1,0 +1,39 @@
+---
+doc: |
+  Build xNVMe against the uPCIe under test, and run its upcie-backend tests
+
+  xNVMe's upcie backend carries the NVMe driver that uPCIe used to, and the
+  tests that drive a controller with it, so this is where that driver is
+  tested on the guest's controller. Expects tasks/deploy.yaml to have run, for
+  the drivers and hugepages, and /tmp/artifacts to hold xnvme-src.tar.gz: an
+  xNVMe source tree with this uPCIe in subprojects/upcie. The tests are
+  xNVMe's cijoe tests, run from config.xnvme.repository.path, against the
+  devices in configs/xnvme.toml, e.g.:
+
+    cijoe tasks/xnvme.yaml --config configs/ubuntu-2604.toml \
+      --config configs/iommu_disabled.toml --config configs/xnvme.toml
+
+steps:
+- name: source_sync
+  uses: source_from_tgz
+  with:
+    artifacts: /tmp/artifacts
+    source: /tmp/xnvme_source
+    tarball: xnvme-src.tar.gz
+
+- name: build
+  run: |
+    meson setup /tmp/xnvme_source/builddir /tmp/xnvme_source -Dwith-spdk=disabled -Dwith-libvfn=disabled -Dwith-cuse=disabled -Dexamples=false
+    meson compile -C /tmp/xnvme_source/builddir
+
+- name: install
+  run: |
+    meson install -C /tmp/xnvme_source/builddir
+    ldconfig
+    xnvme env library
+
+- name: test
+  uses: core.testrunner
+  with:
+    args: '-k "upcie and not (homi or fabrics or rdma or kv or dual_be or qublk)" {{ config.xnvme.repository.path }}/cijoe/tests/logic'
+    random_order: false
