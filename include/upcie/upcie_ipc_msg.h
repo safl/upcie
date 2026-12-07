@@ -625,6 +625,9 @@ UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_map_report, region) == 88, "upcie_
 /** The server holds more mappings than listed */
 #define UPCIE_IPC_STATUS_FLAG_MAPS_CUT 0x1U
 
+/** The server holds more clients than listed */
+#define UPCIE_IPC_STATUS_FLAG_CLIENTS_CUT 0x2U
+
 /**
  * UPCIE_IPC_OP_STATUS: what the server holds, after the header of the reply
  *
