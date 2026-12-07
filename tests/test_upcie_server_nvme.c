@@ -18,9 +18,10 @@
  *   gives, which without an IOMMU is a physical address;
  * - a memfd of its own passed in UPCIE_IPC_OP_DMA_MAP, behind an IOMMU, where
  *   without one the server refuses it;
- * - behind an IOMMU, anonymous memory of its own that upcie_ipc_mem.h maps
- *   through the iommufd or type1 container passed in UPCIE_IPC_OP_ATTACH and
- *   reports with UPCIE_IPC_OP_MAP_REPORT.
+ * - anonymous memory of its own that upcie_ipc_mem.h reports with
+ *   UPCIE_IPC_OP_MAP_REPORT: behind an IOMMU it maps the memory through the
+ *   iommufd or type1 container passed in UPCIE_IPC_OP_ATTACH, and without one
+ *   it reports the physical address of each page.
  *
  * It maps BAR0 from the descriptor of UPCIE_IPC_OP_DEVICE_GET_REGION_INFO and
  * checks CAP against the server's. It also checks that the status lists what
@@ -516,7 +517,7 @@ client_own_mapped(struct upcie_ipc_conn *conn)
 		goto out;
 	}
 	iova = dmamem_va_to_iova(&mem.dmem, own);
-	if (!mem.maps || !mem.maps->reported || (iova != mem.maps->iova)) {
+	if (!mem.maps || !mem.maps->reported || !mem.maps->region || (iova != mem.maps->iova)) {
 		printf("# FAILED: memory of the client's own was not mapped by the client\n");
 		err = -EIO;
 		goto out;
@@ -528,7 +529,10 @@ client_own_mapped(struct upcie_ipc_conn *conn)
 			printf("# FAILED: the server did not take the removal; err(%d)\n", err);
 		}
 	}
-	if (!err && (mem.attach.aspace_kind == UPCIE_IPC_ASPACE_KIND_TYPE1)) {
+	if (err || (mem.attach.aspace_kind == UPCIE_IPC_ASPACE_KIND_NONE)) {
+		goto out;
+	}
+	if (mem.attach.aspace_kind == UPCIE_IPC_ASPACE_KIND_TYPE1) {
 		struct vfio_container container = {.fd = mem.aspace.fd};
 		struct vfio_iommu_type1_dma_unmap unmap = {
 			.argsz = sizeof(unmap), .iova = iova, .size = OWN_NBYTES};
@@ -537,7 +541,7 @@ client_own_mapped(struct upcie_ipc_conn *conn)
 			printf("# FAILED: the server did not unmap a mapping reported removed\n");
 			err = -EIO;
 		}
-	} else if (!err && (iommufd_ioas_unmap(&mem.aspace, iova, OWN_NBYTES) != -ENOENT)) {
+	} else if ((iommufd_ioas_unmap(&mem.aspace, iova, OWN_NBYTES) != -ENOENT)) {
 		printf("# FAILED: the server did not unmap a mapping reported removed\n");
 		err = -EIO;
 	}
@@ -550,8 +554,9 @@ out:
 }
 
 /**
- * Memory of the client's own, as a memfd the server maps; and, through the
- * passed iommufd or type1 container, mapped by the client and reported
+ * Memory of the client's own, as a memfd the server maps behind an IOMMU; and
+ * memory the client reports, mapped through the passed iommufd or type1
+ * container, or by its physical addresses without an IOMMU
  */
 static int
 client_own(struct upcie_ipc_conn *conn, const struct upcie_ipc_attach *attach, int aspace_fd)
@@ -586,7 +591,7 @@ client_own(struct upcie_ipc_conn *conn, const struct upcie_ipc_attach *attach, i
 			return -EIO;
 		}
 		printf("# LGTM: DMA_MAP without an IOMMU is refused\n");
-		return 0;
+		return client_own_mapped(conn);
 	}
 	if (err ||
 	    ((attach->iova_policy == UPCIE_IPC_IOVA_POLICY_VA) && (map.address != (uint64_t)va)) ||
