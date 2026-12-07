@@ -26,6 +26,12 @@ def add_args(parser: ArgumentParser):
         default="/tmp/upcie_source",
         help="path to where the source should be transferred to",
     )
+    parser.add_argument(
+        "--tarball",
+        type=str,
+        default="upcie-src.tar.gz",
+        help="name of the archive in --artifacts",
+    )
 
 
 def main(args, cijoe):
@@ -42,7 +48,7 @@ def main(args, cijoe):
     if err:
         return err
 
-    filename = "upcie-src.tar.gz"
+    filename = args.tarball
     cijoe.put(
         f"{artifacts}/{filename}",
         f"{source}/{filename}",
@@ -50,8 +56,8 @@ def main(args, cijoe):
 
     commands = [
         f"ls -lh {source}",
-        "tar xzf upcie-src.tar.gz --strip 1",
-        "rm upcie-src.tar.gz",
+        f"tar xzf {filename} --strip 1",
+        f"rm {filename}",
         "df -h",
         "ls -lh",
     ]

@@ -12,6 +12,12 @@ defaults:
   run:
     shell: bash
 
+# The xNVMe that the xnvme and verify jobs build against this uPCIe. XNVME_REF
+# is xNVMe's wip until the upcie backend's driver is on main.
+env:
+  XNVME_REPOSITORY: safl/xNVMe
+  XNVME_REF: wip
+
 jobs:
   # A release pull request must hold all of main, as the release is made only
   # from the tree these checks ran on
@@ -173,6 +179,46 @@ jobs:
       run: tests/meson/check.sh
 
   #
+  # xNVMe built against this uPCIe, in place of the release its wrap names. Its
+  # upcie backend carries the NVMe driver and the driver's tests, in the meson
+  # suite "unit".
+  #
+  xnvme:
+    runs-on: ubuntu-latest
+    container:
+      image: ubuntu:26.04
+
+    steps:
+    - name: Install build requirements
+      run: |
+        apt-get update -qy
+        apt-get install -qy build-essential git meson ninja-build pkg-config python3 \
+          linux-libc-dev libaio-dev liburing-dev libisal-dev libnuma-dev
+
+    - name: Grab source
+      uses: actions/checkout@v7.0.1
+      with:
+        path: upcie
+
+    - name: Grab xNVMe
+      uses: actions/checkout@v7.0.1
+      with:
+        repository: ${{ env.XNVME_REPOSITORY }}
+        ref: ${{ env.XNVME_REF }}
+        path: xnvme
+
+    - name: Use this uPCIe as xNVMe's subproject
+      run: ln -s "$GITHUB_WORKSPACE/upcie" xnvme/subprojects/upcie
+
+    - name: Configure and build
+      run: |
+        meson setup builddir xnvme -Dwerror=true -Dwith-spdk=disabled -Dwith-libvfn=disabled
+        meson compile -C builddir
+
+    - name: Run the tests that need no device
+      run: meson test -C builddir --print-errorlogs --no-suite enum
+
+  #
   # The test-suite under ThreadSanitizer, for races and lock-order inversions in
   # the server base
   #
@@ -201,7 +247,9 @@ jobs:
   #
   # Provision a QEMU guest from the nosi image and run the test-suite, once with
   # the IOMMU disabled (uio_pci_generic) and once enabled (vfio-pci + iommufd),
-  # on each Ubuntu release uPCIe supports: 26.04 and 26.10.
+  # on each Ubuntu release uPCIe supports: 26.04 and 26.10. Then build xNVMe
+  # against this uPCIe in the guest and run its upcie-backend tests, which drive
+  # the guest's controller with the NVMe driver of xNVMe's upcie backend.
   #
   # The job needs /dev/kvm and pulls a multi-GB guest image, so it targets a
   # KVM-capable runner. /mnt is the runner's large ephemeral disk; the nosi
@@ -239,6 +287,19 @@ jobs:
         name: upcie-rs-artifacts
         path: /tmp/artifacts
 
+    - name: Grab xNVMe
+      uses: actions/checkout@v7.0.1
+      with:
+        repository: ${{ env.XNVME_REPOSITORY }}
+        ref: ${{ env.XNVME_REF }}
+        path: xnvme
+
+    - name: Archive xNVMe with this uPCIe as its subproject
+      run: |
+        mkdir xnvme/subprojects/upcie
+        tar xzf /tmp/artifacts/upcie-src.tar.gz --strip 1 -C xnvme/subprojects/upcie
+        tar czf /tmp/artifacts/xnvme-src.tar.gz --exclude=.git xnvme
+
     - name: Prepare environment
       run: |
         echo "$HOME/.local/bin" >> $GITHUB_PATH
@@ -250,6 +311,7 @@ jobs:
         # The pytest test-runner resolves tests from upcie.repository.path.
         mkdir -p "$HOME/git"
         ln -sfn "$GITHUB_WORKSPACE" "$HOME/git/upcie"
+        ln -sfn "$GITHUB_WORKSPACE/xnvme" "$HOME/git/xnvme"
         # Land the nosi qcow2 + raw decompression on /mnt, not the cramped overlay.
         mkdir -p /mnt/system_imaging
         ln -sfn /mnt/system_imaging "$HOME/system_imaging"
@@ -286,6 +348,16 @@ jobs:
           --config "configs/${{ matrix.mode }}.toml" \
           --monitor \
           --output "verify-${{ matrix.release }}-${{ matrix.mode }}-test"
+
+    - name: CIJOE, build xNVMe and run its upcie-backend tests
+      run: |
+        cd cijoe && cijoe \
+          tasks/xnvme.yaml \
+          --config "configs/${{ matrix.release }}.toml" \
+          --config "configs/${{ matrix.mode }}.toml" \
+          --config "configs/xnvme.toml" \
+          --monitor \
+          --output "verify-${{ matrix.release }}-${{ matrix.mode }}-xnvme"
 
     - name: CIJOE, dump result logs on failure
       if: failure()
