@@ -493,7 +493,8 @@ region information and reset to a client not attached to the device, and
 refuses reset while another client is attached. It keeps each client's heap
 allocations, mappings and reported mappings, and lists them in the status;
 when a status message cannot hold every mapping it lists part of them and
-sets `UPCIE_IPC_STATUS_FLAG_MAPS_CUT`.
+sets `UPCIE_IPC_STATUS_FLAG_MAPS_CUT`, and when it cannot hold every client
+either, it lists part of those and sets `UPCIE_IPC_STATUS_FLAG_CLIENTS_CUT`.
 
 `release` runs before the base unmaps the memory of a client that
 disconnected or died and frees its heap allocations, since a queue has to be
