@@ -69,15 +69,7 @@ static struct device *dmabuf_import_dev(const char *bdf, struct pci_dev **pdev_o
 /* ---- imported dma-buf tracking ----------------------------------------- */
 
 /*
- * The shared table, which DMABUF_IMPORT_ATTACH still uses. Keyed by a dma-buf
- * descriptor number, which means something only inside the process that holds
- * it, and holding what it is given until a DETACH arrives.
- */
-static struct rb_root dmabuf_import_tree = RB_ROOT;
-static DEFINE_MUTEX(dmabuf_import_treelock);
-
-/*
- * What one open of the device owns, for DMABUF_IMPORT_ATTACH_BDF
+ * What one open of the device owns: the imports made on it with either attach
  *
  * An import is a kernel reference to a buffer somebody else allocated, so it
  * needs an owner the kernel reclaims on its own: a process that is killed
@@ -95,18 +87,12 @@ struct dmabuf_import_where {
 	struct mutex	*lock;
 };
 
-static void dmabuf_import_where(struct file *filp, bool owned,
-				struct dmabuf_import_where *out)
+static void dmabuf_import_where(struct file *filp, struct dmabuf_import_where *out)
 {
 	struct dmabuf_import_file *owner = filp->private_data;
 
-	if (owned) {
-		out->tree = &owner->tree;
-		out->lock = &owner->lock;
-	} else {
-		out->tree = &dmabuf_import_tree;
-		out->lock = &dmabuf_import_treelock;
-	}
+	out->tree = &owner->tree;
+	out->lock = &owner->lock;
 }
 
 struct dmabuf_import_desc {
@@ -239,9 +225,7 @@ static int dmabuf_import_desc_verify(struct dmabuf_import_desc *desc, int dma_bu
 }
 
 /*
- * An import made either way, the caller's own first. A descriptor number can
- * name one import in this file and a different one in the shared table, and
- * the caller's own is the one it meant.
+ * The import made on this file for the descriptor number, by either attach.
  *
  * `verify` rejects an import whose descriptor number has since been given to
  * another buffer. DETACH passes false: it has to work on an import whose
@@ -279,28 +263,6 @@ static struct dmabuf_import_desc *dmabuf_import_desc_get(struct file *filp, int 
 		return desc;
 	}
 	mutex_unlock(&owner->lock);
-
-	if (mutex_lock_killable(&dmabuf_import_treelock)) {
-		where->tree = NULL;
-		where->lock = NULL;
-		return ERR_PTR(-EINTR);
-	}
-	desc = dmabuf_import_tree_find(&dmabuf_import_tree, dma_buf_fd);
-	if (desc) {
-		int ret = verify ? dmabuf_import_desc_verify(desc, dma_buf_fd, false) : 0;
-
-		if (ret) {
-			mutex_unlock(&dmabuf_import_treelock);
-			where->tree = NULL;
-			where->lock = NULL;
-			return ERR_PTR(ret);
-		}
-
-		where->tree = &dmabuf_import_tree;
-		where->lock = &dmabuf_import_treelock;
-		return desc;
-	}
-	mutex_unlock(&dmabuf_import_treelock);
 
 	where->tree = NULL;
 	where->lock = NULL;
@@ -349,7 +311,7 @@ static void dmabuf_import_desc_destroy(struct dmabuf_import_desc *desc)
  * and for the same reason: what `*desc` points at is torn down by DETACH under
  * that lock, so the caller reads it before dropping the lock, not after.
  */
-static int dmabuf_import_attach_locked(struct file *filp, bool owned,
+static int dmabuf_import_attach_locked(struct file *filp,
 			  struct dmabuf_import_desc **desc, int dma_buf_fd,
 			  const char *bdf, enum dma_data_direction dir,
 			  struct dmabuf_import_where *where_out)
@@ -359,7 +321,7 @@ static int dmabuf_import_attach_locked(struct file *filp, bool owned,
 	struct device *dev;
 	int ret;
 
-	dmabuf_import_where(filp, owned, &where);
+	dmabuf_import_where(filp, &where);
 	*where_out = where;
 
 	/* Held across the build below as well as the lookup: an attach that
@@ -375,12 +337,9 @@ static int dmabuf_import_attach_locked(struct file *filp, bool owned,
 		struct device *dev_want;
 		int mismatch;
 
-		/* Both tables, the shared one included: the shared table is
-		 * where two processes' numbers meet, and answering the second
-		 * with the first's import is how the old form handed out the
-		 * wrong buffer's addresses. Refusing is a change to that form,
-		 * and a deliberate one: an error can be handled, wrong DMA
-		 * addresses cannot. */
+		/* The number may since have come to name another buffer, and
+		 * answering for it with this import would hand out the old
+		 * buffer's addresses. */
 		ret = dmabuf_import_desc_verify(tmp, dma_buf_fd, true);
 		if (ret) {
 			mutex_unlock(where.lock);
@@ -510,18 +469,8 @@ static long dmabuf_import_ioctl_attach(struct file *filp, unsigned long arg)
 	if (copy_from_user(&attach, uattach, sizeof(attach)))
 		return -EFAULT;
 
-	/* Ratelimited rather than once, so a caller that starts using this
-	 * later is still named. The limit is per callsite rather than per
-	 * process, so one chatty caller can suppress the line that would have
-	 * named another. */
-	pr_warn_ratelimited(
-		"dmabuf_import: %s[%d] used DMABUF_IMPORT_ATTACH; its imports are keyed by "
-		"descriptor number and are not given back when the process exits. Use "
-		"DMABUF_IMPORT_ATTACH_BDF, with an empty bdf for the misc device\n",
-		current->comm, task_tgid_nr(current));
-
-	ret = dmabuf_import_attach_locked(filp, false, &desc, attach.fd, NULL,
-					  DMA_BIDIRECTIONAL, &where);
+	ret = dmabuf_import_attach_locked(filp, &desc, attach.fd, NULL, DMA_BIDIRECTIONAL,
+					  &where);
 	if (ret)
 		return ret;
 
@@ -550,7 +499,7 @@ static long dmabuf_import_ioctl_attach_bdf(struct file *filp, unsigned long arg)
 
 	attach.bdf[sizeof(attach.bdf) - 1] = '\0';
 
-	ret = dmabuf_import_attach_locked(filp, true, &desc, attach.fd, attach.bdf,
+	ret = dmabuf_import_attach_locked(filp, &desc, attach.fd, attach.bdf,
 					  DMA_BIDIRECTIONAL, &where);
 	if (ret)
 		return ret;
@@ -846,27 +795,8 @@ static int __init dmabuf_import_init(void)
 
 static void __exit dmabuf_import_exit(void)
 {
-	struct dmabuf_import_desc *desc;
-	struct rb_node *node;
-
-	/* Imports made with the legacy DMABUF_IMPORT_ATTACH outlive the file
-	 * they were made on, so this tree can still hold some. Their
-	 * attachments carry importer_ops pointing into this module's text, and
-	 * nothing holds a reference on the module, so leaving them is a
-	 * use-after-free the next time an exporter moves a buffer.
-	 *
-	 * Drained before misc_deregister(), which frees this_device: these
-	 * imports were attached as that device, and tearing one down hands
-	 * attach->dev back to the exporter to unmap with. Nothing can insert
-	 * while this runs: exit only runs once the refcount is zero, so no
-	 * file is open, and opening anew fails in fops_get() against a going
-	 * module. */
-	while ((node = rb_first(&dmabuf_import_tree))) {
-		desc = container_of(node, struct dmabuf_import_desc, node);
-		rb_erase(node, &dmabuf_import_tree);
-		dmabuf_import_desc_destroy(desc);
-	}
-
+	/* Every import belongs to an open file, and exit only runs once no file
+	 * is open, so dmabuf_import_release() has given them all back. */
 	misc_deregister(&dmabuf_import_misc);
 }
 
