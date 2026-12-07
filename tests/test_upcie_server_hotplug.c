@@ -49,7 +49,8 @@ hp_attach(void *arg, struct upcie_server_conn *UPCIE_UNUSED(conn),
 }
 
 static int
-hp_detach(void *arg, struct upcie_server_conn *UPCIE_UNUSED(conn), uint32_t UPCIE_UNUSED(dev_index))
+hp_detach(void *arg, struct upcie_server_conn *UPCIE_UNUSED(conn),
+	  uint32_t UPCIE_UNUSED(dev_index))
 {
 	struct hotplug *hp = arg;
 
@@ -194,7 +195,8 @@ test_a_device_added_while_serving(void)
 		printf("# FAILED: upcie_server_dev_add() after a step\n");
 		goto out;
 	}
-	if (hp_sync(&conn) || !hp_event_is(hp, 0, UPCIE_IPC_DEVICE_EVENT_ADDED, 0, "0000:00:00.0") ||
+	if (hp_sync(&conn) ||
+	    !hp_event_is(hp, 0, UPCIE_IPC_DEVICE_EVENT_ADDED, 0, "0000:00:00.0") ||
 	    !hp_event_is(hp, 1, UPCIE_IPC_DEVICE_EVENT_ADDED, 1, "0000:00:01.0")) {
 		goto out;
 	}
@@ -468,7 +470,8 @@ main(void)
 		 test_a_removed_device_keeps_its_index_until_detached},
 		{"detach_waits_for_channels_and_the_domain",
 		 test_detach_waits_for_channels_and_the_domain},
-		{"disconnect_local_releases_the_client", test_disconnect_local_releases_the_client},
+		{"disconnect_local_releases_the_client",
+		 test_disconnect_local_releases_the_client},
 		{"a_client_in_the_servers_process_maps_the_heap",
 		 test_a_client_in_the_servers_process_maps_the_heap},
 	};
