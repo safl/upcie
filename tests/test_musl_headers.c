@@ -8,7 +8,6 @@
  * code is raised in every program that includes it. tests/meson.build
  * compiles this with zig for x86_64-linux-musl where zig is installed.
  */
-#define _UPCIE_WITH_NVME
 #include <upcie/upcie.h>
 
 int

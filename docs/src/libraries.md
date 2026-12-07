@@ -10,9 +10,9 @@ The descriptions below follow the bottom-up layering.
   and printing of fields packed within integers or registers.
 
 `barriers.h`
-: Compiler and memory barriers for ordering loads and stores. The NVMe queue
-  pair uses `dma_wmb()` ahead of the SQ tail doorbell and `dma_rmb()` after the
-  phase check of a completion; the MMIO accessors themselves emit none.
+: Compiler and memory barriers for ordering loads and stores. A driver uses
+  `dma_wmb()` ahead of a doorbell write and `dma_rmb()` after it sees that a
+  completion has arrived; the MMIO accessors themselves emit none.
 
 `debug.h`
 : Conditional debug logging behind a single `UPCIE_DEBUG` macro. Enabled for
@@ -181,37 +181,4 @@ They can still be loaded by hand with `modprobe dmabuf_import` and
 ## Umbrella
 
 `upcie.h`
-: Includes all non-NVMe components for convenient, all-in-one access.
-
-## NVMe driver components
-
-Enabled by defining `_UPCIE_WITH_NVME` before including the umbrella header.
-These form a minimal user-space NVMe driver and are intentionally limited to
-basic NVMe over PCIe.
-
-`nvme_mmio.h`
-: Accessors and structured views for the NVMe controller registers (CAP, VS, CC,
-  CSTS, AQA, DB).
-
-`nvme_controller.h`
-: The `struct nvme_controller` the driver is built around, on a device the
-  caller opens as a `struct upcie_device`, whatever its backend: opening and
-  closing it with its queues on a `dmamem_heap`, the enable and shutdown
-  sequences on its mapped BAR0, the admin queue, `nvme_admin_sync()`, and
-  creating and deleting I/O queue pairs.
-
-`nvme_qpair.h`
-: A `struct nvme_qpair` for a submission and completion queue pair: enqueue,
-  doorbell update, reaping completions and synchronous submission. Its memory
-  comes from `nvme_qpair_init()`.
-
-`nvme_command.h`
-: The NVMe command format and helpers for initializing common admin and I/O
-  commands.
-
-`nvme_request.h`
-: A `struct nvme_request` tracking the lifecycle of a single command, and the
-  PRP builders that describe a payload in a `dmamem` to the controller.
-
-`nvme_qid.h`
-: An abstraction for queue identifiers, tracking queue type, index, and role.
+: Includes all components for convenient, all-in-one access.

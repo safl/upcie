@@ -5,7 +5,7 @@
 # Checks meson.build the two ways a Meson project takes uPCIe: installed, found
 # through upcie.pc, and fetched by a wrap-git of this checkout's HEAD. Each
 # builds tests/meson/consumer.c as a consumer; the wrapped build must not build
-# uPCIe's own example and tests, must install uPCIe's headers and upcie.pc by
+# uPCIe's own tests, must install uPCIe's headers and upcie.pc by
 # default, and must install nothing with skip-install=true. Run from the
 # repository's top.
 set -eu
@@ -24,7 +24,7 @@ meson install -C "$tmp/b" > /dev/null
 pc=$(find "$tmp/usr" -name upcie.pc)
 test -n "$pc"
 test -f "$tmp/usr/include/upcie/upcie.h"
-test -f "$tmp/usr/include/upcie/nvme/nvme_qpair.h"
+test -f "$tmp/usr/include/upcie/upcie_ipc.h"
 if grep -q '^Libs:.*-l' "$pc"; then echo "upcie.pc links a library" >&2; exit 1; fi
 consumer installed
 PKG_CONFIG_PATH=$(dirname "$pc") meson setup -Dwerror=true --wrap-mode=nofallback "$tmp/c1" "$tmp/installed" > /dev/null
@@ -45,12 +45,12 @@ WRAP
 PKG_CONFIG_PATH= meson setup -Dwerror=true --wrap-mode=forcefallback "$tmp/c2" "$tmp/wrapped" > /dev/null
 ninja -C "$tmp/c2" > /dev/null
 test -x "$tmp/c2/consumer"
-if [ -n "$(find "$tmp/c2/subprojects" -name 'test_*' -o -name upcie_nvme_driver)" ]; then
-	echo "a wrapped uPCIe built its own example or tests" >&2
+if [ -n "$(find "$tmp/c2/subprojects" -name 'test_*')" ]; then
+	echo "a wrapped uPCIe built its own tests" >&2
 	exit 1
 fi
 DESTDIR="$tmp/c2-dest" meson install -C "$tmp/c2" > /dev/null
-for f in upcie/upcie.h upcie/nvme/nvme_qpair.h upcie.pc; do
+for f in upcie/upcie.h upcie/upcie_ipc.h upcie.pc; do
 	if [ -z "$(find "$tmp/c2-dest" -path "*/$f")" ]; then
 		echo "a wrapped uPCIe did not install $f" >&2
 		exit 1

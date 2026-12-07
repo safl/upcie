@@ -93,23 +93,6 @@ if not get_option('skip-install')
     subdir: 'upcie/experimental'
   )
 
-  # Same reason as above: install_headers() flattens, so the nvme/ headers need
-  # their own call to keep the subdirectory that upcie.h includes them by.
-  install_headers(
-    [
-      'include/upcie/nvme/nvme_command.h',
-      'include/upcie/nvme/nvme_controller.h',
-      'include/upcie/nvme/nvme_cplane.h',
-      'include/upcie/nvme/nvme_ipc_msg.h',
-      'include/upcie/nvme/nvme_mmio.h',
-      'include/upcie/nvme/nvme_qid.h',
-      'include/upcie/nvme/nvme_qpair.h',
-      'include/upcie/nvme/nvme_request.h',
-      'include/upcie/nvme/nvme_server.h',
-    ],
-    subdir: 'upcie/nvme'
-  )
-
   import('pkgconfig').generate(
     name: 'upcie',
     description: 'User-space PCIe device interaction, header-only',
@@ -122,10 +105,8 @@ if not get_option('skip-install')
   )
 endif
 
-# A project taking uPCIe through a wrap gets the dependency, not the example
-# and the tests
+# A project taking uPCIe through a wrap gets the dependency, not the tests
 if not meson.is_subproject()
-  subdir('example')
   subdir('tests')
   subdir('tools')
 endif
