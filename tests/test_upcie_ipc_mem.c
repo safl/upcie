@@ -24,7 +24,7 @@
 #include <sys/wait.h>
 
 #define SERVER_MSG_NBYTES_MAX (16 * 1024)
-#define SERVER_HEAP_NBYTES (2 * 1024 * 1024)
+#define SERVER_HEAP_NBYTES (8 * 1024 * 1024)
 #define SERVER_HEAP_GRAN_SHIFT 16
 #define SERVER_HEAP_PHYS 0x100000000ULL
 #define SERVER_MEMFD_IOVA 0x200000000ULL
@@ -378,7 +378,7 @@ test_heap_translates_through_its_description(void)
 		}
 	}
 
-	buf = upcie_ipc_mem_heap_alloc(&mem, PAGE_NBYTES, PAGE_NBYTES, NULL);
+	buf = upcie_ipc_mem_heap_alloc(&mem, PAGE_NBYTES, PAGE_NBYTES);
 	if (!buf) {
 		printf("# FAILED: upcie_ipc_mem_heap_alloc(); errno(%d)\n", errno);
 		goto failed;
@@ -810,7 +810,6 @@ test_registrations_name_their_device_and_region(void)
 	struct upcie_ipc_ring_buf named = {0};
 	struct upcie_ipc_conn conn;
 	struct upcie_ipc_mem mem;
-	uint64_t heap_region = 0;
 	uint8_t *buf;
 	void *heap_buf;
 	int err, fd, rc = -1;
@@ -837,8 +836,9 @@ test_registrations_name_their_device_and_region(void)
 		printf("# FAILED: the region of a registration; err(%d)\n", err);
 		goto out;
 	}
-	heap_buf = upcie_ipc_mem_heap_alloc(&mem, PAGE_NBYTES, 0, &heap_region);
-	if (!heap_buf || !heap_region || upcie_ipc_mem_heap_free(&mem, heap_buf)) {
+	heap_buf = upcie_ipc_mem_heap_alloc(&mem, PAGE_NBYTES, 0);
+	if (!heap_buf || upcie_ipc_mem_region(&mem, heap_buf, PAGE_NBYTES, &named) ||
+	    !named.region || upcie_ipc_mem_heap_free(&mem, heap_buf)) {
 		printf("# FAILED: the region of a heap allocation; errno(%d)\n", errno);
 		goto out;
 	}
@@ -1073,6 +1073,124 @@ server_stop(const char *path, pid_t pid)
 	return 0;
 }
 
+/**
+ * The bytes of the server's heap that are allocated, or UINT64_MAX
+ */
+static uint64_t
+heap_used(struct upcie_ipc_conn *conn)
+{
+	static uint8_t buf[SERVER_MSG_NBYTES_MAX];
+	const struct upcie_ipc_status_aspace *aspace;
+	struct upcie_ipc_status *status;
+	size_t status_nbytes;
+
+	if (upcie_ipc_conn_status(conn, buf, sizeof(buf), &status, &status_nbytes) ||
+	    !status->naspaces) {
+		return UINT64_MAX;
+	}
+	aspace = upcie_ipc_status_entry(status, UPCIE_IPC_STATUS_PART_ASPACE, 0);
+
+	return aspace->heap_used;
+}
+
+/**
+ * Small allocations are carved from chunks of the heap, so a client holds more
+ * of them than the server's limit of regions; they translate and are named by
+ * the chunk's region. A large allocation, and a small one where the server has
+ * no whole chunk left, is a chunk of its own size. An empty chunk goes back,
+ * except the only whole one.
+ */
+static int
+test_heap_allocations_are_carved_from_chunks(void)
+{
+	enum { NBUFS_MAX = 4096 };
+	const uint64_t chunk = UPCIE_IPC_MEM_CHUNK_NBYTES;
+	const int per_chunk = (int)(chunk / PAGE_NBYTES);
+	struct upcie_ipc_ring_buf named[2];
+	static uint8_t *bufs[NBUFS_MAX];
+	struct upcie_ipc_conn conn;
+	struct upcie_ipc_mem mem;
+	uint8_t *large = NULL;
+	int nbufs = 0, rc = -1;
+	uint64_t base;
+
+	if (mem_open(&conn, &mem)) {
+		return -1;
+	}
+	// What the server holds of its heap for itself
+	base = heap_used(&conn);
+
+	for (; nbufs < per_chunk + 1; ++nbufs) {
+		bufs[nbufs] = upcie_ipc_mem_heap_alloc(&mem, PAGE_NBYTES, 0);
+		if (!bufs[nbufs]) {
+			printf("# FAILED: allocation %d; errno(%d)\n", nbufs, errno);
+			goto out;
+		}
+	}
+	if (heap_used(&conn) != base + 2 * chunk) {
+		printf("# FAILED: %d pages took %" PRIu64 " bytes of the heap\n", nbufs,
+		       heap_used(&conn));
+		goto out;
+	}
+	for (int i = 0; i < 2; ++i) {
+		uint8_t *b = bufs[i * (nbufs - 1)];
+
+		if (dmamem_va_to_iova(&mem.dmem, b + 5) !=
+		    heap_phys((uint64_t)(b - (uint8_t *)mem.heap)) + 5) {
+			printf("# FAILED: a carved buffer translates wrongly\n");
+			goto out;
+		}
+		if (upcie_ipc_mem_region(&mem, b, PAGE_NBYTES, &named[i]) || !named[i].region) {
+			printf("# FAILED: a carved buffer has no region\n");
+			goto out;
+		}
+	}
+	if ((named[0].region == named[1].region) ||
+	    upcie_ipc_mem_region(&mem, bufs[1], PAGE_NBYTES, &named[1]) ||
+	    (named[1].region != named[0].region) ||
+	    (named[1].offset != named[0].offset + PAGE_NBYTES)) {
+		printf("# FAILED: buffers of one chunk are not named by its region\n");
+		goto out;
+	}
+
+	while (nbufs) {
+		if (upcie_ipc_mem_heap_free(&mem, bufs[--nbufs])) {
+			goto out;
+		}
+	}
+	if (heap_used(&conn) != base + chunk) {
+		printf("# FAILED: emptied, the chunks hold %" PRIu64 " bytes\n", heap_used(&conn));
+		goto out;
+	}
+
+	large = upcie_ipc_mem_heap_alloc(&mem, chunk / 2 + PAGE_NBYTES, 0);
+	if (!large || (heap_used(&conn) != base + chunk + chunk / 2 + PAGE_NBYTES)) {
+		printf("# FAILED: a large allocation; errno(%d)\n", errno);
+		goto out;
+	}
+	for (; nbufs < NBUFS_MAX; ++nbufs) {
+		bufs[nbufs] = upcie_ipc_mem_heap_alloc(&mem, PAGE_NBYTES, 0);
+		if (!bufs[nbufs]) {
+			break;
+		}
+	}
+	// The whole chunks, and the pages beside the large allocation
+	if (nbufs != (int)((SERVER_HEAP_NBYTES - base - chunk / 2) / PAGE_NBYTES) - 1) {
+		printf("# FAILED: the heap held %d pages beside a large allocation\n", nbufs);
+		goto out;
+	}
+	rc = 0;
+out:
+	while (nbufs) {
+		upcie_ipc_mem_heap_free(&mem, bufs[--nbufs]);
+	}
+	if (large) {
+		upcie_ipc_mem_heap_free(&mem, large);
+	}
+	mem_close(&conn, &mem);
+	return rc;
+}
+
 int
 main(void)
 {
@@ -1101,6 +1219,8 @@ main(void)
 		{"devices_share_the_heap_and_registrations",
 		 test_devices_share_the_heap_and_registrations},
 		{"register_needs_a_device", test_register_needs_a_device},
+		{"heap_allocations_are_carved_from_chunks",
+		 test_heap_allocations_are_carved_from_chunks},
 	};
 	char dir[] = "/tmp/upcie-test-ipc-mem-XXXXXX";
 	int nfailed = 0;
