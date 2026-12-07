@@ -18,8 +18,9 @@
  *   gives, which without an IOMMU is a physical address;
  * - a memfd of its own passed in UPCIE_IPC_OP_DMA_MAP, behind an IOMMU, where
  *   without one the server refuses it;
- * - with an iommufd, memory of its own that it maps through the iommufd
- *   passed in UPCIE_IPC_OP_ATTACH and reports with UPCIE_IPC_OP_MAP_REPORT.
+ * - behind an IOMMU, anonymous memory of its own that upcie_ipc_mem.h maps
+ *   through the iommufd or type1 container passed in UPCIE_IPC_OP_ATTACH and
+ *   reports with UPCIE_IPC_OP_MAP_REPORT.
  *
  * It maps BAR0 from the descriptor of UPCIE_IPC_OP_DEVICE_GET_REGION_INFO,
  * checks CAP against NVME_IPC_OP_CTRLR, and reads LBA 0 of namespace 1 on I/O
@@ -564,8 +565,74 @@ client_release(struct upcie_ipc_conn *conn, const char *path, int iommu)
 }
 
 /**
+ * Memory of the client's own, anonymous, which upcie_ipc_mem maps through the
+ * passed iommufd or type1 container and reports
+ */
+static int
+client_own_mapped(struct upcie_ipc_conn *conn)
+{
+	const uint32_t rw = UPCIE_IPC_DMA_MAP_FLAG_READ | UPCIE_IPC_DMA_MAP_FLAG_WRITE;
+	struct upcie_ipc_mem mem;
+	uint64_t iova;
+	void *own;
+	int err;
+
+	own = mmap(NULL, OWN_NBYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (own == MAP_FAILED) {
+		return -errno;
+	}
+	memset(own, 0, OWN_NBYTES);
+
+	err = upcie_ipc_mem_init(&mem, conn, 4096, 0);
+	if (err) {
+		munmap(own, OWN_NBYTES);
+		return err;
+	}
+	err = upcie_ipc_mem_attach(&mem, 0);
+	if (!err) {
+		err = upcie_ipc_mem_register(&mem, own, OWN_NBYTES, -1, 0, rw);
+	}
+	if (err) {
+		printf("# FAILED: registering memory of the client's own; err(%d)\n", err);
+		goto out;
+	}
+	iova = dmamem_va_to_iova(&mem.dmem, own);
+	if (!mem.maps || !mem.maps->reported || (iova != mem.maps->iova)) {
+		printf("# FAILED: memory of the client's own was not mapped by the client\n");
+		err = -EIO;
+		goto out;
+	}
+	err = client_identify(conn, iova, own, "memory the client mapped and reported");
+	if (!err) {
+		err = upcie_ipc_mem_unregister(&mem, own);
+		if (err) {
+			printf("# FAILED: the server did not take the removal; err(%d)\n", err);
+		}
+	}
+	if (!err && (mem.attach.aspace_kind == UPCIE_IPC_ASPACE_KIND_TYPE1)) {
+		struct vfio_container container = {.fd = mem.aspace.fd};
+		struct vfio_iommu_type1_dma_unmap unmap = {
+			.argsz = sizeof(unmap), .iova = iova, .size = OWN_NBYTES};
+
+		if ((vfio_iommu_unmap_dma(&container, &unmap) < 0) || unmap.size) {
+			printf("# FAILED: the server did not unmap a mapping reported removed\n");
+			err = -EIO;
+		}
+	} else if (!err && (iommufd_ioas_unmap(&mem.aspace, iova, OWN_NBYTES) != -ENOENT)) {
+		printf("# FAILED: the server did not unmap a mapping reported removed\n");
+		err = -EIO;
+	}
+
+out:
+	upcie_ipc_mem_term(&mem);
+	munmap(own, OWN_NBYTES);
+
+	return err;
+}
+
+/**
  * Memory of the client's own, as a memfd the server maps; and, through the
- * passed iommufd, mapped by the client and reported
+ * passed iommufd or type1 container, mapped by the client and reported
  */
 static int
 client_own(struct upcie_ipc_conn *conn, const struct upcie_ipc_attach *attach, int aspace_fd,
@@ -578,10 +645,8 @@ client_own(struct upcie_ipc_conn *conn, const struct upcie_ipc_attach *attach, i
 		.size = OWN_NBYTES,
 		.page_size = 4096,
 	};
-	struct upcie_ipc_map_report rep = {.kind = UPCIE_IPC_MAP_KIND_HOST, .nbytes = OWN_NBYTES};
-	struct iommufd ctx = {.fd = aspace_fd, .ioas_id = attach->ioas_id};
-	uint64_t iova, region;
-	void *va, *own;
+	uint64_t region;
+	void *va;
 	int err, memfd;
 
 	memfd = memfd_create("upcie-test-own", MFD_CLOEXEC);
@@ -657,46 +722,12 @@ client_own(struct upcie_ipc_conn *conn, const struct upcie_ipc_attach *attach, i
 	munmap(va, OWN_NBYTES);
 	close(memfd);
 
-	if ((attach->aspace_kind == UPCIE_IPC_ASPACE_KIND_TYPE1) && (aspace_fd < 0)) {
-		return 0;
-	}
 	if (aspace_fd < 0) {
-		printf("# FAILED: no iommufd was passed\n");
+		printf("# FAILED: no address space was passed\n");
 		return -EIO;
 	}
-	own = mmap(NULL, OWN_NBYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-	if (own == MAP_FAILED) {
-		return -errno;
-	}
-	memset(own, 0, OWN_NBYTES);
-	iova = (uint64_t)own;
-	err = iommufd_ioas_map(&ctx, (uint64_t)own, OWN_NBYTES,
-			       IOMMU_IOAS_MAP_READABLE | IOMMU_IOAS_MAP_WRITEABLE |
-				       IOMMU_IOAS_MAP_FIXED_IOVA,
-			       &iova);
-	if (err) {
-		printf("# FAILED: mapping through the passed iommufd; err(%d)\n", err);
-		return err;
-	}
-	rep.iova = iova;
-	err = upcie_ipc_conn_map_report(conn, &rep);
-	if (!err) {
-		err = client_identify(conn, iova, own, "memory mapped through the passed iommufd");
-	}
-	if (!err) {
-		rep.removed = 1;
-		err = upcie_ipc_conn_map_report(conn, &rep);
-	}
-	if (!err && (iommufd_ioas_unmap(&ctx, iova, OWN_NBYTES) != -ENOENT)) {
-		printf("# FAILED: the server did not unmap a mapping reported removed\n");
-		err = -EIO;
-	}
-	munmap(own, OWN_NBYTES);
-	if (err) {
-		printf("# FAILED: memory mapped through the passed iommufd; err(%d)\n", err);
-	}
 
-	return err;
+	return client_own_mapped(conn);
 }
 
 static int

@@ -315,11 +315,12 @@ Every registration has an owning client, and the layer removes a client's
 registrations when the client disconnects or dies.
 
 The client's half is `upcie_ipc_mem.h`, so xNVMe, oXIO and urdma do not each
-write it. It attaches to a device, maps the heap, chooses between the two ways
-for each registration, and puts the heap's translation and every
-registration's into the registry of one dmamem. A command then translates any
-buffer with one table load, wherever its memory came from, and memory is
-mapped once however many registrations fall inside it. What stays in a client
+write it. It attaches to the devices of one connection, maps the heap once
+for all of them, chooses between the two ways for each registration, and puts
+the heap's translation and every registration's into the registry of one
+dmamem. A command then translates any buffer with one table load, wherever its
+memory came from, and memory is mapped once however many registrations fall
+inside it. What stays in a client
 is its own API: xNVMe's `xnvme_buf_register()`, its reference counts per
 address and its alignment rules.
 

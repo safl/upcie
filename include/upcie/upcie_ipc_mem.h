@@ -7,11 +7,17 @@
  *
  * A client of a server translates the addresses of its buffers itself, when it
  * builds commands, and asks the server only to make memory reachable. This
- * file holds that part of a client. It attaches to a device, maps the heap,
- * and makes the client's own memory reachable, either with
- * UPCIE_IPC_OP_DMA_MAP or, when the server passed the address space's
- * descriptor, by mapping it into the address space and reporting it with
- * UPCIE_IPC_OP_MAP_REPORT.
+ * file holds that part of a client, for one connection. It attaches to the
+ * server's devices, maps the heap once, and makes the client's own memory
+ * reachable, either with UPCIE_IPC_OP_DMA_MAP or, when the server passed the
+ * descriptor of the address space, an iommufd or a type1 container, by mapping
+ * it into the address space and reporting it with UPCIE_IPC_OP_MAP_REPORT.
+ *
+ * The devices share the address space of the first attachment, and so the
+ * heap and every registration, which outlive the device they were made
+ * through. A device whose attachment is in another address space is refused.
+ * The protocol has no detach: upcie_ipc_mem_detach() only stops naming the
+ * device, and the server holds the attachment until the connection closes.
  *
  * The heap and every registration go into the registry of one dmamem, so
  * dmamem_va_to_iova() on mem->dmem translates an address in any of them with
@@ -41,19 +47,25 @@ struct upcie_ipc_mem_map {
 	struct upcie_ipc_mem_map *next; ///< List linkage
 };
 
+/** Devices one upcie_ipc_mem attaches, as many as a server of upcie_server.h serves */
+#define UPCIE_IPC_MEM_DEVS_MAX 64
+
 /**
- * A client's memory for one device of a server
+ * A client's memory for the devices it attaches on one connection
  */
 struct upcie_ipc_mem {
 	struct dmamem dmem;             ///< Translates the heap and every registration
 	struct upcie_ipc_conn *conn;    ///< Not owned
-	struct upcie_ipc_attach attach; ///< The reply to UPCIE_IPC_OP_ATTACH
+	struct upcie_ipc_attach attach; ///< The reply to the first UPCIE_IPC_OP_ATTACH
 	void *heap;                     ///< This process's mapping of the heap, or NULL
 	int heap_fd;                    ///< The heap's memfd, or -1
-	struct iommufd aspace;          ///< The address space; fd is -1 when it was not passed
+	/** The address space: fd is -1 when not passed, and a type1 container's otherwise */
+	struct iommufd aspace;
 	struct dmamem_registry_registration *heap_reg; ///< The heap's own registration
 	struct upcie_ipc_mem_map *maps;                ///< Mappings made by this client
-	uint32_t dev_index;                            ///< The device of upcie_ipc_mem_init()
+	uint32_t devs[UPCIE_IPC_MEM_DEVS_MAX];         ///< The attached devices
+	uint32_t ndevs;                                ///< Entries in devs
+	uint32_t dev_index; ///< The device requests name: an attached one, else the last
 };
 
 /**
@@ -165,6 +177,7 @@ static inline int
 upcie_ipc_mem_unmap(struct upcie_ipc_mem *mem, const struct upcie_ipc_mem_map *map)
 {
 	struct upcie_ipc_map_report report = {
+		.hdr = {.dev_index = mem->dev_index},
 		.iova = map->iova,
 		.nbytes = map->nbytes,
 		.kind = UPCIE_IPC_MAP_KIND_HOST,
@@ -179,53 +192,113 @@ upcie_ipc_mem_unmap(struct upcie_ipc_mem *mem, const struct upcie_ipc_mem_map *m
 }
 
 /**
+ * Map memory of this process into a type1 container at its address
+ *
+ * type1 has no IOVA allocator, so the address is the IOVA, and the kernel
+ * refuses a range that overlaps a mapping in the container.
+ *
+ * @return 0 on success, negative errno as VFIO_IOMMU_MAP_DMA
+ */
+static inline int
+upcie_ipc_mem_map_type1(struct upcie_ipc_mem *mem, void *vaddr, uint64_t nbytes, uint32_t flags,
+			uint64_t *iova)
+{
+	struct vfio_container container = {.fd = mem->aspace.fd};
+	struct vfio_iommu_type1_dma_map map = {
+		.argsz = sizeof(map),
+		.vaddr = (uint64_t)vaddr,
+		.iova = (uint64_t)vaddr,
+		.size = nbytes,
+	};
+
+	if (flags & UPCIE_IPC_DMA_MAP_FLAG_READ) {
+		map.flags |= VFIO_DMA_MAP_FLAG_READ;
+	}
+	if (flags & UPCIE_IPC_DMA_MAP_FLAG_WRITE) {
+		map.flags |= VFIO_DMA_MAP_FLAG_WRITE;
+	}
+	if (vfio_iommu_map_dma(&container, &map) < 0) {
+		return -errno;
+	}
+	*iova = map.iova;
+
+	return 0;
+}
+
+/**
+ * Undo upcie_ipc_mem_map_type1()
+ */
+static inline void
+upcie_ipc_mem_unmap_type1(struct upcie_ipc_mem *mem, uint64_t iova, uint64_t nbytes)
+{
+	struct vfio_container container = {.fd = mem->aspace.fd};
+	struct vfio_iommu_type1_dma_unmap unmap = {
+		.argsz = sizeof(unmap),
+		.iova = iova,
+		.size = nbytes,
+	};
+
+	vfio_iommu_unmap_dma(&container, &unmap);
+}
+
+/**
  * Map memory of this process into the server's address space, and report it
  *
- * @return 0 on success, negative errno as iommufd_ioas_map() or
- *         upcie_ipc_conn_map_report()
+ * An iommufd maps it at an IOVA of the kernel's choosing, or at its address
+ * under UPCIE_IPC_IOVA_POLICY_VA; a type1 container at its address.
+ *
+ * @return 0 on success, negative errno as iommufd_ioas_map(),
+ *         upcie_ipc_mem_map_type1() or upcie_ipc_conn_map_report()
  */
 static inline int
 upcie_ipc_mem_map_self(struct upcie_ipc_mem *mem, void *vaddr, uint64_t nbytes, uint32_t flags,
 		       uint64_t *iova)
 {
-#ifdef UPCIE_HAVE_IOMMUFD
-	struct upcie_ipc_map_report report = {.nbytes = nbytes, .kind = UPCIE_IPC_MAP_KIND_HOST};
-	uint32_t map_flags = 0;
+	const int type1 = mem->attach.aspace_kind == UPCIE_IPC_ASPACE_KIND_TYPE1;
+	struct upcie_ipc_map_report report = {
+		.hdr = {.dev_index = mem->dev_index},
+		.nbytes = nbytes,
+		.kind = UPCIE_IPC_MAP_KIND_HOST,
+	};
 	int err;
 
-	if (flags & UPCIE_IPC_DMA_MAP_FLAG_READ) {
-		map_flags |= IOMMU_IOAS_MAP_READABLE;
-	}
-	if (flags & UPCIE_IPC_DMA_MAP_FLAG_WRITE) {
-		map_flags |= IOMMU_IOAS_MAP_WRITEABLE;
-	}
-	*iova = 0;
-	if (mem->attach.iova_policy == UPCIE_IPC_IOVA_POLICY_VA) {
-		map_flags |= IOMMU_IOAS_MAP_FIXED_IOVA;
-		*iova = (uint64_t)vaddr;
-	}
+	if (type1) {
+		err = upcie_ipc_mem_map_type1(mem, vaddr, nbytes, flags, iova);
+	} else {
+#ifdef UPCIE_HAVE_IOMMUFD
+		uint32_t map_flags = 0;
 
-	err = iommufd_ioas_map(&mem->aspace, (uint64_t)vaddr, nbytes, map_flags, iova);
+		if (flags & UPCIE_IPC_DMA_MAP_FLAG_READ) {
+			map_flags |= IOMMU_IOAS_MAP_READABLE;
+		}
+		if (flags & UPCIE_IPC_DMA_MAP_FLAG_WRITE) {
+			map_flags |= IOMMU_IOAS_MAP_WRITEABLE;
+		}
+		*iova = 0;
+		if (mem->attach.iova_policy == UPCIE_IPC_IOVA_POLICY_VA) {
+			map_flags |= IOMMU_IOAS_MAP_FIXED_IOVA;
+			*iova = (uint64_t)vaddr;
+		}
+		err = iommufd_ioas_map(&mem->aspace, (uint64_t)vaddr, nbytes, map_flags, iova);
+#else
+		err = -ENOTSUP;
+#endif
+	}
 	if (err) {
 		return err;
 	}
 
 	report.iova = *iova;
 	err = upcie_ipc_conn_map_report(mem->conn, &report);
-	if (err) {
+	if (err && type1) {
+		upcie_ipc_mem_unmap_type1(mem, *iova, nbytes);
+	} else if (err) {
+#ifdef UPCIE_HAVE_IOMMUFD
 		iommufd_ioas_unmap(&mem->aspace, *iova, nbytes);
+#endif
 	}
 
 	return err;
-#else
-	(void)mem;
-	(void)vaddr;
-	(void)nbytes;
-	(void)flags;
-	(void)iova;
-
-	return -ENOTSUP;
-#endif
 }
 
 /**
@@ -303,92 +376,201 @@ upcie_ipc_mem_heap_move(struct upcie_ipc_mem *mem, uint64_t addr)
 }
 
 /**
- * Attach to a device, map its heap, and set up the translation
+ * Set up the translation of a client's memory on a connection
  *
- * Under UPCIE_IPC_IOVA_POLICY_VA, a heap described by base address is mapped
- * at that address when it is free in this process, as
- * upcie_ipc_mem_heap_move() describes.
+ * Nothing is attached yet; upcie_ipc_mem_attach() attaches the devices.
  *
  * @param mem The client's memory to set up
  * @param conn An open connection, which must outlive mem
- * @param dev_index The device
  * @param granularity The registry's granule, a power of two; memory is
  *                    registered at addresses aligned to it, and the server
  *                    describes memory it maps in granules of it
  * @param va_bits Bounds the registry's table, as for dmamem_registry_init()
  *
- * @return 0 on success, -EPROTO when the heap's description is not readable,
- *         negative errno as upcie_ipc_conn_attach() or dmamem_registry_init();
- *         on error nothing is left open
+ * @return 0 on success, negative errno as dmamem_registry_init()
  */
 static inline int
-upcie_ipc_mem_init(struct upcie_ipc_mem *mem, struct upcie_ipc_conn *conn, uint32_t dev_index,
-		   size_t granularity, int va_bits)
+upcie_ipc_mem_init(struct upcie_ipc_mem *mem, struct upcie_ipc_conn *conn, size_t granularity,
+		   int va_bits)
 {
-	const struct hostmem_shared_desc *desc;
 	int err;
 
 	memset(mem, 0, sizeof(*mem));
 	mem->conn = conn;
-	mem->dev_index = dev_index;
 	mem->heap_fd = -1;
 	mem->aspace.fd = -1;
-
-	err = upcie_ipc_conn_attach(conn, dev_index, &mem->attach, &mem->heap_fd, &mem->aspace.fd);
-	if (err) {
-		return err;
-	}
-	mem->aspace.ioas_id = mem->attach.ioas_id;
 
 	err = dmamem_registry_init(&mem->dmem.registry, granularity, va_bits, NULL, NULL, NULL,
 				   NULL);
 	if (err) {
-		goto failed;
+		return err;
 	}
 	mem->dmem.fd = -1;
 	mem->dmem.backing = DMAMEM_BACKING_HOSTMEM;
 	mem->dmem.translator = DMAMEM_XLATE_LUT;
 
-	if (!mem->attach.heap_nbytes) {
-		return 0;
-	}
+	return 0;
+}
+
+/**
+ * Map the heap that the first attachment passed, and put it in the registry
+ *
+ * @return 0 on success, -EPROTO when the heap's description is not readable,
+ *         negative errno as mmap() or dmamem_registry_adopt(); on error the
+ *         heap is not mapped
+ */
+static inline int
+upcie_ipc_mem_heap_map(struct upcie_ipc_mem *mem)
+{
+	const struct hostmem_shared_desc *desc;
+	int err;
 
 	mem->heap = mmap(NULL, mem->attach.heap_nbytes, PROT_READ | PROT_WRITE, MAP_SHARED,
 			 mem->heap_fd, 0);
 	if (mem->heap == MAP_FAILED) {
 		mem->heap = NULL;
-		err = -errno;
-		goto failed;
+		return -errno;
 	}
 	desc = upcie_ipc_mem_desc_at(mem, mem->attach.heap_desc_offset, mem->attach.heap_nbytes);
-	if (!desc) {
-		err = -EPROTO;
-		goto failed;
-	}
-	if ((mem->attach.iova_policy == UPCIE_IPC_IOVA_POLICY_VA) &&
+	if (desc && (mem->attach.iova_policy == UPCIE_IPC_IOVA_POLICY_VA) &&
 	    (desc->kind == HOSTMEM_SHARED_ARITHMETIC)) {
 		upcie_ipc_mem_heap_move(mem, desc->base_addr);
 		desc = upcie_ipc_mem_desc_at(mem, mem->attach.heap_desc_offset,
 					     mem->attach.heap_nbytes);
-		if (!desc) {
-			err = -EPROTO;
-			goto failed;
-		}
 	}
-	err = upcie_ipc_mem_adopt(mem, mem->heap, mem->attach.heap_nbytes, desc, &mem->heap_reg);
+	err = desc ? upcie_ipc_mem_adopt(mem, mem->heap, mem->attach.heap_nbytes, desc,
+					 &mem->heap_reg)
+		   : -EPROTO;
 	if (err) {
-		goto failed;
+		munmap(mem->heap, mem->attach.heap_nbytes);
+		mem->heap = NULL;
+		return err;
 	}
 	mem->dmem.base_va = mem->heap;
 	mem->dmem.cpu_va = mem->heap;
 	mem->dmem.size = mem->attach.heap_nbytes;
 
 	return 0;
+}
 
-failed:
-	upcie_ipc_mem_term(mem);
+/**
+ * Whether a reply to UPCIE_IPC_OP_ATTACH gives the address space and the heap
+ * of an earlier one
+ *
+ * A device's own address space, UPCIE_IPC_ASPACE_KIND_DEVICE, is never shared.
+ */
+static inline int
+upcie_ipc_mem_attach_same(const struct upcie_ipc_attach *a, const struct upcie_ipc_attach *b)
+{
+	return (a->aspace_kind != UPCIE_IPC_ASPACE_KIND_DEVICE) &&
+	       (a->aspace_kind == b->aspace_kind) && (a->iova_policy == b->iova_policy) &&
+	       (a->ioas_id == b->ioas_id) && (a->aspace_fd == b->aspace_fd) &&
+	       (a->arrangement == b->arrangement) && (a->heap_nbytes == b->heap_nbytes) &&
+	       (a->heap_desc_offset == b->heap_desc_offset);
+}
 
-	return err;
+/**
+ * Attach to a device of the server
+ *
+ * The first attachment maps the heap, under UPCIE_IPC_IOVA_POLICY_VA at the
+ * server's address of it when that is free in this process, as
+ * upcie_ipc_mem_heap_move() describes. A later attachment must give the same
+ * address space and heap, which the device then shares. Attaching an attached
+ * device changes nothing.
+ *
+ * @param mem The client's memory
+ * @param dev_index The device
+ *
+ * @return 0 on success, -EXDEV when the device's attachment is in another
+ *         address space, -ENOSPC past UPCIE_IPC_MEM_DEVS_MAX, -EPROTO when the
+ *         heap's description is not readable, negative errno as
+ *         upcie_ipc_conn_attach(); on error the device is not attached here,
+ *         and the server may hold an attachment to it until the connection
+ *         closes
+ */
+static inline int
+upcie_ipc_mem_attach(struct upcie_ipc_mem *mem, uint32_t dev_index)
+{
+	struct upcie_ipc_attach attach = {0};
+	int err, heap_fd = -1, aspace_fd = -1;
+
+	for (uint32_t i = 0; i < mem->ndevs; ++i) {
+		if (mem->devs[i] == dev_index) {
+			return 0;
+		}
+	}
+	if (mem->ndevs == UPCIE_IPC_MEM_DEVS_MAX) {
+		return -ENOSPC;
+	}
+
+	err = upcie_ipc_conn_attach(mem->conn, dev_index, &attach, &heap_fd, &aspace_fd);
+	if (err) {
+		return err;
+	}
+
+	if (mem->attach.aspace_kind) {
+		if (heap_fd >= 0) {
+			close(heap_fd);
+		}
+		if (aspace_fd >= 0) {
+			close(aspace_fd);
+		}
+		if (!upcie_ipc_mem_attach_same(&mem->attach, &attach)) {
+			return -EXDEV;
+		}
+	} else {
+		mem->attach = attach;
+		mem->heap_fd = heap_fd;
+		mem->aspace.fd = aspace_fd;
+		mem->aspace.ioas_id = attach.ioas_id;
+		err = attach.heap_nbytes ? upcie_ipc_mem_heap_map(mem) : 0;
+		if (err) {
+			if (heap_fd >= 0) {
+				close(heap_fd);
+			}
+			if (aspace_fd >= 0) {
+				close(aspace_fd);
+			}
+			memset(&mem->attach, 0, sizeof(mem->attach));
+			mem->heap_fd = -1;
+			mem->aspace.fd = -1;
+			return err;
+		}
+	}
+
+	if (!mem->ndevs) {
+		mem->dev_index = dev_index;
+	}
+	mem->devs[mem->ndevs++] = dev_index;
+
+	return 0;
+}
+
+/**
+ * Stop naming a device in requests
+ *
+ * The heap and the registrations stay, and requests name another attached
+ * device. The server holds the attachment until the connection closes, since
+ * the protocol has no detach, so with no device left, requests still name the
+ * last one.
+ *
+ * @return 0 on success, -ENOENT when the device is not attached
+ */
+static inline int
+upcie_ipc_mem_detach(struct upcie_ipc_mem *mem, uint32_t dev_index)
+{
+	for (uint32_t i = 0; i < mem->ndevs; ++i) {
+		if (mem->devs[i] != dev_index) {
+			continue;
+		}
+		mem->devs[i] = mem->devs[--mem->ndevs];
+		if ((mem->dev_index == dev_index) && mem->ndevs) {
+			mem->dev_index = mem->devs[0];
+		}
+		return 0;
+	}
+
+	return -ENOENT;
 }
 
 /**
@@ -396,8 +578,8 @@ failed:
  *
  * Memory inside a live registration, the heap included, only takes a
  * reference. Other memory is mapped once: by this process when the server
- * passed an iommufd and the memory is not a dma-buf, and otherwise by the
- * server, from fd.
+ * passed an iommufd or a type1 container and the memory is not a dma-buf, and
+ * otherwise by the server, from fd. Every attached device reaches it.
  *
  * @param mem The client's memory
  * @param vaddr Start, aligned to the registry's granule; for device memory,
@@ -411,11 +593,11 @@ failed:
  *              IOVA of the server's choosing, as the server may map it for
  *              other devices and clients
  *
- * @return 0 on success, -EEXIST when the range partly overlaps a
- *         registration, -EOPNOTSUPP when memory without fd cannot be mapped by
- *         this process, -EPROTO when the server's description does not cover
- *         the range, negative errno as upcie_ipc_conn_dma_map(),
- *         iommufd_ioas_map() or dmamem_registry_adopt()
+ * @return 0 on success, -ENODEV before a device is attached, -EEXIST when the
+ *         range partly overlaps a registration, -EOPNOTSUPP when memory
+ *         without fd cannot be mapped by this process, -EPROTO when the server's description does
+ * not cover the range, negative errno as upcie_ipc_conn_dma_map(), iommufd_ioas_map() or
+ * dmamem_registry_adopt()
  */
 static inline int
 upcie_ipc_mem_register(struct upcie_ipc_mem *mem, void *vaddr, uint64_t nbytes, int fd,
@@ -432,6 +614,9 @@ upcie_ipc_mem_register(struct upcie_ipc_mem *mem, void *vaddr, uint64_t nbytes, 
 	    !(flags & (UPCIE_IPC_DMA_MAP_FLAG_READ | UPCIE_IPC_DMA_MAP_FLAG_WRITE))) {
 		return -EINVAL;
 	}
+	if (!mem->attach.aspace_kind) {
+		return -ENODEV;
+	}
 	if (dmamem_registry_backing_find(registry, va, nbytes)) {
 		return dmamem_registry_add(registry, vaddr, nbytes, NULL);
 	}
@@ -446,7 +631,9 @@ upcie_ipc_mem_register(struct upcie_ipc_mem *mem, void *vaddr, uint64_t nbytes, 
 	map->vaddr = va;
 	map->nbytes = nbytes;
 
-	if ((mem->aspace.fd >= 0) && (mem->attach.aspace_kind == UPCIE_IPC_ASPACE_KIND_IOMMUFD) &&
+	if ((mem->aspace.fd >= 0) &&
+	    ((mem->attach.aspace_kind == UPCIE_IPC_ASPACE_KIND_IOMMUFD) ||
+	     (mem->attach.aspace_kind == UPCIE_IPC_ASPACE_KIND_TYPE1)) &&
 	    !(flags & (UPCIE_IPC_DMA_MAP_FLAG_DMABUF | UPCIE_IPC_MEM_FLAG_REGION))) {
 		map->reported = 1;
 		err = upcie_ipc_mem_map_self(mem, vaddr, nbytes, flags, &map->iova);
