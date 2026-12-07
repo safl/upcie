@@ -195,7 +195,9 @@ same figures were 0.42M to 0.47M, 10M to 11M and 26M to 34M.
 The figures in this section and the next are the minimum and maximum of six
 runs, in two sets of three, of `cijoe/tasks/bench_rings.yaml` and
 `cijoe/tasks/bench_nvme_mediation.yaml`, the latter with the matrix in
-`cijoe/configs/bench-epyc-02.toml`.
+`cijoe/configs/bench-epyc-02.toml`. The NVMe benchmark ran on uPCIe's NVMe
+driver, which moved to xNVMe; uPCIe has it, its task and its matrix up to
+62b57da1.
 
 The cost of mediation was measured twice. `docs/design/bench/mediate_bench.c`
 runs clients, one server and, per client, a stand-in for the device, each
@@ -713,12 +715,14 @@ in use and NVMe queues per client.
 
 ## 6. Testing the layers below the domains
 
-uPCIe's tests prove DMA today by running uPCIe's NVMe driver: 29 files in
-`tests/` have `nvme` in their name, among them `test_dmamem_nvme_cq_iova.c`,
-`test_dmamem_dmabuf_registry_nvme.c` and `test_dmamem_nvme_vram.c`. When uPCIe's
-NVMe driver moves to xNVMe (step 13 of section 8), the tests that run the
-driver move with it. uPCIe's own tests may still use NVMe controllers as PCIe
-devices, but no test of uPCIe's layers runs an NVMe driver.
+uPCIe's NVMe driver and the tests of it moved to xNVMe (step 13 of section
+8). uPCIe's tests that need a device to do DMA, among them
+`test_dmamem_dmabuf_registry_nvme.c`, `test_dmamem_nvme_vram.c` and
+`test_upcie_server_nvme.c`, run `tests/nvme_min.h`, a minimal NVMe driver
+that is not installed: the admin queue, one I/O queue pair, Identify, Read
+and Write, with every buffer given as an IOVA. QEMU emulates an NVMe
+controller and every host has one, so these tests run in CI and on the lab
+hosts.
 
 Two kinds of device cover the layers. QEMU's `edu` device tests raw data
 transfer under `vfio-pci` and `uio_pci_generic`: the address space on each
@@ -749,7 +753,7 @@ dma-buf. Under the IOMMU, the IOVA window policy confines IOVAs below the
 through `vfio_device_set_irqs()` and waits on it. In the guest of the
 `verify-rocm` job, which has an emulated GPU, a test imports a dma-buf of
 VRAM and has the `edu` device copy into it, which tests peer-to-peer DMA
-without uPCIe's NVMe driver. On a host without an `edu` device, `upcie test`
+without an NVMe controller. On a host without an `edu` device, `upcie test`
 runs the tests that need no DMA engine, among them the register tests on the
 host's NVMe controllers, and reports the others as skipped.
 
@@ -781,7 +785,7 @@ echoes its payload, on memory from `dmamem_memfd`.
 With the layers of section 2, the server base and the `edu` device, uPCIe
 can teach how to write a user-space device driver, on a device every reader
 can create with QEMU. The tutorial is a page in `docs/src` and two programs
-in `example/`, beside `upcie_nvme_driver.c`. CI builds the programs and runs
+in `example/`. CI builds the programs and runs
 them in the guest with the `edu` device, so a change to uPCIe that breaks
 the tutorial fails CI.
 
@@ -859,14 +863,14 @@ different xNVMe releases work together until then.
 10. xNVMe: HOMI rebuilt on the base, and its client registers memory through
     `upcie_ipc_mem.h`. The registry is written, and the socket moves to
     `/run/upcie/`.
-11. xNVMe and uPCIe: HOMI stops serving `nvme_cplane.h`, and uPCIe removes
-    it and its tests.
+11. xNVMe: HOMI stops serving `nvme_cplane.h`, and xNVMe removes it and its
+    tests.
 12. urdma: the ionic driver on `vfio-pci`, in one process, on the
     association, address-space and DMA-memory parts of steps 7 and 8. A NIC
     server follows, on the base, in the storage arrangement.
-13. uPCIe's NVMe driver and the NVMe tests move to xNVMe.
-    uPCIe's CI then tests its layers on the `edu` device, on NVMe
-    controllers as PCIe devices, and on the emulated GPU and RDMA NIC.
+13. uPCIe's NVMe driver and the NVMe tests move to xNVMe. Done: xNVMe
+    carries the driver, private to its upcie backend, and uPCIe's tests
+    make a controller do DMA with `tests/nvme_min.h`.
 14. uPCIe: the rings, the region table and the credits of the mediated
     arrangement of section 1, with a domain under `tests/` that checks and
     translates entries of its own. Test: a client's request that names a

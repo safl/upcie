@@ -18,15 +18,6 @@ Include only what you need instead of the umbrella when you want tight control
 over which toolchain and UAPI headers are pulled in, for example
 `#include <upcie/pci.h>` together with `#include <upcie/mmio.h>`.
 
-The NVMe driver components are gated behind `_UPCIE_WITH_NVME`; define it before
-including the umbrella header to enable them:
-
-```c
-#define _UPCIE_WITH_NVME
-#include <upcie/upcie.h>
-```
-
-A complete, runnable reference driver is provided in
-`example/upcie_nvme_driver.c`. It discovers a controller, maps its registers,
-sets up queues, and issues commands, and it can drive the device over either
-the `vfio-pci` or the `uio_pci_generic` backend.
+uPCIe has no device drivers. xNVMe has the NVMe driver built on uPCIe, and
+`tests/nvme_min.h` is the minimal NVMe driver that uPCIe's tests use to make a
+controller do DMA.

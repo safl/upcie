@@ -32,7 +32,7 @@ maintainer.
 | 9 | The teardown order: `upcie_server_term()` closes a client's socket after the domain's release, while HOMI's clients fail their in-flight commands only when the socket goes | HOMI | `upcie_server_term()` shuts every client's socket down first |
 | 10 | 1024 regions per client, counting mappings, heap allocations and domain memory together | HOMI (not measured whether any workload exceeds it) | A server field for the limit |
 | 11 | The heap's descriptor is -1 for a heap without an IOMMU | HOMI | The hostmem heap keeps its memfd, so that ATTACH can pass it |
-| 12 | The name of the NVMe domain, and where its header lives | HOMI | Decided: "nvme", with `include/upcie/nvme/nvme_ipc_msg.h` in uPCIe beside the NVMe structures it embeds. It moves with the NVMe driver, under the same name, if the driver moves to xNVMe. Done: the header defines `NVME_IPC_OP_CTRLR_RESET`, a notice to every client of a controller whose reset succeeded, and `NVME_IPC_OP_QPAIR_FREE` hands back a queue pair lost to it |
+| 12 | The name of the NVMe domain, and where its header lives | HOMI | Decided: "nvme", with `nvme_ipc_msg.h` beside the NVMe structures it embeds. It moved to xNVMe with the NVMe driver, under the same name. Done: the header defines `NVME_IPC_OP_CTRLR_RESET`, a notice to every client of a controller whose reset succeeded, and `NVME_IPC_OP_QPAIR_FREE` hands back a queue pair lost to it |
 | 13 | A process that drives its devices itself, without a server, as xNVMe does without HOMI, has a code path of its own | xNVMe | Decided: the process serves itself. `upcie_server_connect_local()` connects a client in the server's own process over a socket pair, whose requests step the server while they wait, so the served and the unserved case are one code path |
 
 Items 2 to 13 are done on `wip`, and item 1 is decided against.
@@ -72,8 +72,8 @@ order of xNVMe pull requests:
    container, and dma-bufs are mapped per controller in `ops.dma_map` by
    `dev_index`. New cijoe tests speak upcie_ipc from Python, as `test_homi.py` does for
    `nvme_cplane` today.
-4. The NVMe domain in the server, from `include/upcie/nvme/nvme_server.h`
-   in uPCIe until the NVMe driver moves to xNVMe: the controller's base, admin commands,
+4. The NVMe domain in the server, from `nvme_server.h`, which xNVMe now
+   carries with the rest of the NVMe driver: the controller's base, admin commands,
    queue pairs in the heap and in client memory, release with the stop
    callback, the status blob, and dma-bufs through `iommu_map_pa`. The
    domain has one message path and two ways to complete it. Without
@@ -156,13 +156,13 @@ order of xNVMe pull requests:
    unchanged. It can land before step 5.
 8. One release later, the removal of the `nvme_cplane` listener, the
    fallback and the raw `nvme_cplane` tests. Since step 5 serves the process
-   itself, nothing in xNVMe uses `nvme_cplane_iommu_*` any more, and
-   `nvme_cplane.h` can leave uPCIe after this step.
+   itself, nothing in xNVMe uses `nvme_cplane_iommu_*` any more, and xNVMe
+   removes `nvme_cplane.h` after this step.
 
-Nothing in `include/upcie/nvme/` moves into xNVMe for the migration. The
-NVMe domain, `nvme_server.h`, serves controllers the application opened and
-handed to it, which is what HOMI does today. It moves to xNVMe with the NVMe
-driver, later.
+xNVMe copied `include/upcie/nvme/` unchanged into its upcie backend, private
+and not installed, before step 5, and uPCIe removed it. The NVMe domain,
+`nvme_server.h`, serves controllers the application opened and handed to it,
+which is what HOMI does today.
 
 ## 3. oXIO
 

@@ -2,9 +2,9 @@
 Build the benchmarks of docs/design/bench on the target
 ========================================================
 
-Copies include/, example/ and docs/design/bench/ from the checkout that
+Copies include/ and docs/design/bench/ from the checkout that
 upcie.repository.path names, as they are checked out, to upcie.bench.workdir on
-the target, and builds mediate_nvme, mediate_bench and ipc_bench there with gcc.
+the target, and builds mediate_bench and ipc_bench there with gcc.
 artifacts/build.txt records the commit, how many tracked files differ from it,
 and the compiler.
 
@@ -16,8 +16,8 @@ import logging as log
 import tempfile
 from pathlib import Path
 
-SOURCES = ["include", "example", "docs/design/bench"]
-CFLAGS = "-O2 -Wall -Wextra -Werror -Wno-format-overflow -Iinclude"
+SOURCES = ["include", "docs/design/bench"]
+CFLAGS = "-O2 -Wall -Wextra -Werror -Iinclude"
 
 
 def main(args, cijoe):
@@ -52,7 +52,6 @@ def main(args, cijoe):
 
     commands = [
         "tar xzf upcie-bench-src.tgz && rm upcie-bench-src.tgz",
-        f"gcc {CFLAGS} -o mediate_nvme docs/design/bench/mediate_nvme.c -lpthread",
         f"gcc {CFLAGS} -o mediate_bench docs/design/bench/mediate_bench.c",
         f"gcc {CFLAGS} -o ipc_bench docs/design/bench/ipc_bench.c",
     ]
