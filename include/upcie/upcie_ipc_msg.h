@@ -592,9 +592,24 @@ struct upcie_ipc_map_report {
 	uint32_t kind;
 	/** Command: 0 when made, 1 for the server to unmap and forget it */
 	uint32_t removed;
+	/**
+	 * Command: UPCIE_IPC_DMA_MAP_FLAG_READ and _WRITE, the access the region
+	 * allows; 0 for both
+	 */
+	uint32_t flags;
+	/**
+	 * Command: the physical addresses after the structure, one per page of
+	 * page_nbytes, for memory in an address space without an IOMMU; 0 for a
+	 * mapping at iova
+	 */
+	uint32_t npages;
+	/** Command: with npages, the bytes each address covers, a power of two */
+	uint64_t page_nbytes;
+	/** Reply: the mapping's region handle; 0 for a removal */
+	uint64_t region;
 };
 
-UPCIE_STATIC_ASSERT(sizeof(struct upcie_ipc_map_report) == 72, "upcie_ipc_map_report")
+UPCIE_STATIC_ASSERT(sizeof(struct upcie_ipc_map_report) == 96, "upcie_ipc_map_report")
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_map_report, hdr) == 0, "upcie_ipc_map_report.hdr")
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_map_report, iova) == 32, "upcie_ipc_map_report.iova")
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_map_report, nbytes) == 40, "upcie_ipc_map_report.nbytes")
@@ -602,6 +617,10 @@ UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_map_report, st_dev) == 48, "upcie_
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_map_report, st_ino) == 56, "upcie_ipc_map_report.st_ino")
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_map_report, kind) == 64, "upcie_ipc_map_report.kind")
 UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_map_report, removed) == 68, "upcie_ipc_map_report.removed")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_map_report, flags) == 72, "upcie_ipc_map_report.flags")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_map_report, npages) == 76, "upcie_ipc_map_report.npages")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_map_report, page_nbytes) == 80, "upcie_ipc_map_report.page_nbytes")
+UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_map_report, region) == 88, "upcie_ipc_map_report.region")
 
 /** The server holds more mappings than listed */
 #define UPCIE_IPC_STATUS_FLAG_MAPS_CUT 0x1U
@@ -1057,10 +1076,11 @@ upcie_ipc_op_reply_nbytes(uint32_t op)
 		return sizeof(struct upcie_ipc_channel_info);
 	case UPCIE_IPC_OP_DEVICE_REGION_EXPORT:
 		return sizeof(struct upcie_ipc_region_export);
+	case UPCIE_IPC_OP_MAP_REPORT:
+		return sizeof(struct upcie_ipc_map_report);
 	case UPCIE_IPC_OP_DEVICE_RESET:
 	case UPCIE_IPC_OP_DMA_UNMAP:
 	case UPCIE_IPC_OP_HEAP_FREE:
-	case UPCIE_IPC_OP_MAP_REPORT:
 	case UPCIE_IPC_OP_STATUS:
 	case UPCIE_IPC_OP_DOMAIN:
 	case UPCIE_IPC_OP_CHANNEL_DESTROY:

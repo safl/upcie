@@ -662,31 +662,64 @@ test_term_undoes_what_is_left(void)
 	return rc;
 }
 
+/**
+ * Without an IOMMU and without fd, memory is reported by its physical
+ * addresses. A page that was never touched, or only read and so mapped to the
+ * shared zero page, is faulted in for writing first and reported by its own
+ * frame. Every page is refused when the kernel hides the addresses from this
+ * process, which lacks CAP_SYS_ADMIN. With the addresses, the memory
+ * translates to them and has a region handle. The server maps nothing either
+ * way
+ */
 static int
-test_memory_without_fd_needs_the_aspace(void)
+test_memory_without_fd_is_reported_by_its_addresses(void)
 {
 	const uint32_t rw = UPCIE_IPC_DMA_MAP_FLAG_READ | UPCIE_IPC_DMA_MAP_FLAG_WRITE;
+	const size_t nbytes = 2 * PAGE_NBYTES;
+	struct upcie_ipc_ring_buf rb;
 	struct upcie_ipc_conn conn;
 	struct upcie_ipc_mem mem;
+	uint64_t phys[2] = {0}, zero = 0;
 	uint8_t *buf;
-	int err, rc = 0;
+	int err, rc = -1;
 
 	if (mem_open(&conn, &mem)) {
 		return -1;
 	}
-	buf = mmap(NULL, PAGE_NBYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	buf = mmap(NULL, nbytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	if (buf == MAP_FAILED) {
 		mem_close(&conn, &mem);
 		return -1;
 	}
 
-	err = upcie_ipc_mem_register(&mem, buf, PAGE_NBYTES, -1, 0, rw);
-	if ((err != -EOPNOTSUPP) || !counts_moved(&conn, 0, 0) || registered(&mem, buf)) {
-		printf("# FAILED: memory without fd gave err(%d)\n", err);
-		rc = -1;
+	// The first page is only read, so it maps the shared zero page; the second is untouched
+	if (*(volatile uint8_t *)buf || hostmem_pagemap_virt_to_phys(buf, &zero)) {
+		printf("# FAILED: hostmem_pagemap_virt_to_phys() of the zero page\n");
+		goto out;
 	}
-
-	munmap(buf, PAGE_NBYTES);
+	err = upcie_ipc_mem_register(&mem, buf, nbytes, -1, 0, rw);
+	if (!zero) {
+		if ((err != -EPERM) || registered(&mem, buf)) {
+			printf("# FAILED: hidden physical addresses gave err(%d)\n", err);
+			goto out;
+		}
+		printf("# the kernel hides physical addresses; only the refusal is checked\n");
+	} else if (err || hostmem_pagemap_virt_to_phys(buf, &phys[0]) ||
+		   hostmem_pagemap_virt_to_phys(buf + PAGE_NBYTES, &phys[1]) ||
+		   !registered(&mem, buf) || (phys[0] == zero) || (phys[1] == zero) ||
+		   (dmamem_va_to_iova(&mem.dmem, buf + 5) != phys[0] + 5) ||
+		   (dmamem_va_to_iova(&mem.dmem, buf + PAGE_NBYTES + 5) != phys[1] + 5) ||
+		   upcie_ipc_mem_region(&mem, buf, 16, &rb) || !rb.region ||
+		   upcie_ipc_mem_unregister(&mem, buf)) {
+		printf("# FAILED: memory reported by its addresses; err(%d)\n", err);
+		goto out;
+	}
+	if (!counts_moved(&conn, 0, 0)) {
+		goto out;
+	}
+	rc = 0;
+out:
+	munmap(buf, nbytes);
 	mem_close(&conn, &mem);
 	return rc;
 }
@@ -1054,7 +1087,8 @@ main(void)
 		{"refused_map_leaves_nothing", test_refused_map_leaves_nothing},
 		{"partial_overlap_is_refused", test_partial_overlap_is_refused},
 		{"term_undoes_what_is_left", test_term_undoes_what_is_left},
-		{"memory_without_fd_needs_the_aspace", test_memory_without_fd_needs_the_aspace},
+		{"memory_without_fd_is_reported_by_its_addresses",
+		 test_memory_without_fd_is_reported_by_its_addresses},
 		{"heap_is_mapped_at_the_servers_address",
 		 test_heap_is_mapped_at_the_servers_address},
 		{"heap_stays_when_the_address_is_taken",

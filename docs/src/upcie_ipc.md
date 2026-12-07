@@ -770,7 +770,9 @@ A server does not see a mapping a client makes through a passed address
 space, so the client reports it. A client that maps memory through a passed
 address space MUST report the mapping, since the server keeps other mappings
 off only the ranges it knows of. The server lists a reported mapping
-as the client's and gives it no region handle. A client MUST NOT unmap a
+as the client's and answers with its region handle, which requests and the
+domain name as they name a `UPCIE_IPC_OP_DMA_MAP` mapping's, as for a queue
+the domain places in the memory. A client MUST NOT unmap a
 mapping it reported; it reports the removal instead, and the server unmaps
 the mapping and forgets it. When the client goes, the server unmaps what the
 client reported and did not remove, since the client cannot any more. A
@@ -782,6 +784,24 @@ names a device whose attachment is in the address space whose descriptor the
 server passed. A `removed` other than zero reports a removal, which names the
 mapping by the `kind`, `iova` and `nbytes` it was reported with. Neither the
 command nor the reply carries a descriptor.
+
+In an address space of `UPCIE_IPC_ASPACE_KIND_NONE` a client reports memory of
+its own by its physical addresses: `npages` addresses follow the structure,
+each the start of `page_nbytes` of physical memory, in the order of the range,
+and `iova` is not read. The client keeps the memory pinned, as hugetlb memory
+is, for as long as the report stands, and reads the addresses as
+`/proc/self/pagemap` gives them. The server lists the mapping at the first
+address and does not unmap anything at a removal or at the client's release,
+since nothing was mapped. It trusts the addresses only as far as it trusts
+the client: without an IOMMU a delegated client reaches any memory through
+the device anyway. A removal names the mapping by `kind`, the first address as
+`iova`, and `nbytes`.
+
+A request or the domain that holds a reported mapping's region keeps it, as
+for a `UPCIE_IPC_OP_DMA_MAP` mapping, and the server answers a removal of it
+with `EBUSY` until the region is let go. A delegated client could still unmap
+the range through the passed descriptor; the hold keeps only a client that
+follows the protocol from pulling memory from under its own queues.
 
 ```{literalinclude} ../../include/upcie/upcie_ipc_msg.h
 :language: c
@@ -797,12 +817,20 @@ command nor the reply carries a descriptor.
 
 Its own statuses:
 
-* `EOPNOTSUPP`: the client is in `UPCIE_IPC_ARRANGEMENT_MEDIATED`, or the
-  server passes no descriptor of the device's address space, so a client maps
-  nothing in it itself.
-* `EINVAL`: it reports zero bytes, a range that wraps around, or a kind other
-  than `UPCIE_IPC_MAP_KIND_HOST` and `UPCIE_IPC_MAP_KIND_DMABUF`.
+* `EOPNOTSUPP`: the client is in `UPCIE_IPC_ARRANGEMENT_MEDIATED`; or, without
+  `npages`, the server passes no descriptor of the device's address space, so
+  a client maps nothing in it itself; or, with `npages`, the device's address
+  space is not of `UPCIE_IPC_ASPACE_KIND_NONE`.
+* `EINVAL`: it reports zero bytes, a range that wraps around, a kind other
+  than `UPCIE_IPC_MAP_KIND_HOST` and `UPCIE_IPC_MAP_KIND_DMABUF`, or flags other
+  than `UPCIE_IPC_DMA_MAP_FLAG_READ` and `_WRITE`; or, with `npages`, a kind
+  other than `UPCIE_IPC_MAP_KIND_HOST`, a `page_nbytes` that is not a power of
+  two of at least 4096, a count of addresses that does not cover `nbytes`, a
+  command too short to hold them, or an address that is zero or not aligned to
+  `page_nbytes`.
 * `ENOENT`: a removal names a mapping the client did not report.
+* `EBUSY`: a removal names a mapping whose region a request or the domain
+  holds.
 * `EEXIST`: the range overlaps a mapping or the heap.
 * `EBUSY`: a removal names a mapping whose range overlaps a mapping made after
   the report.

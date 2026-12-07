@@ -363,6 +363,10 @@ struct upcie_server_map {
 	/** A heap allocation in a heap without an IOMMU: the heap's dmamem, whose table the
 	 * server holds in memory no client maps */
 	struct dmamem *lut;
+	/** A report by physical addresses: one per page, in memory no client maps; NULL otherwise
+	 */
+	uint64_t *pages;
+	uint32_t page_shift; ///< With pages: log2 of the bytes each address covers
 };
 
 /**
@@ -1162,6 +1166,17 @@ upcie_server_map_add(struct upcie_server_conn *conn, uint8_t kind, uint64_t iova
 }
 
 /**
+ * Forget a mapping's slot, and the physical addresses a report gave
+ */
+static inline void
+upcie_server_map_clear(struct upcie_server_map *map)
+{
+	free(map->pages);
+	map->pages = NULL;
+	map->used = 0;
+}
+
+/**
  * Whether a range of an address space overlaps a mapping the server knows of
  * there: its heap, and the mappings, allocations and domain memory of every
  * client
@@ -1182,7 +1197,8 @@ upcie_server_map_overlaps(const struct upcie_server *srv, uint8_t aspace, uint64
 		for (uint32_t i = 0; maps && (i < srv->conns[c].nmaps); ++i) {
 			const struct upcie_server_map *map = &maps[i];
 
-			if (map->used && (map->status.aspace == aspace) &&
+			// A report by physical addresses holds no range of an IOVA
+			if (map->used && !map->pages && (map->status.aspace == aspace) &&
 			    (iova < map->status.iova + map->status.nbytes) &&
 			    (map->status.iova < iova + nbytes)) {
 				return 1;
@@ -1227,7 +1243,8 @@ upcie_server_region_set(struct upcie_server_conn *conn, struct upcie_server_map 
  *             mapping is contiguous there; when (*held)->desc_offset is not
  *             UPCIE_IPC_DMA_MAP_NO_DESC, the domain translates the range
  *             itself. A heap allocation in a heap without an IOMMU is
- *             translated from the server's own table of the heap's addresses
+ *             translated from the server's own table of the heap's addresses,
+ *             and a report by physical addresses from the addresses it gave
  * @param held Set to the region held, for upcie_server_region_put(); for a
  *             mapping, (*held)->dev_index names the device it was made for,
  *             which a domain whose devices do not share the address space
@@ -1237,8 +1254,9 @@ upcie_server_region_set(struct upcie_server_conn *conn, struct upcie_server_map 
  *         current mapping of the client, -EFAULT when the range is empty,
  *         lies outside the mapping or wraps around, -EACCES when the mapping
  *         does not allow the access, -EOPNOTSUPP when the range lies in a
- *         heap without an IOMMU and the device does not reach it at one
- *         address; on error nothing is held
+ *         heap without an IOMMU, or in a report by physical addresses, and
+ *         the device does not reach it at one address; on error nothing is
+ *         held
  */
 static inline int
 upcie_server_region_get(struct upcie_server_conn *conn, const struct upcie_ipc_ring_buf *buf,
@@ -1272,6 +1290,18 @@ upcie_server_region_get(struct upcie_server_conn *conn, const struct upcie_ipc_r
 		return -EACCES;
 	}
 	*iova = map->status.iova + buf->offset;
+	if (map->pages) {
+		const uint64_t page_mask = (1ULL << map->page_shift) - 1;
+		const uint64_t first = buf->offset, last = first + buf->nbytes - 1;
+
+		*iova = map->pages[first >> map->page_shift] + (first & page_mask);
+		for (uint64_t at = (first | page_mask) + 1; at <= last; at += page_mask + 1) {
+			if (map->pages[at >> map->page_shift] != *iova + (at - first)) {
+				__atomic_fetch_sub(&map->region_state, 1, __ATOMIC_RELEASE);
+				return -EOPNOTSUPP;
+			}
+		}
+	}
 	if (map->lut) {
 		uint64_t first = map->heap_offset + buf->offset, last = first + buf->nbytes - 1;
 		uint64_t base = (uintptr_t)map->lut->base_va,
@@ -1914,6 +1944,10 @@ upcie_server_release_finish(struct upcie_server *srv, struct upcie_server_conn *
 			// more; unless its range was unmapped and given to another
 			// mapping, which the unmap would remove with it
 			map->used = 0;
+			// A report by physical addresses mapped nothing
+			if (map->pages) {
+				break;
+			}
 			if (map->reported &&
 			    upcie_server_map_overlaps(srv, map->status.aspace, map->status.iova,
 						      map->status.nbytes)) {
@@ -1932,7 +1966,7 @@ upcie_server_release_finish(struct upcie_server *srv, struct upcie_server_conn *
 		default:
 			break;
 		}
-		map->used = 0;
+		upcie_server_map_clear(map);
 	}
 	if (!held) {
 		free(conn->maps);
@@ -3111,60 +3145,109 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 
 	case UPCIE_IPC_OP_MAP_REPORT: {
 		struct upcie_ipc_map_report *rep = (void *)msg;
+		const uint32_t access = UPCIE_IPC_DMA_MAP_FLAG_READ | UPCIE_IPC_DMA_MAP_FLAG_WRITE;
+		const uint8_t aspace = conn->aspaces[rep->hdr.dev_index];
+		const uint64_t *pages = (const uint64_t *)(rep + 1);
 		struct upcie_server_map *map;
+		int page_shift = 0, unsupported;
 
-		// The client maps through the descriptor of aspaces[0], which only
-		// clients of its devices get
-		if ((srv->aspace_fd < 0) || conn->mediated || conn->aspaces[rep->hdr.dev_index]) {
+		// Without an IOMMU the client reports physical addresses; with one it
+		// maps through the descriptor of aspaces[0], which only clients of its
+		// devices get
+		if (srv->aspaces[aspace].kind == UPCIE_IPC_ASPACE_KIND_NONE) {
+			unsupported = !rep->npages && !rep->removed;
+		} else {
+			unsupported = rep->npages || (srv->aspace_fd < 0) || aspace;
+		}
+		if (conn->mediated || unsupported) {
 			return -EOPNOTSUPP;
 		}
 		if (!rep->nbytes || (rep->nbytes > UINT64_MAX - rep->iova) ||
+		    (rep->flags & ~access) ||
 		    ((rep->kind != UPCIE_IPC_MAP_KIND_HOST) &&
 		     (rep->kind != UPCIE_IPC_MAP_KIND_DMABUF))) {
 			return -EINVAL;
 		}
 		if (rep->removed) {
 			for (uint32_t i = 0; i < conn->nmaps; ++i) {
-				map = &conn->maps[i];
-				if (map->used && (map->status.kind == rep->kind) &&
-				    (map->status.iova == rep->iova) &&
-				    (map->status.nbytes == rep->nbytes) && map->reported) {
-					int overlaps, err;
+				int overlaps = 0, err;
 
-					// The client unmapped it itself, against the rules, and
-					// the range went to another mapping
+				map = &conn->maps[i];
+				if (!map->used || (map->status.kind != rep->kind) ||
+				    (map->status.iova != rep->iova) ||
+				    (map->status.nbytes != rep->nbytes) || !map->reported) {
+					continue;
+				}
+				if (upcie_server_region_retire(map)) {
+					return -EBUSY;
+				}
+				if (!map->pages) {
+					// The client unmapped it itself, against the rules,
+					// and the range went to another mapping
 					map->used = 0;
 					overlaps = upcie_server_map_overlaps(srv, 0, rep->iova,
 									     rep->nbytes);
 					map->used = 1;
-					if (overlaps) {
-						return -EBUSY;
-					}
-					err = srv->ops.dma_unmap
-							  ? srv->ops.dma_unmap(srv->ops.arg, map)
-							  : 0;
-					if (err) {
-						return err;
-					}
-					map->used = 0;
-					return sizeof(*msg);
 				}
+				err = overlaps ? -EBUSY : 0;
+				if (!err && !map->pages && srv->ops.dma_unmap) {
+					err = srv->ops.dma_unmap(srv->ops.arg, map);
+				}
+				if (err) {
+					__atomic_fetch_or(&map->region_state,
+							  UPCIE_SERVER_REGION_VALID,
+							  __ATOMIC_RELEASE);
+					return err;
+				}
+				upcie_server_map_clear(map);
+				rep->region = 0;
+				return sizeof(*rep);
 			}
 			return -ENOENT;
 		}
-		// The release unmaps it, which must not reach another mapping
-		if (upcie_server_map_overlaps(srv, 0, rep->iova, rep->nbytes)) {
+		if (rep->npages) {
+			const uint64_t page_nbytes = rep->page_nbytes;
+
+			if ((rep->kind != UPCIE_IPC_MAP_KIND_HOST) || (page_nbytes < 4096) ||
+			    (page_nbytes & (page_nbytes - 1)) ||
+			    (rep->npages != (rep->nbytes + page_nbytes - 1) / page_nbytes) ||
+			    (rep->hdr.nbytes <
+			     sizeof(*rep) + (uint64_t)rep->npages * sizeof(*pages))) {
+				return -EINVAL;
+			}
+			for (uint32_t i = 0; i < rep->npages; ++i) {
+				if (!pages[i] || (pages[i] & (page_nbytes - 1))) {
+					return -EINVAL;
+				}
+			}
+			while ((1ULL << page_shift) < page_nbytes) {
+				page_shift += 1;
+			}
+		} else if (upcie_server_map_overlaps(srv, 0, rep->iova, rep->nbytes)) {
+			// The release unmaps it, which must not reach another mapping
 			return -EEXIST;
 		}
-		map = upcie_server_map_add(conn, (uint8_t)rep->kind, rep->iova, rep->nbytes);
+		map = upcie_server_map_add(conn, (uint8_t)rep->kind,
+					   rep->npages ? pages[0] : rep->iova, rep->nbytes);
 		if (!map) {
 			return -ENOSPC;
 		}
+		if (rep->npages) {
+			map->pages = malloc(rep->npages * sizeof(*pages));
+			if (!map->pages) {
+				map->used = 0;
+				return -ENOMEM;
+			}
+			memcpy(map->pages, pages, rep->npages * sizeof(*pages));
+			map->page_shift = (uint32_t)page_shift;
+		}
 		map->dev_index = rep->hdr.dev_index;
+		map->status.aspace = aspace;
 		map->status.st_dev = rep->st_dev;
 		map->status.st_ino = rep->st_ino;
 		map->reported = 1;
-		return sizeof(*msg);
+		rep->region = upcie_server_region_set(conn, map, rep->flags ? rep->flags : access);
+		return sizeof(*rep);
 	}
 
 	case UPCIE_IPC_OP_STATUS:
