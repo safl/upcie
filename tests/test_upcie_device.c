@@ -72,6 +72,19 @@ test_a_closed_handle(void)
 		printf("# FAILED: open of a malformed BDF; err(%d)\n", err);
 		return -1;
 	}
+	{
+		char path[300];
+
+		memset(path, 'x', sizeof(path) - 1);
+		path[0] = '/';
+		path[sizeof(path) - 1] = '\0';
+		err = upcie_device_open_vfio_cdev(&dev, path, NULL);
+		if ((err != -ENAMETOOLONG) || dev.backend || (dev.cdev.fd != -1)) {
+			printf("# FAILED: open of a cdev path longer than 255 bytes; err(%d)\n",
+			       err);
+			return -1;
+		}
+	}
 
 	return 0;
 }
