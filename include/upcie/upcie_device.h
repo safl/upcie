@@ -201,7 +201,8 @@ upcie_device_vfio_cdev_bdf(const char *path, char *bdf, size_t nbytes)
  * @param bdf The function's address, or the path of its device cdev, as
  *            /dev/vfio/devices/vfio3
  *
- * @return 0 on success, negative errno on error, with the handle closed
+ * @return 0 on success, negative errno on error, with the handle closed;
+ *         -ENAMETOOLONG for a path of 256 bytes or more
  */
 static inline int
 upcie_device_open_vfio_cdev(struct upcie_device *dev, const char *bdf, struct iommufd *iommufd)
@@ -211,9 +212,12 @@ upcie_device_open_vfio_cdev(struct upcie_device *dev, const char *bdf, struct io
 
 	upcie_device_init(dev);
 	if (bdf[0] == '/') {
-		snprintf(path, sizeof(path), "%s", bdf);
-		err = upcie_device_vfio_cdev_bdf(path, addr, sizeof(addr));
-		bdf = addr;
+		if (snprintf(path, sizeof(path), "%s", bdf) >= (int)sizeof(path)) {
+			err = -ENAMETOOLONG;
+		} else {
+			err = upcie_device_vfio_cdev_bdf(path, addr, sizeof(addr));
+			bdf = addr;
+		}
 	}
 	if (!err) {
 		err = upcie_device_func_open(dev, bdf);
