@@ -20,7 +20,10 @@
  * space maps the memory of its open at iova_base, where the controller writes
  * its Identify Controller data too. For iommufd, a controller
  * memory buffer in BAR 2 is exported as a dma-buf and mapped with
- * upcie_aspace_dmabuf_map(). The dmamem of a hugepage holds the hugepage's file
+ * upcie_aspace_dmabuf_map(). Through vfio-pci, the request interrupt signals an
+ * eventfd of upcie_device_irq_eventfd() until upcie_device_irq_disable(); the
+ * signal itself, which an unbind sends while the device is open, is not
+ * exercised. The dmamem of a hugepage holds the hugepage's file
  * descriptor: the memory of a type1 or none address space, and a hugepage that
  * dmamem_from_hostmem_iommufd() wraps.
  *
@@ -297,6 +300,29 @@ check_cmb_dmabuf_map(struct upcie_aspace *aspace, struct upcie_device *dev)
 }
 
 static int
+check_req_irq_eventfd(struct upcie_device *dev)
+{
+	int efd, err;
+
+	efd = upcie_device_irq_eventfd(dev, VFIO_PCI_REQ_IRQ_INDEX);
+	if (efd < 0) {
+		fprintf(stderr, "FAIL: upcie_device_irq_eventfd(REQ) err(%d)\n", efd);
+		return efd;
+	}
+	err = upcie_device_irq_disable(dev, VFIO_PCI_REQ_IRQ_INDEX);
+	if (err) {
+		fprintf(stderr, "FAIL: upcie_device_irq_disable(REQ) err(%d)\n", err);
+	} else if (!(fcntl(efd, F_GETFD) & FD_CLOEXEC)) {
+		fprintf(stderr,
+			"FAIL: the eventfd of the REQ interrupt is open without FD_CLOEXEC\n");
+		err = -EINVAL;
+	}
+	close(efd);
+
+	return err;
+}
+
+static int
 check_hostmem_iommufd(struct upcie_aspace *aspace, struct hostmem_config *config)
 {
 	struct hostmem_hugepage hp;
@@ -405,6 +431,12 @@ run(struct upcie_aspace *aspace, struct upcie_device *dev, struct hostmem_config
 	err = check_info_and_reset(dev);
 	if (err) {
 		return err;
+	}
+	if (aspace->kind != UPCIE_ASPACE_KIND_NONE) {
+		err = check_req_irq_eventfd(dev);
+		if (err) {
+			return err;
+		}
 	}
 
 	err = dmamem_heap_init(&heap, &aspace->mem.dmem, 4096);
