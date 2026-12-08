@@ -1,4 +1,5 @@
 build
+build-hwfree
 .cache
 docs/xml
 __pycache__
