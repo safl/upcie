@@ -98,10 +98,15 @@ if not get_option('skip-install')
     description: 'User-space PCIe device interaction, header-only',
     url: 'https://github.com/safl/upcie',
     libraries: threads_dep,
+    variables: [
+      'libexecdir=${prefix}' / get_option('libexecdir') / 'upcie',
+      'extensiondir=${prefix}' / get_option('datadir') / 'upcie' / 'extensions',
+    ],
   )
 endif
 
 # A project taking uPCIe through a wrap gets the dependency, not the tests
 if not meson.is_subproject()
   subdir('tests')
+  subdir('tools')
 endif
