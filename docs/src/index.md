@@ -51,6 +51,7 @@ build-and-test
 
 libraries
 cplane
+upcie_ipc
 api
 rust
 ```
