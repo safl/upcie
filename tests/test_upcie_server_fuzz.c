@@ -373,9 +373,9 @@ serve(void)
 	}
 
 	while (!g_quit) {
-		struct pollfd pfds[UPCIE_SERVER_CONNS_MAX + 1 + SRV_CHANS_MAX];
+		struct pollfd pfds[UPCIE_SERVER_POLLFDS_MAX + SRV_CHANS_MAX];
 		struct srv_chan *polled[SRV_CHANS_MAX];
-		int n = upcie_server_pollfds(srv, pfds, UPCIE_SERVER_CONNS_MAX + 1), nsrv = n;
+		int n = upcie_server_pollfds(srv, pfds, UPCIE_SERVER_POLLFDS_MAX), nsrv = n;
 
 		alarm(ALARM_S);
 		for (int i = 0; i < SRV_CHANS_MAX; ++i) {

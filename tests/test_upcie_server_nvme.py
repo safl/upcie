@@ -4,7 +4,7 @@ from conftest import iommu_available, uio_devices
 SOCKET = "/tmp/upcie_server_test.sock"
 
 
-def server_session(cijoe, bdf, server_mode=""):
+def server_session(cijoe, bdf, server_mode="", client=f"client {SOCKET}"):
     """
     Run the server and the client against each other in two processes.
 
@@ -21,7 +21,7 @@ def server_session(cijoe, bdf, server_mode=""):
         f" setsid test_upcie_server_nvme server {bdf} {SOCKET}{mode}"
         " > /tmp/upcie_server_test.out 2>&1 < /dev/null & spid=$!;"
         f" for i in $(seq 1 100); do [ -S {SOCKET} ] && break; sleep 0.1; done;"
-        f" test_upcie_server_nvme client {SOCKET}; rc=$?;"
+        f" test_upcie_server_nvme {client}; rc=$?;"
         " for i in $(seq 1 100); do kill -0 $spid 2>/dev/null || break; sleep 0.1; done;"
         " if kill -0 $spid 2>/dev/null; then kill $spid; rc=1; fi;"
         " wait $spid; src=$?; [ $rc -eq 0 ] && rc=$src;"
@@ -98,4 +98,26 @@ def test_server_base_heap_at_an_iova_base(cijoe, bdf, server_mode):
     assert not err
 
     err, _ = server_session(cijoe, bdf, server_mode=server_mode)
+    assert not err
+
+
+@pytest.mark.skipif(
+    not iommu_available(), reason="guest exposes no IOMMU groups; vfio-pci unavailable"
+)
+@pytest.mark.parametrize("server_mode", ["vfio-domain", "type1-domain"])
+@pytest.mark.parametrize("bdf", uio_devices())
+def test_server_base_unplug(cijoe, bdf, server_mode):
+    """An unbind of the device completes while a client is attached.
+
+    vfio-pci's request interrupt has the domain's dev_request remove and close
+    the device; the client is told, and detaches.
+    """
+
+    err, _ = cijoe.run("devbind --bind vfio-pci")
+    assert not err
+
+    err, _ = server_session(
+        cijoe, bdf, server_mode=server_mode, client=f"client-unplug {SOCKET} {bdf}"
+    )
+    cijoe.run("devbind --bind vfio-pci")
     assert not err
