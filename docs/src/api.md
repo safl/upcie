@@ -67,6 +67,13 @@ Doxygen and Breathe. For a narrative overview of what each header is for, see
 ```{doxygenfile} upcie/dmabuf.h
 ```
 
+## Devices
+
+### upcie_device.h
+
+```{doxygenfile} upcie/upcie_device.h
+```
+
 ## NVMe
 
 ### nvme_controller.h
