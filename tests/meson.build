@@ -15,6 +15,9 @@ test_sources = files(
   'test_hostmem_nvme_readwrite.c',
   'test_hostmem_nvme_read_offset.c',
   'test_dmamem_memfd.c',
+  'test_dmamem_memfd_pages.c',
+  'test_dmamem_memfd_unmapped.c',
+  'test_dmamem_udmabuf.c',
   'test_dmamem_nvme_identify.c',
   'test_dmamem_nvme_cq_iova.c',
   'test_dmamem_nvme_qdepth.c',
@@ -64,6 +67,8 @@ hwfree_tests = [
   'test_vfio_open',
   'test_debug_errno',
   'test_dmamem_heap_enomem',
+  'test_dmamem_memfd_unmapped',
+  'test_dmamem_udmabuf',
   'test_pci_bar_resize_args',
 ]
 
@@ -130,6 +135,7 @@ test(
 # Consumers that include the headers one by one, with the include list of a v0.13.1 consumer
 foreach name : [
   'test_include_dmamem_heap',
+  'test_include_dmamem_memfd',
   'test_include_hostmem_hugepage_vaheap',
 ]
   test(

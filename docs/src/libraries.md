@@ -112,6 +112,12 @@ The descriptions below follow the bottom-up layering.
 : A suballocating heap over a dmamem, and the constructors for the flavours:
   hugepages, CUDA and HIP allocations, a memfd, and an existing dma-buf.
 
+`dmamem_udmabuf.h`
+: Exports a range of a memfd dmamem as a dma-buf through `/dev/udmabuf`.
+  Without an iommufd, `dmamem_from_memfd()` maps the memfd in no IOAS, for a
+  device emulated in software that accesses the memory through such a
+  dma-buf.
+
 `dmamem_iommu_map_pa.h`
 : **Experimental.** Decorates a `dmamem_registry` backend so its allocations are
   addressable with an enforcing IOMMU: the inner backend enumerates physical
