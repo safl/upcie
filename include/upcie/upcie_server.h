@@ -1641,7 +1641,8 @@ upcie_server_dev_event(struct upcie_server *srv, uint32_t dev_index, uint32_t ev
  * time, from any thread and from inside a callback
  *
  * An index is free when no device was added at it, or when its device was
- * removed and no client is attached to it any more. The status, the device
+ * removed and no client is attached to it or holds a mapping made for it any
+ * more. The status, the device
  * information and the properties are filled from the device, and the base
  * answers UPCIE_IPC_OP_DEVICE_GET_REGION_INFO and UPCIE_IPC_OP_DEVICE_RESET
  * from it where the domain does not, and clears Bus Master Enable through it.
@@ -1719,8 +1720,9 @@ out:
  * names it with ENODEV, but UPCIE_IPC_OP_DETACH and
  * UPCIE_IPC_OP_CHANNEL_DESTROY, and sends every connected client
  * UPCIE_IPC_OP_DEVICE_EVENT with UPCIE_IPC_DEVICE_EVENT_REMOVED. The index
- * stays the removed device's until no client is attached to it; only then may
- * upcie_server_dev_add() give it to another device. The device is the
+ * stays the removed device's until no client is attached to it or holds a
+ * mapping made for it; only then may upcie_server_dev_add() give it to another
+ * device. The device is the
  * caller's to close once this returns.
  *
  * @return 0 on success, -ENODEV for an index with no device, or a negative
