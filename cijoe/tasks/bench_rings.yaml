@@ -1,0 +1,33 @@
+---
+doc: |
+  Measure upcie_ipc's socket against shared-memory rings, and a server that
+  mediates requests from rings to a stand-in for a device
+
+  The numbers docs/design/device-servers.md gives for the socket, the rings
+  and the stand-in come from this task. It needs no device, so it runs on
+  this machine or on a target:
+
+    cd cijoe && cijoe tasks/bench_rings.yaml --config configs/localhost.toml \
+      --output out-rings
+    UPCIE_BENCH_HOST=<address> cijoe tasks/bench_rings.yaml \
+      --config configs/bench-epyc-02.toml --output out-rings
+    cijoe --archive --output out-rings
+
+  mediate_bench pins its processes to CPUs 2 to 14 and expects no two of
+  them to share a physical core. The results are artifacts/bench_rings.json
+  and artifacts/bench_rings.md, and artifacts/build.txt names the commit.
+
+steps:
+- name: sysinfo
+  run: |
+    hostname
+    uname -a
+    cat /proc/cmdline
+    lscpu
+    for c in 2 4 6 8 10 12 14; do echo "cpu$c: L3 $(cat /sys/devices/system/cpu/cpu$c/cache/index3/shared_cpu_list), core $(cat /sys/devices/system/cpu/cpu$c/topology/thread_siblings_list)"; done
+
+- name: build
+  uses: bench_build
+
+- name: rings
+  uses: bench_rings
