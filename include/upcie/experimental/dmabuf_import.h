@@ -63,9 +63,9 @@ dmabuf_import_attach_as(int dmabuf_fd, const char *bdf, struct dmabuf *dmabuf)
 		snprintf(attach.bdf, sizeof(attach.bdf), "%s", bdf);
 	}
 
-	/* The bdf form, with an empty bdf where the caller named no device: it
-	 * is the one whose imports belong to 'import_fd' below, and so the one
-	 * the kernel gives back when this process goes away. */
+	/* An empty bdf where the caller named no device. The import belongs to
+	 * 'import_fd' below, so the kernel gives it back when this process goes
+	 * away. */
 	err = ioctl(import_fd, DMABUF_IMPORT_ATTACH_BDF, &attach);
 	if (err) {
 		err = -errno;
