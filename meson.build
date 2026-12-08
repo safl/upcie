@@ -67,6 +67,7 @@ if not get_option('skip-install')
       'include/upcie/upcie_ring.h',
       'include/upcie/upcie_versions.h',
       'include/upcie/vfioctl.h',
+      'include/upcie/upcie_device.h',
     ],
     subdir: 'upcie'
   )
