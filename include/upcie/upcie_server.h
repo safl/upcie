@@ -1584,7 +1584,8 @@ upcie_server_notice(struct upcie_server *srv, struct upcie_server_conn *conn,
 
 /**
  * Whether a client is attached to the device at the index, a client whose
- * release waits for its regions included
+ * release waits for its regions included, or holds a mapping made for it,
+ * whose dev_index a domain checks
  */
 static inline int
 upcie_server_dev_held(const struct upcie_server *srv, uint32_t dev_index)
@@ -1595,6 +1596,16 @@ upcie_server_dev_held(const struct upcie_server *srv, uint32_t dev_index)
 		// A released client keeps its devs until the slot is taken again
 		if (((conn->sock >= 0) || conn->maps) && (conn->devs & (1ULL << dev_index))) {
 			return 1;
+		}
+		for (uint32_t i = 0; conn->maps && (i < conn->maps_hi); ++i) {
+			const struct upcie_server_map *map = &conn->maps[i];
+
+			if (map->used && (map->dev_index == dev_index) &&
+			    ((map->status.kind == UPCIE_IPC_MAP_KIND_HOST) ||
+			     (map->status.kind == UPCIE_IPC_MAP_KIND_HOST_FD) ||
+			     (map->status.kind == UPCIE_IPC_MAP_KIND_DMABUF))) {
+				return 1;
+			}
 		}
 	}
 

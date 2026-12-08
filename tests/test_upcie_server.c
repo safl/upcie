@@ -1027,6 +1027,47 @@ test_a_failed_device_is_detached(void)
 	return 0;
 }
 
+/**
+ * A removed device's index stays held while a client keeps a mapping made for
+ * the device, also once the client has detached, but not for a heap
+ * allocation, which names no device
+ */
+static int
+test_a_mapping_holds_the_index_of_its_device(void)
+{
+	static struct upcie_server srv;
+	struct upcie_server_map *map, *heap;
+	struct upcie_server_conn *conn;
+	int sv[2], held, ret = -1;
+
+	if (upcie_server_init(&srv) || socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) ||
+	    upcie_server_adopt(&srv, sv[0])) {
+		return -1;
+	}
+	conn = &srv.conns[0];
+	srv.ndevs = 2;
+	srv.devs[1].status.flags = UPCIE_IPC_DEV_FLAG_REMOVED;
+	heap = upcie_server_map_add(conn, UPCIE_IPC_MAP_KIND_HEAP, 0x100000, 4096);
+	map = upcie_server_map_add(conn, UPCIE_IPC_MAP_KIND_HOST_FD, 0x200000, 4096);
+	if (!heap || !map) {
+		goto out;
+	}
+	heap->dev_index = 1;
+	map->dev_index = 1;
+	held = upcie_server_dev_held(&srv, 1);
+	map->used = 0;
+	if (!held || upcie_server_dev_held(&srv, 1)) {
+		printf("# FAILED: with the mapping held(%d), without it held(%d)\n", held,
+		       upcie_server_dev_held(&srv, 1));
+		goto out;
+	}
+	ret = 0;
+out:
+	close(sv[1]);
+	upcie_server_term(&srv);
+	return ret;
+}
+
 static int
 test_reset_waits_for_the_only_user(void)
 {
@@ -3682,6 +3723,8 @@ main(void)
 		{"reported_mappings_are_removed_by_report",
 		 test_reported_mappings_are_removed_by_report},
 		{"a_failed_device_is_detached", test_a_failed_device_is_detached},
+		{"a_mapping_holds_the_index_of_its_device",
+		 test_a_mapping_holds_the_index_of_its_device},
 		{"a_stale_report_unmaps_no_later_mapping",
 		 test_a_stale_report_unmaps_no_later_mapping},
 		{"dma_map_reads_what_its_policy_needs", test_dma_map_reads_what_its_policy_needs},
