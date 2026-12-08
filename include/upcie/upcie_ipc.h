@@ -1251,7 +1251,48 @@ upcie_ipc_conn_device_reset(struct upcie_ipc_conn *conn, uint32_t dev_index)
 	return upcie_ipc_conn_request(conn, &msg, sizeof(msg), NULL, 0, NULL, NULL);
 }
 
+/**
+ * Make memory passed as a descriptor reachable by the devices
+ *
+ * @param conn The connection
+ * @param map The command; its header and argsz are set here, and address,
+ *            desc_offset and region are taken from the reply
+ * @param fd The memfd, or with UPCIE_IPC_DMA_MAP_FLAG_DMABUF the dma-buf
+ *
+ * @return 0 on success, -EEXIST when the range overlaps a mapping, negative
+ *         errno as upcie_ipc_conn_request()
+ */
+static inline int
+upcie_ipc_conn_dma_map(struct upcie_ipc_conn *conn, struct upcie_ipc_dma_map *map, int fd)
+{
+	map->hdr.op = UPCIE_IPC_OP_DMA_MAP;
+	map->hdr.nbytes = sizeof(*map);
+	map->argsz = sizeof(*map) - sizeof(map->hdr);
 
+	return upcie_ipc_conn_request(conn, &map->hdr, sizeof(*map), &fd, 1, NULL, NULL);
+}
+
+/**
+ * Remove a mapping made by upcie_ipc_conn_dma_map()
+ *
+ * @param conn The connection
+ * @param region The mapping's region handle, from the reply to the map
+ *
+ * @return 0 on success, -ENOENT when region names no current mapping of the
+ *         client's, -EBUSY when a request or the server's domain holds it,
+ *         negative errno as upcie_ipc_conn_request()
+ */
+static inline int
+upcie_ipc_conn_dma_unmap(struct upcie_ipc_conn *conn, uint64_t region)
+{
+	struct upcie_ipc_dma_unmap unmap = {
+		.hdr = {.op = UPCIE_IPC_OP_DMA_UNMAP, .nbytes = sizeof(unmap)},
+		.argsz = sizeof(unmap) - sizeof(unmap.hdr),
+		.region = region,
+	};
+
+	return upcie_ipc_conn_request(conn, &unmap.hdr, sizeof(unmap), NULL, 0, NULL, NULL);
+}
 
 /**
  * Attach to a device, and receive the heap and the address space
