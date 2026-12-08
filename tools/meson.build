@@ -12,6 +12,7 @@ tools_config_h = configure_file(configuration: tools_conf, output: 'upcie_tools_
 upcie_bin = executable(
   'upcie',
   ['upcie.c', 'upcie_conform.c', 'upcie_env.c', 'upcie_perf.c', tools_config_h],
+  dependencies: threads_dep,
   include_directories: include_directories('../include'),
   c_args: ['-DNDEBUG'],
   install: not get_option('skip-install'),

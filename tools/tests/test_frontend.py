@@ -61,6 +61,35 @@ def perf_sections_ok(stdout):
     return True
 
 
+def perf_ipc_rows(stdout):
+    """The rows of the ipc section of 'upcie perf', each a dict of its fields"""
+    rows = []
+    for line in stdout.split("\n  ipc:\n    rows:\n", 1)[-1].splitlines():
+        if not line.startswith("      - {"):
+            break
+        fields = line.strip()[3:-1].split(", ")
+        rows.append(dict(field.split(": ", 1) for field in fields))
+    return rows
+
+
+def perf_ipc_ok(rows, maps_max):
+    """Whether every row of the ipc section timed its requests, in both modes and every setup"""
+    setups = {(r["mode"], r["threads"], r["connection"], r["held"]) for r in rows}
+    want = set()
+    for mode in ["local", "socket"]:
+        for threads in ["1", "4", "16"]:
+            for held in [0, maps_max // 2, maps_max - 1]:
+                want.add((mode, threads, "own", str(held)))
+        want.add((mode, "4", "shared", "0"))
+    timed = all(
+        "error" not in r
+        and len([k for k in r if k.endswith("_ns")]) in (2, 4)
+        and all(int(v) > 0 for k, v in r.items() if k.endswith("_ns"))
+        for r in rows
+    )
+    return timed and setups == want and len(rows) == 5 * len(want)
+
+
 def closing_server(path):
     """A SOCK_SEQPACKET server that closes every connection unanswered"""
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
@@ -345,6 +374,7 @@ def main():
                 "'upcie perf' refuses a --max-size that wraps",
             ),
             (["perf", "--max-size", "1K"], "'upcie perf' refuses a --max-size below 4K"),
+            (["perf", "--maps-max", "3"], "'upcie perf' refuses a --maps-max below 4"),
             (
                 ["perf", "--section", "heap", "--max-size", "1M"],
                 "'upcie perf' refuses a --max-size below the hugepage size for the heap section",
@@ -409,9 +439,21 @@ def main():
             proc,
         )
         fails += check(
+            "'upcie perf' runs the ipc section only when --section names it",
+            "\n  ipc:\n" not in proc.stdout,
+            proc,
+        )
+        fails += check(
             "'upcie perf' skips the heap section below the hugepage size",
             "  heap:\n    skipped: '--max-size is below the hugepage size'\n    rows: []\n"
             in proc.stdout,
+            proc,
+        )
+
+        proc = run(upcie, ["perf", "--section", "ipc", "--reps", "1", "--maps-max", "4"], env)
+        fails += check(
+            "'upcie perf' times every request of the ipc section, local and over a socket",
+            proc.returncode == 0 and perf_ipc_ok(perf_ipc_rows(proc.stdout), 4),
             proc,
         )
 
