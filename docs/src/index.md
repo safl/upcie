@@ -51,6 +51,7 @@ build-and-test
 
 libraries
 upcie_ipc
+upcie-command
 api
 rust
 ```

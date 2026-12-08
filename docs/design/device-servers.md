@@ -645,16 +645,19 @@ a directory that does not exist.
 
 ### The built-in commands
 
-All are proposed. Each prints its result as YAML, as `xnvme list`,
-`xnvme env` and `xnvme driver` do.
+`upcie env`, `upcie perf`, `upcie conform` and `upcie test` are built, and
+docs/src/upcie-command.md describes them; the others are proposed. Each
+prints its result as YAML, as `xnvme list`, `xnvme env` and `xnvme driver`
+do, except `upcie conform`, which prints the Test Anything Protocol.
 
 * `upcie env`: the IOMMU mode and groups, whether iommufd and the vfio cdevs
   are available, whether the vfio no-IOMMU mode is enabled, whether
   `vfio-pci`, `uio_pci_generic`, `dmabuf_import` and `iommu_map_pa` are
   available and loaded and at which version, the hugepages of each size and
   NUMA node, the hugetlbfs mounts, and the memlock limit. Each item that is
-  missing carries a `fix`, the `upcie` command that sets it. `upcie env`
-  changes nothing. `xnvme env` has the same form.
+  missing carries a `hint`; once `upcie driver`, `upcie iommu` and
+  `upcie hugepages` exist, the hint names the one that sets the item.
+  `upcie env` changes nothing. `xnvme env` has the same form.
 * `upcie list`: every PCIe function with its BDF, vendor and device id,
   class, driver, IOMMU group, the other functions in that group, the
   processes holding it, and the device server serving it, from the
@@ -688,6 +691,10 @@ All are proposed. Each prints its result as YAML, as `xnvme list`,
   dmamem describes. A mapping is timed with a device attached to the address
   space, so that the IOMMU page tables are written. The timings hold for any
   device on `vfio-pci`.
+* `upcie conform <socket>`: runs the checks of `upcie_ipc_conform.h` against
+  the server listening at the socket, one connection per check, and prints
+  the outcome in the Test Anything Protocol. `--list-checks` prints the
+  checks, and `--check` runs a selection of them.
 * `upcie test <name>`: runs the program `upcie-test-<name>`, as
   `xnvme test` runs `xnvme-test-<name>`. These are the tests of section 6.
 

@@ -8,6 +8,7 @@ Usage: test_frontend.py <upcie> <builtin>...
 The built-ins are those tools/meson.build lists, in the order of g_cli_builtins in tools/upcie.c.
 """
 import os
+import re
 import socket
 import stat
 import subprocess
@@ -81,6 +82,15 @@ def closing_server(path):
 def main():
     upcie, builtins = sys.argv[1], sys.argv[2:]
     fails = 0
+
+    doc = os.environ.get("UPCIE_COMMAND_DOC")
+    if doc:
+        with open(doc, encoding="utf-8") as page:
+            sections = re.findall(r"^## upcie (\S+)$", page.read(), re.MULTILINE)
+        fails += check(
+            f"{os.path.basename(doc)} has one section for each built-in",
+            sorted(sections) == sorted(builtins),
+        )
 
     with tempfile.TemporaryDirectory() as tmp:
         execdir = os.path.join(tmp, "libexec")
