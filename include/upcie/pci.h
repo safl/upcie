@@ -25,6 +25,7 @@
  * @version 0.13.1
  */
 
+#include <string.h>
 #include <linux/pci_regs.h>
 
 #define PCI_BDF_LEN 12
@@ -160,6 +161,31 @@ pci_addr_to_text(struct pci_addr *addr, char *text)
 	snprintf(text, PCI_BDF_LEN + 1, "%04" PRIx16 ":%02" PRIx8 ":%02" PRIx8 ".%01" PRIx8,
 		 pci_addr_get_domain(addr->value), pci_addr_get_bus(addr->value),
 		 pci_addr_get_device(addr->value), pci_addr_get_function(addr->value));
+
+	return 0;
+}
+
+/**
+ * The name of the kernel driver bound to the function at bdf, from sysfs
+ *
+ * @return 0 on success, with name empty when no driver is bound; negative errno otherwise
+ */
+static inline int
+pci_func_driver(const char *bdf, char *name, size_t nbytes)
+{
+	char path[256], target[256];
+	const char *base;
+	ssize_t len;
+
+	name[0] = '\0';
+	snprintf(path, sizeof(path), "/sys/bus/pci/devices/%.*s/driver", PCI_BDF_LEN, bdf);
+	len = readlink(path, target, sizeof(target) - 1);
+	if (len < 0) {
+		return (errno == ENOENT) ? 0 : -errno;
+	}
+	target[len] = '\0';
+	base = strrchr(target, '/');
+	snprintf(name, nbytes, "%.31s", base ? base + 1 : target);
 
 	return 0;
 }
