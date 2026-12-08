@@ -352,4 +352,23 @@ upcie_heap_free(struct upcie_heap *heap, size_t offset)
 	}
 }
 
+/**
+ * Return the sum of the sizes of the heap's allocations
+ *
+ * For an allocation requested as a number of bytes, the sum holds that number rounded up to a
+ * multiple of the heap's default alignment. For an array, the sum holds elem_count * elem_size.
+ * The gap that an alignment leaves in front of an allocation is a free block and is not counted.
+ */
+static inline size_t
+upcie_heap_used(const struct upcie_heap *heap)
+{
+	size_t used = 0;
+
+	for (const struct upcie_heap_block *b = heap ? heap->freelist : NULL; b; b = b->next) {
+		used += b->free ? 0 : b->size;
+	}
+
+	return used;
+}
+
 #endif // __UPCIE_HEAP_H

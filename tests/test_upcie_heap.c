@@ -65,6 +65,7 @@ test_init(void)
 	CHECK(!upcie_heap_init(&heap, NBYTES, PAGE));
 	CHECK(heap.size == NBYTES && heap.alignment == PAGE);
 	CHECK(nblocks(&heap) == 1 && covers(&heap) && heap.freelist->free);
+	CHECK(!upcie_heap_used(&heap) && !upcie_heap_used(NULL));
 
 	CHECK(upcie_heap_alloc_array_aligned(NULL, 1, PAGE, PAGE, 0, &off) == -EINVAL);
 	CHECK(upcie_heap_alloc_array_aligned(&heap, 0, PAGE, PAGE, 0, &off) == -EINVAL);
@@ -99,12 +100,18 @@ test_alloc(void)
 	CHECK(!upcie_heap_alloc_aligned(&heap, PAGE, PAGE, 0, &c));
 	CHECK(a == 0 && b == PAGE && c == 3 * PAGE);
 	CHECK(nblocks(&heap) == 4 && covers(&heap));
+	CHECK(upcie_heap_used(&heap) == 4 * PAGE);
 
 	// An array is not rounded
 	CHECK(!upcie_heap_alloc_array_aligned(&heap, 3, 100, 4, 0, &a));
 	CHECK(!upcie_heap_alloc_array_aligned(&heap, 1, 1, 4, 0, &b));
 	CHECK(a == 4 * PAGE && b == 4 * PAGE + 300);
 	CHECK(covers(&heap));
+	CHECK(upcie_heap_used(&heap) == 4 * PAGE + 301);
+
+	// A free block counts for nothing, wherever it is
+	upcie_heap_free(&heap, c);
+	CHECK(upcie_heap_used(&heap) == 3 * PAGE + 301);
 
 	upcie_heap_term(&heap);
 
