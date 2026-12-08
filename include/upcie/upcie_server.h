@@ -3573,6 +3573,26 @@ upcie_server_step(struct upcie_server *srv, int fd, short revents)
 }
 
 /**
+ * Do what the owed command does once answered with err: a reset that
+ * succeeded clears the device's failure, and a destroy frees its channel only
+ * when it succeeded, as when answered at once
+ */
+static inline void
+upcie_server_owed_answered(struct upcie_server *srv, struct upcie_server_conn *conn, int err)
+{
+	if (conn->owed_channel) {
+		if (!err) {
+			upcie_server_channel_free(conn->owed_channel);
+		}
+		conn->owed_channel = NULL;
+	}
+	if (!err && !conn->closing && (conn->owed_cmd.op == UPCIE_IPC_OP_DEVICE_RESET) &&
+	    (conn->owed_cmd.dev_index < srv->ndevs)) {
+		srv->devs[conn->owed_cmd.dev_index].status.flags &= ~UPCIE_IPC_DEV_FLAG_FAILED;
+	}
+}
+
+/**
  * Send the answer a callback owed with -EINPROGRESS
  *
  * May be called from any thread, but not from inside a callback, which returns
@@ -3593,26 +3613,6 @@ upcie_server_step(struct upcie_server *srv, int fd, short revents)
  *         -EDEADLK when called from inside a callback, negative errno when
  *         sending failed
  */
-/**
- * Do what the owed command does once answered with err: a reset that
- * succeeded clears the device's failure, and a destroy frees its channel only
- * when it succeeded, as when answered at once
- */
-static inline void
-upcie_server_owed_answered(struct upcie_server *srv, struct upcie_server_conn *conn, int err)
-{
-	if (conn->owed_channel) {
-		if (!err) {
-			upcie_server_channel_free(conn->owed_channel);
-		}
-		conn->owed_channel = NULL;
-	}
-	if (!err && !conn->closing && (conn->owed_cmd.op == UPCIE_IPC_OP_DEVICE_RESET) &&
-	    (conn->owed_cmd.dev_index < srv->ndevs)) {
-		srv->devs[conn->owed_cmd.dev_index].status.flags &= ~UPCIE_IPC_DEV_FLAG_FAILED;
-	}
-}
-
 static inline int
 upcie_server_send(struct upcie_server *srv, struct upcie_server_conn *conn,
 		  struct upcie_ipc_hdr *reply, uint32_t nbytes, const int *fds, uint32_t nfds)
@@ -3628,8 +3628,8 @@ upcie_server_send(struct upcie_server *srv, struct upcie_server_conn *conn,
 		pthread_mutex_unlock(&srv->lock);
 		return -EINVAL;
 	}
-	upcie_server_owed_answered(srv, conn, 0);
 	if (conn->owed_cmd.flags & UPCIE_IPC_HDR_FLAG_NO_REPLY) {
+		upcie_server_owed_answered(srv, conn, 0);
 		conn->owed = 0;
 		upcie_server_wake(srv);
 		pthread_mutex_unlock(&srv->lock);
@@ -3643,6 +3643,8 @@ upcie_server_send(struct upcie_server *srv, struct upcie_server_conn *conn,
 	} else {
 		upcie_server_reply_init(reply, &conn->owed_cmd, nbytes);
 	}
+	// The client is answered with the error, so the command did not succeed
+	upcie_server_owed_answered(srv, conn, refused);
 	reply->nfds = nfds;
 
 	err = upcie_server_out_send(srv, conn, reply, fds, 0);

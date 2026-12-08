@@ -1901,7 +1901,8 @@ test_dma_map_reads_what_its_policy_needs(void)
 }
 
 /**
- * upcie_server_send() answers an oversized reply with EMSGSIZE, and says so
+ * upcie_server_send() answers an oversized reply with EMSGSIZE, and says so;
+ * the owed command then counts as failed
  */
 static int
 test_send_refuses_an_oversized_reply(void)
@@ -1926,12 +1927,26 @@ test_send_refuses_an_oversized_reply(void)
 
 	err = upcie_server_send(&srv, conn, &reply, 4097, NULL, 0);
 	rc = upcie_ipc_recv(sv[1], &got, sizeof(got), NULL, NULL, MSG_DONTWAIT);
-	upcie_server_term(&srv);
-	close(sv[1]);
 	if ((err != -EMSGSIZE) || rc || !(got.flags & UPCIE_IPC_HDR_FLAG_ERROR) ||
 	    (got.error != EMSGSIZE) || (got.msg_id != 9)) {
 		printf("# FAILED: oversized reply; err(%d) flags(0x%x) error(%u)\n", err,
 		       got.flags, got.error);
+		upcie_server_term(&srv);
+		close(sv[1]);
+		return -1;
+	}
+	// A reset answered with the error does not clear the device's failure
+	srv.ndevs = 1;
+	srv.devs[0].status.flags = UPCIE_IPC_DEV_FLAG_FAILED;
+	conn->owed = 1;
+	conn->owed_cmd.op = UPCIE_IPC_OP_DEVICE_RESET;
+	err = upcie_server_send(&srv, conn, &reply, 4097, NULL, 0);
+	rc = upcie_ipc_recv(sv[1], &got, sizeof(got), NULL, NULL, MSG_DONTWAIT);
+	upcie_server_term(&srv);
+	close(sv[1]);
+	if ((err != -EMSGSIZE) || rc || !(srv.devs[0].status.flags & UPCIE_IPC_DEV_FLAG_FAILED)) {
+		printf("# FAILED: oversized reply to a reset; err(%d) flags(0x%x)\n", err,
+		       srv.devs[0].status.flags);
 		return -1;
 	}
 
