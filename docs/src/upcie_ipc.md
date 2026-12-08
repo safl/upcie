@@ -294,9 +294,10 @@ client an `UPCIE_IPC_OP_DEVICE_EVENT` notice with
 names the device with `ENODEV`, except `UPCIE_IPC_OP_DETACH` and
 `UPCIE_IPC_OP_CHANNEL_DESTROY`.
 
-A removed device's index is free once no client is attached to it. Until
-then, the server MUST NOT give the index to another device, so that an index
-never names two devices to one client. A client attached to a removed device
+A removed device's index is free once no client is attached to it and no
+client holds a mapping made with a command that named it. Until then, the
+server MUST NOT give the index to another device, so that an index never
+names two devices to one client. A client attached to a removed device
 destroys its channels on it and detaches, or closes the connection.
 
 ## 6. Operations

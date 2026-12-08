@@ -2936,17 +2936,420 @@ out:
 	return ret;
 }
 
+static int g_va_aspace = -1;
 
+static int
+va_dma_map(void *UPCIE_UNUSED(arg), int UPCIE_UNUSED(fd),
+	   const struct upcie_ipc_dma_map *UPCIE_UNUSED(cmd), uint8_t aspace,
+	   enum upcie_ipc_iova_policy policy, uint64_t *iova, uint64_t *desc_offset,
+	   uint64_t *UPCIE_UNUSED(cookie))
+{
+	g_va_aspace = aspace;
+	*desc_offset = UPCIE_IPC_DMA_MAP_NO_DESC;
+	if (policy == UPCIE_IPC_IOVA_POLICY_ALLOC) {
+		*iova = 0x80000000ULL + ((uint64_t)aspace << 20);
+	}
 
+	return 0;
+}
 
+static struct upcie_server *g_aspace_srv;
+static uint32_t g_aspaces_removed, g_released, g_released_without_state;
+static int g_client_state;
 
+/** Remove the address spaces aspace_per_client() gave the client */
+static void
+aspace_released(void *UPCIE_UNUSED(arg), struct upcie_server_conn *conn)
+{
+	g_released += 1;
+	g_released_without_state += (conn->domain != &g_client_state);
+	for (uint32_t d = 0; d < g_aspace_srv->ndevs; ++d) {
+		if ((conn->devs & (1ULL << d)) &&
+		    (conn->aspaces[d] != g_aspace_srv->devs[d].status.aspace) &&
+		    !upcie_server_aspace_remove(g_aspace_srv, conn->aspaces[d])) {
+			g_aspaces_removed += 1;
+		}
+	}
+}
 
+static int
+aspace_stopped(void *UPCIE_UNUSED(arg), struct upcie_server_conn *UPCIE_UNUSED(conn),
+	       uint32_t UPCIE_UNUSED(dev_index))
+{
+	return UPCIE_SERVER_STOPPED;
+}
 
+/** Put each client's attachment to device 0 in an address space of its own */
+static int
+aspace_per_client(void *UPCIE_UNUSED(arg), struct upcie_server_conn *conn, uint32_t dev_index,
+		  uint8_t UPCIE_UNUSED(arrangement))
+{
+	uint8_t aspace;
+	int err;
 
+	if (dev_index) {
+		return 0;
+	}
+	conn->domain = &g_client_state;
+	err = upcie_server_aspace_add(g_aspace_srv, UPCIE_IPC_ASPACE_KIND_DEVICE,
+				      UPCIE_IPC_IOVA_POLICY_VA, 0, 0, &aspace);
 
+	return err ? err : upcie_server_conn_aspace(g_aspace_srv, conn, dev_index, aspace);
+}
 
+static int
+conn_cmd(struct upcie_server *srv, struct upcie_server_conn *conn, struct upcie_ipc_hdr *hdr,
+	 uint8_t op, uint32_t nbytes, uint16_t dev_index, int fd)
+{
+	int reply_fds[UPCIE_IPC_FDS_MAX];
+	uint32_t reply_nfds = 0;
 
+	*hdr = (struct upcie_ipc_hdr){.op = op,
+				      .nbytes = nbytes,
+				      .flags = UPCIE_IPC_HDR_TYPE_COMMAND,
+				      .dev_index = dev_index};
 
+	return upcie_server_dispatch(srv, conn, hdr, (fd >= 0) ? &fd : NULL, (fd >= 0) ? 1 : 0,
+				     reply_fds, &reply_nfds);
+}
+
+static int
+conn_map(struct upcie_server *srv, struct upcie_server_conn *conn, uint16_t dev_index, int fd,
+	 uint64_t address, uint64_t *iova)
+{
+	struct upcie_ipc_dma_map map = {.flags = UPCIE_IPC_DMA_MAP_FLAG_READ,
+					.address = address,
+					.size = 4096,
+					.page_size = 4096,
+					.argsz = sizeof(map) - sizeof(map.hdr)};
+	int n = conn_cmd(srv, conn, &map.hdr, UPCIE_IPC_OP_DMA_MAP, sizeof(map), dev_index, fd);
+
+	if (iova) {
+		*iova = map.address;
+	}
+	return n;
+}
+
+static int
+conn_report(struct upcie_server *srv, struct upcie_server_conn *conn, uint16_t dev_index)
+{
+	struct upcie_ipc_map_report rep = {
+		.kind = UPCIE_IPC_MAP_KIND_HOST, .iova = 0x50000000, .nbytes = 4096};
+
+	return conn_cmd(srv, conn, &rep.hdr, UPCIE_IPC_OP_MAP_REPORT, sizeof(rep), dev_index, -1);
+}
+
+static int
+conn_heap_alloc(struct upcie_server *srv, struct upcie_server_conn *conn)
+{
+	struct upcie_ipc_heap_alloc alloc = {.nbytes = 4096};
+
+	return conn_cmd(srv, conn, &alloc.hdr, UPCIE_IPC_OP_HEAP_ALLOC, sizeof(alloc), 0, -1);
+}
+
+static int
+conn_attach(struct upcie_server *srv, struct upcie_server_conn *conn, uint16_t dev_index,
+	    struct upcie_ipc_attach *attach)
+{
+	uint8_t want = attach->arrangement;
+
+	memset(attach, 0, sizeof(*attach));
+	attach->arrangement = want;
+	return conn_cmd(srv, conn, &attach->hdr, UPCIE_IPC_OP_ATTACH, sizeof(*attach), dev_index,
+			-1);
+}
+
+/**
+ * Address spaces besides the base's: the domain gives each client's attachment
+ * to device 0 one of its own, as a GPU context per client, and device 1 sits
+ * in a device's own addresses. A client learns its attachment's address space
+ * in ATTACH, gets the heap and the base's address space only where they hold,
+ * reports nothing elsewhere, and its mappings land there, where an IOVA taken
+ * in another address space is free; a mediated client learns the addresses of
+ * a device's own address space, and one without an IOMMU in front pins
+ */
+static int
+test_address_spaces_of_attachments_and_devices(void)
+{
+	static struct upcie_server srv;
+	static struct dmamem dmem;
+	static struct dmamem_heap heap;
+	static uint8_t buf[UPCIE_IPC_MSG_NBYTES_MAX] __attribute__((aligned(8)));
+	struct upcie_ipc_attach attach = {0};
+	struct upcie_ipc_hdr *msg = (void *)buf;
+	struct upcie_server_conn *a, *b;
+	struct upcie_server_map *held = NULL;
+	struct upcie_ipc_status *status;
+	uint8_t dev1_aspace = 0, heaped = 0, bare = 0;
+	uint64_t handle, iova = 0;
+	int sv[2], sv2[2], sv3[2] = {-1, -1}, fd, n, ret = -1;
+
+	fd = memfd_create("upcie-test-aspace", MFD_CLOEXEC);
+	if ((fd < 0) || ftruncate(fd, 4096) || upcie_server_init(&srv) ||
+	    socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) ||
+	    socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv2) || upcie_server_adopt(&srv, sv[0]) ||
+	    upcie_server_adopt(&srv, sv2[0]) ||
+	    dmamem_from_memfd(&dmem, NULL, SERVER_HEAP_NBYTES, 4096) ||
+	    dmamem_heap_init(&heap, &dmem, 4096)) {
+		return -1;
+	}
+	a = &srv.conns[0];
+	b = &srv.conns[1];
+	a->fds_max = b->fds_max = UPCIE_IPC_FDS_MAX;
+	g_aspace_srv = &srv;
+	srv.heap = &heap;
+	srv.ndevs = 2;
+	srv.aspaces[0].kind = UPCIE_IPC_ASPACE_KIND_IOMMUFD;
+	srv.aspaces[0].iova_policy = UPCIE_IPC_IOVA_POLICY_VA;
+	srv.aspace_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+	srv.pin_max_nbytes = BUF_NBYTES;
+	srv.ops = (struct upcie_server_aspace_ops){.dma_map = va_dma_map,
+						   .dma_unmap = test_dma_unmap};
+	srv.domain.attach = aspace_per_client;
+	srv.domain.released = aspace_released;
+	srv.domain.stop = aspace_stopped;
+
+	if ((upcie_server_aspace_add(&srv, UPCIE_IPC_ASPACE_KIND_DEVICE + 1,
+				     UPCIE_IPC_IOVA_POLICY_VA, 0, 0, &dev1_aspace) != -EINVAL) ||
+	    upcie_server_aspace_add(&srv, UPCIE_IPC_ASPACE_KIND_DEVICE, UPCIE_IPC_IOVA_POLICY_VA,
+				    0, 0, &dev1_aspace) ||
+	    upcie_server_aspace_add(&srv, UPCIE_IPC_ASPACE_KIND_IOMMUFD, UPCIE_IPC_IOVA_POLICY_VA,
+				    7, UPCIE_SERVER_ASPACE_HEAP, &heaped) ||
+	    (dev1_aspace != 1) || (heaped != 2) ||
+	    (upcie_server_dev_aspace(&srv, 2, dev1_aspace) != -ENODEV) ||
+	    (upcie_server_dev_aspace(&srv, 1, 3) != -EINVAL) ||
+	    upcie_server_dev_aspace(&srv, 1, dev1_aspace)) {
+		printf("# FAILED: adding address spaces; dev1(%u) heaped(%u)\n", dev1_aspace,
+		       heaped);
+		goto out;
+	}
+
+	// Device 1 is in its own addresses, which hold neither heap nor descriptor
+	n = conn_attach(&srv, a, 1, &attach);
+	if ((n < 0) || (attach.aspace_kind != UPCIE_IPC_ASPACE_KIND_DEVICE) || attach.aspace_fd ||
+	    (attach.aspace != 1) || attach.heap_nbytes) {
+		printf("# FAILED: attach to device 1; n(%d) kind(%u) aspace_fd(%u) heap(%" PRIu64
+		       ")\n",
+		       n, attach.aspace_kind, attach.aspace_fd, attach.heap_nbytes);
+		goto out;
+	}
+	srv.devs[1].status.flags |= UPCIE_IPC_DEV_FLAG_FAILED;
+	n = conn_report(&srv, a, 1);
+	srv.devs[1].status.flags &= ~UPCIE_IPC_DEV_FLAG_FAILED;
+	if (n != -EOPNOTSUPP) {
+		printf("# FAILED: a report in a device's own addresses; n(%d)\n", n);
+		goto out;
+	}
+
+	// Each client's attachment to device 0 is in an address space of its own
+	if ((conn_attach(&srv, a, 0, &attach) < 0) || (a->aspaces[0] != 3) ||
+	    (conn_attach(&srv, b, 0, &attach) < 0) || (b->aspaces[0] != 4) ||
+	    (attach.aspace != 4) || (attach.aspace_kind != UPCIE_IPC_ASPACE_KIND_DEVICE) ||
+	    attach.heap_nbytes || (upcie_server_conn_aspace(&srv, a, 0, heaped) != -EBUSY) ||
+	    (upcie_server_aspace_remove(&srv, 4) != -EBUSY)) {
+		printf("# FAILED: an address space per attachment; a(%u) b(%u)\n", a->aspaces[0],
+		       b->aspaces[0]);
+		goto out;
+	}
+	if (conn_report(&srv, b, 1) != -EPERM) {
+		printf("# FAILED: a report for a device the client is not attached to\n");
+		goto out;
+	}
+	if (conn_heap_alloc(&srv, b) != -EOPNOTSUPP) {
+		printf("# FAILED: heap memory for a client without the heap\n");
+		goto out;
+	}
+	if ((conn_map(&srv, a, 0, fd, 0x40000000, NULL) < 0) || (g_va_aspace != 3) ||
+	    (conn_map(&srv, b, 0, fd, 0x40000000, NULL) < 0) || (g_va_aspace != 4) ||
+	    (conn_map(&srv, a, 1, fd, 0x40000000, NULL) < 0) || (g_va_aspace != 1) ||
+	    (conn_map(&srv, b, 0, fd, 0x40000000, NULL) != -EEXIST)) {
+		printf("# FAILED: one IOVA in three address spaces; aspace(%d)\n", g_va_aspace);
+		goto out;
+	}
+	if ((upcie_server_region_enter(&srv, a, 5, 0x60000000, 4096, UPCIE_IPC_DMA_MAP_NO_DESC,
+				       UPCIE_IPC_DMA_MAP_FLAG_READ, &handle) != -EINVAL) ||
+	    upcie_server_region_enter(&srv, a, 3, 0x60000000, 4096, UPCIE_IPC_DMA_MAP_NO_DESC,
+				      UPCIE_IPC_DMA_MAP_FLAG_READ, &handle)) {
+		printf("# FAILED: entering domain memory in an attachment's address space\n");
+		goto out;
+	}
+
+	memset(msg, 0, sizeof(*msg));
+	n = conn_cmd(&srv, a, msg, UPCIE_IPC_OP_STATUS, sizeof(*msg), 0, -1);
+	status = (void *)(buf + sizeof(*msg));
+	if ((n < 0) || upcie_ipc_status_check(status, (size_t)n - sizeof(*msg)) ||
+	    (status->naspaces != 5) || (status->nmaps != 4)) {
+		printf("# FAILED: the status; n(%d) naspaces(%u) nmaps(%u)\n", n,
+		       (n < 0) ? 0 : status->naspaces, (n < 0) ? 0 : status->nmaps);
+		goto out;
+	}
+	{
+		const struct upcie_ipc_status_dev *dev =
+			upcie_ipc_status_entry(status, UPCIE_IPC_STATUS_PART_DEV, 1);
+		const struct upcie_ipc_status_aspace *base =
+			upcie_ipc_status_entry(status, UPCIE_IPC_STATUS_PART_ASPACE, 0);
+		const struct upcie_ipc_status_aspace *own =
+			upcie_ipc_status_entry(status, UPCIE_IPC_STATUS_PART_ASPACE, 1);
+		const struct upcie_ipc_status_aspace *heap_as =
+			upcie_ipc_status_entry(status, UPCIE_IPC_STATUS_PART_ASPACE, 2);
+		uint32_t in_a = 0;
+
+		for (uint16_t i = 0; i < status->nmaps; ++i) {
+			const struct upcie_ipc_status_map *map =
+				upcie_ipc_status_entry(status, UPCIE_IPC_STATUS_PART_MAP, i);
+
+			in_a += (map->aspace == 3) ? 1 : 0;
+		}
+		if ((dev->aspace != 1) || (own->kind != UPCIE_IPC_ASPACE_KIND_DEVICE) ||
+		    (own->ndevs != 1) || (base->ndevs != 1) || own->heap_nbytes ||
+		    (base->heap_nbytes != SERVER_HEAP_NBYTES) ||
+		    (heap_as->heap_nbytes != SERVER_HEAP_NBYTES) || (heap_as->ioas_id != 7) ||
+		    (in_a != 2)) {
+			printf("# FAILED: the status lists dev aspace(%u) ndevs(%u, %u) "
+			       "heap(%" PRIu64 ", %" PRIu64 ") mappings in a's(%u)\n",
+			       dev->aspace, base->ndevs, own->ndevs, base->heap_nbytes,
+			       heap_as->heap_nbytes, in_a);
+			goto out;
+		}
+	}
+
+	// The domain removes a client's address space once the base forgot the
+	// client's mappings, after the reclaim of a client whose region was held,
+	// and the index stays unused
+	if ((upcie_server_aspace_remove(&srv, 3) != -EBUSY) ||
+	    (upcie_server_aspace_remove(&srv, 0) != -EINVAL)) {
+		printf("# FAILED: removing an address space in use\n");
+		goto out;
+	}
+	{
+		struct upcie_ipc_ring_buf range = {.region = handle, .nbytes = 4096};
+		uint64_t at;
+
+		if (upcie_server_region_get(a, &range, UPCIE_IPC_DMA_MAP_FLAG_READ, &at, &held)) {
+			printf("# FAILED: holding a region of the client\n");
+			goto out;
+		}
+	}
+	upcie_server_release(&srv, a);
+	if (!a->kept || g_released || !srv.aspaces[3].kind) {
+		printf("# FAILED: a kept client's address space went; removed(%u)\n",
+		       g_aspaces_removed);
+		goto out;
+	}
+	upcie_server_region_put(held);
+	if ((upcie_server_reclaim(&srv) != 1) || (g_aspaces_removed != 1) || srv.aspaces[3].kind ||
+	    (srv.naspaces != 5) || (upcie_server_aspace_remove(&srv, 3) != -EINVAL) ||
+	    (upcie_server_region_enter(&srv, b, 3, 0x60000000, 4096, UPCIE_IPC_DMA_MAP_NO_DESC,
+				       UPCIE_IPC_DMA_MAP_FLAG_READ, &handle) != -EINVAL)) {
+		printf("# FAILED: the address space of a reclaimed client; removed(%u) "
+		       "naspaces(%u)\n",
+		       g_aspaces_removed, srv.naspaces);
+		goto out;
+	}
+	upcie_server_release(&srv, b);
+	if ((g_aspaces_removed != 2) || (srv.naspaces != 3) || g_released_without_state ||
+	    a->domain || b->domain) {
+		printf("# FAILED: the address space of a released client; removed(%u) "
+		       "naspaces(%u)\n",
+		       g_aspaces_removed, srv.naspaces);
+		goto out;
+	}
+
+	// A mediated client learns addresses in a device's own address space, and
+	// pins where no IOMMU translates the device's addresses
+	srv.domain.attach = NULL;
+	srv.domain.released = NULL;
+	// The kept client's release stopped both devices, as for a reset after
+	upcie_server_dev_recovered(&srv, 0);
+	upcie_server_dev_recovered(&srv, 1);
+	close(sv[1]);
+	close(sv2[1]);
+	if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) ||
+	    socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv2) || upcie_server_adopt(&srv, sv[0]) ||
+	    upcie_server_aspace_add(&srv, UPCIE_IPC_ASPACE_KIND_DEVICE,
+				    UPCIE_IPC_IOVA_POLICY_ALLOC, 0,
+				    UPCIE_SERVER_ASPACE_UNTRANSLATED, &bare)) {
+		printf("# FAILED: a mediated client's setup\n");
+		goto out;
+	}
+	a = &srv.conns[0];
+	attach.arrangement = UPCIE_IPC_ARRANGEMENT_MEDIATED;
+	if ((conn_attach(&srv, a, 1, &attach) < 0) || (conn_map(&srv, a, 1, fd, 0, &iova) < 0) ||
+	    (iova != 0x80000000ULL + (1ULL << 20))) {
+		printf("# FAILED: a mediated client's address in a device's own; iova(0x%" PRIx64
+		       ")\n",
+		       iova);
+		goto out;
+	}
+	srv.devs[1].status.aspace = bare;
+	upcie_server_release(&srv, a);
+	if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv3) || upcie_server_adopt(&srv, sv3[0])) {
+		goto out;
+	}
+	a = &srv.conns[0];
+	if ((conn_attach(&srv, a, 1, &attach) < 0) ||
+	    (conn_map(&srv, a, 1, fd, 0, NULL) != -EOPNOTSUPP)) {
+		printf("# FAILED: a mediated memfd untranslated by an IOMMU, without a pin\n");
+		goto out;
+	}
+	srv.ops.holds_pages = 1;
+	if (conn_map(&srv, a, 1, fd, 0, NULL) < 0) {
+		printf("# FAILED: a mediated memfd with a pin\n");
+		goto out;
+	}
+
+	// The heap keeps a mapping off its range whether or not the server passes
+	// the address space's descriptor
+	{
+		const int aspace_fd = srv.aspace_fd;
+		struct upcie_server_conn *c = NULL;
+
+		if (upcie_server_adopt(&srv, sv2[0])) {
+			goto out;
+		}
+		for (int i = 0; i < UPCIE_SERVER_CONNS_MAX; ++i) {
+			c = (srv.conns[i].sock == sv2[0]) ? &srv.conns[i] : c;
+		}
+		sv2[0] = -1;
+		c->fds_max = UPCIE_IPC_FDS_MAX;
+		attach.arrangement = UPCIE_IPC_ARRANGEMENT_DELEGATED;
+		srv.aspace_fd = -1;
+		n = conn_attach(&srv, c, 0, &attach);
+		if (n >= 0) {
+			n = conn_map(&srv, c, 0, fd, heap.dmem->base_iova, NULL);
+		}
+		srv.aspace_fd = aspace_fd;
+		if (n != -EEXIST) {
+			printf("# FAILED: a mapping over the heap without a descriptor; n(%d)\n",
+			       n);
+			goto out;
+		}
+		n = conn_heap_alloc(&srv, c);
+		if (n < 0) {
+			printf("# FAILED: heap memory for a client in the heap's address space; "
+			       "n(%d)\n",
+			       n);
+			goto out;
+		}
+	}
+	ret = 0;
+out:
+	for (int c = 0; c < UPCIE_SERVER_CONNS_MAX; ++c) {
+		if (srv.conns[c].sock >= 0) {
+			upcie_server_release(&srv, &srv.conns[c]);
+		}
+	}
+	close(sv[1]);
+	close(sv2[1]);
+	close(sv2[0]);
+	close(sv3[1]);
+	close(fd);
+	close(srv.aspace_fd);
+	upcie_server_term(&srv);
+	dmamem_heap_term(&heap);
+	dmamem_destroy(&dmem);
+	return ret;
+}
 
 static int
 early_open(void *UPCIE_UNUSED(arg), struct upcie_server_channel *UPCIE_UNUSED(ch),
@@ -3166,15 +3569,276 @@ test_term_tells_clients_before_release(void)
 	return 0;
 }
 
+static uint32_t g_stops;      ///< Calls of early_stop()
+static int g_stop_err;        ///< What early_stop() returns
+static struct upcie_server_map *g_stop_put; ///< A hold early_stop() puts, then reclaims
 
+static int
+early_stop(void *arg, struct upcie_server_conn *UPCIE_UNUSED(conn),
+	   uint32_t UPCIE_UNUSED(dev_index))
+{
+	g_stops += 1;
+	if (g_stop_put) {
+		upcie_server_region_put(g_stop_put);
+		g_stop_put = NULL;
+		upcie_server_reclaim(arg);
+	}
+	return g_stop_err;
+}
 
+static int
+early_reset(void *UPCIE_UNUSED(arg), uint32_t UPCIE_UNUSED(dev_index))
+{
+	return 0;
+}
 
 struct recover_later {
 	struct upcie_server *srv;
 	int err;
 };
 
+static void *
+recover_main(void *arg)
+{
+	struct recover_later *r = arg;
 
+	r->err = upcie_server_dev_recovered(r->srv, 0);
+	return NULL;
+}
+
+/**
+ * A client that goes while the device holds its memory has the device
+ * stopped and marked failed, and its memory freed; the device takes no
+ * attachment until a reset, and the slot waits for the domain's put. When the
+ * stop fails, the memory is kept
+ */
+static int
+test_a_stopped_device_frees_the_memory(void)
+{
+	static struct upcie_server srv;
+	struct upcie_ipc_attach attach = {.hdr = {.op = UPCIE_IPC_OP_ATTACH}};
+	struct upcie_ipc_hdr reset = {.op = UPCIE_IPC_OP_DEVICE_RESET};
+	const struct upcie_ipc_ring_buf buf = {.offset = 0, .nbytes = 512};
+	struct upcie_ipc_ring_buf named = buf;
+	struct upcie_server_conn *conn, *other;
+	struct upcie_server_map *map, *held = NULL;
+	int reply_fds[UPCIE_IPC_FDS_MAX];
+	uint32_t reply_nfds = 0;
+	uint64_t iova;
+	int sv[2], sv2[2], ret = -1;
+
+	if (upcie_server_init(&srv) || socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) ||
+	    upcie_server_adopt(&srv, sv[0]) || socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv2) ||
+	    upcie_server_adopt(&srv, sv2[0])) {
+		return -1;
+	}
+	srv.ndevs = 1;
+	srv.aspaces[0].kind = UPCIE_IPC_ASPACE_KIND_IOMMUFD;
+	srv.ops.dma_unmap = failing_dma_unmap;
+	srv.domain = (struct upcie_server_domain){
+		.arg = &srv,
+		.release = early_release,
+		.stop = early_stop,
+		.reset = early_reset,
+	};
+	g_failed_unmaps = 0;
+	g_stops = 0;
+	g_stop_err = UPCIE_SERVER_STOPPED;
+	conn = &srv.conns[0];
+	other = &srv.conns[1];
+	conn->devs = 1;
+	map = upcie_server_map_add(conn, UPCIE_IPC_MAP_KIND_HOST_FD, 0x100000, 4096);
+	if (!map) {
+		goto out;
+	}
+	named.region = upcie_server_region_set(conn, map, UPCIE_IPC_DMA_MAP_FLAG_WRITE);
+	if (upcie_server_region_get(conn, &named, UPCIE_IPC_DMA_MAP_FLAG_WRITE, &iova, &held)) {
+		goto out;
+	}
+	upcie_server_release(&srv, conn);
+	if ((g_stops != 1) || (g_failed_unmaps != 1) || map->used || !conn->kept ||
+	    !(srv.devs[0].status.flags & UPCIE_IPC_DEV_FLAG_FAILED)) {
+		printf("# FAILED: release; stops(%u) unmaps(%u) used(%d) kept(%d)\n", g_stops,
+		       g_failed_unmaps, map->used, conn->kept);
+		goto out;
+	}
+	attach.hdr.nbytes = sizeof(attach);
+	if (upcie_server_dispatch(&srv, other, &attach.hdr, NULL, 0, reply_fds, &reply_nfds) !=
+	    -EIO) {
+		printf("# FAILED: attached to a failed device\n");
+		goto out;
+	}
+	// A failed device resets though another client is attached, by a client
+	// that could not attach to it
+	srv.conns[2].sock = sv2[1];
+	srv.conns[2].devs = 1;
+	reset.nbytes = sizeof(reset);
+	if ((upcie_server_dispatch(&srv, other, &reset, NULL, 0, reply_fds, &reply_nfds) < 0) ||
+	    (srv.devs[0].status.flags & UPCIE_IPC_DEV_FLAG_FAILED)) {
+		printf("# FAILED: the reset left the device failed\n");
+		goto out;
+	}
+	if ((upcie_server_dispatch(&srv, other, &attach.hdr, NULL, 0, reply_fds, &reply_nfds) <
+	     0) ||
+	    !(other->devs & 1)) {
+		printf("# FAILED: attach after the reset\n");
+		goto out;
+	}
+	for (uint32_t i = 0; i < reply_nfds; ++i) {
+		close(reply_fds[i]);
+	}
+	reply_nfds = 0;
+	// A domain that set the device up again itself
+	srv.devs[0].status.flags |= UPCIE_IPC_DEV_FLAG_FAILED;
+	if (upcie_server_dev_recovered(&srv, 0) ||
+	    (srv.devs[0].status.flags & UPCIE_IPC_DEV_FLAG_FAILED) ||
+	    (upcie_server_dev_recovered(&srv, 1) != -ENODEV)) {
+		printf("# FAILED: the domain's recovery\n");
+		goto out;
+	}
+	// From a callback, under the base's lock, and from a thread of the
+	// domain's, which waits for it
+	{
+		struct recover_later r = {.srv = &srv};
+		pthread_t thread;
+		int still_failed;
+
+		srv.devs[0].status.flags |= UPCIE_IPC_DEV_FLAG_FAILED;
+		pthread_mutex_lock(&srv.lock);
+		r.err = upcie_server_dev_recovered(&srv, 0);
+		still_failed = srv.devs[0].status.flags & UPCIE_IPC_DEV_FLAG_FAILED;
+		srv.devs[0].status.flags |= UPCIE_IPC_DEV_FLAG_FAILED;
+		if (r.err || still_failed || pthread_create(&thread, NULL, recover_main, &r)) {
+			pthread_mutex_unlock(&srv.lock);
+			printf("# FAILED: recovery under the lock; err(%d)\n", r.err);
+			goto out;
+		}
+		usleep(50000);
+		still_failed = srv.devs[0].status.flags & UPCIE_IPC_DEV_FLAG_FAILED;
+		pthread_mutex_unlock(&srv.lock);
+		pthread_join(thread, NULL);
+		if (!still_failed || r.err ||
+		    (srv.devs[0].status.flags & UPCIE_IPC_DEV_FLAG_FAILED)) {
+			printf("# FAILED: recovery from another thread; err(%d)\n", r.err);
+			goto out;
+		}
+	}
+	srv.conns[2].sock = -1;
+	srv.conns[2].devs = 0;
+	upcie_server_region_put(held);
+	if ((upcie_server_reclaim(&srv) != 1) || conn->kept || conn->maps) {
+		printf("# FAILED: reclaim after the stop\n");
+		goto out;
+	}
+
+	// A domain that aborts only the client's queues: the device goes on
+	g_stop_err = 0;
+	g_failed_unmaps = 0;
+	{
+		struct upcie_server_conn *third;
+		int sv3[2];
+
+		if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv3) || upcie_server_adopt(&srv, sv3[0])) {
+			goto out;
+		}
+		third = &srv.conns[0];
+		third->devs = 1;
+		map = upcie_server_map_add(third, UPCIE_IPC_MAP_KIND_HOST_FD, 0x300000, 4096);
+		named.region = upcie_server_region_set(third, map, UPCIE_IPC_DMA_MAP_FLAG_WRITE);
+		if (upcie_server_region_get(third, &named, UPCIE_IPC_DMA_MAP_FLAG_WRITE, &iova,
+					    &held)) {
+			goto out;
+		}
+		upcie_server_release(&srv, third);
+		close(sv3[1]);
+		if ((g_failed_unmaps != 1) || map->used ||
+		    (srv.devs[0].status.flags & UPCIE_IPC_DEV_FLAG_FAILED)) {
+			printf("# FAILED: a stop of one client's use; unmaps(%u)\n",
+			       g_failed_unmaps);
+			goto out;
+		}
+		upcie_server_region_put(held);
+		upcie_server_reclaim(&srv);
+	}
+
+	// A stop that puts the last hold and reclaims: the release frees the slot
+	{
+		struct upcie_server_conn *fourth;
+		int sv4[2];
+
+		if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv4) || upcie_server_adopt(&srv, sv4[0])) {
+			goto out;
+		}
+		fourth = &srv.conns[0];
+		fourth->devs = 1;
+		map = upcie_server_map_add(fourth, UPCIE_IPC_MAP_KIND_HOST_FD, 0x400000, 4096);
+		named.region = upcie_server_region_set(fourth, map, UPCIE_IPC_DMA_MAP_FLAG_WRITE);
+		if (upcie_server_region_get(fourth, &named, UPCIE_IPC_DMA_MAP_FLAG_WRITE, &iova,
+					    &g_stop_put)) {
+			goto out;
+		}
+		upcie_server_release(&srv, fourth);
+		close(sv4[1]);
+		if (fourth->kept || fourth->maps || g_stop_put || upcie_server_reclaim(&srv)) {
+			printf("# FAILED: a stop that reclaims; kept(%d)\n", fourth->kept);
+			goto out;
+		}
+	}
+
+	// A domain that cannot stop the device: the base clears Bus Master Enable
+	{
+		char dir[] = "/tmp/upcie-test-sysfs-XXXXXX", path[256];
+		uint8_t config[64] = {0};
+		uint16_t command = PCI_COMMAND_MASTER | PCI_COMMAND_MEMORY;
+		int fd;
+
+		if (!mkdtemp(dir)) {
+			goto out;
+		}
+		snprintf(srv.devs[0].status.bdf, sizeof(srv.devs[0].status.bdf), "0000:00:01.0");
+		snprintf(path, sizeof(path), "%s/0000:00:01.0", dir);
+		mkdir(path, 0700);
+		snprintf(path, sizeof(path), "%s/0000:00:01.0/config", dir);
+		memcpy(&config[PCI_COMMAND], &command, sizeof(command));
+		fd = open(path, O_RDWR | O_CREAT, 0600);
+		if ((fd < 0) || (write(fd, config, sizeof(config)) != (ssize_t)sizeof(config))) {
+			goto out;
+		}
+		srv.pci_sysfs = dir;
+		g_stop_err = -EIO;
+		g_failed_unmaps = 0;
+		other->devs = 1;
+		map = upcie_server_map_add(other, UPCIE_IPC_MAP_KIND_HOST_FD, 0x200000, 4096);
+		named.region = upcie_server_region_set(other, map, UPCIE_IPC_DMA_MAP_FLAG_WRITE);
+		if (upcie_server_region_get(other, &named, UPCIE_IPC_DMA_MAP_FLAG_WRITE, &iova,
+					    &held)) {
+			goto out;
+		}
+		upcie_server_release(&srv, other);
+		command = 0;
+		if ((pread(fd, &command, sizeof(command), PCI_COMMAND) != sizeof(command)) ||
+		    (command != PCI_COMMAND_MEMORY) || (g_failed_unmaps != 1) || map->used ||
+		    !(srv.devs[0].status.flags & UPCIE_IPC_DEV_FLAG_FAILED)) {
+			printf("# FAILED: bus master clear; command(0x%x) unmaps(%u)\n", command,
+			       g_failed_unmaps);
+			goto out;
+		}
+		upcie_server_region_put(held);
+		upcie_server_reclaim(&srv);
+		close(fd);
+		unlink(path);
+		snprintf(path, sizeof(path), "%s/0000:00:01.0", dir);
+		rmdir(path);
+		rmdir(dir);
+		srv.pci_sysfs = NULL;
+	}
+	ret = 0;
+out:
+	close(sv[1]);
+	close(sv2[1]);
+	upcie_server_term(&srv);
+	return ret;
+}
 
 struct wait_later {
 	struct upcie_ipc_channel *chan;
@@ -3668,8 +4332,98 @@ out:
 	return ret;
 }
 
+static int g_release_err; ///< What failing_release() returns
 
+static int
+failing_release(void *UPCIE_UNUSED(arg), struct upcie_server_conn *UPCIE_UNUSED(conn))
+{
+	return g_release_err;
+}
 
+/**
+ * A release that fails, at once or later, has the base stop the client's
+ * devices before it frees the client's memory, as a held region does; when
+ * the stop fails too, the memory and the slot stay until the server ends, which
+ * frees what it kept of the client
+ */
+static int
+test_a_failed_release_stops_the_device(void)
+{
+	static struct upcie_server srv;
+	const struct {
+		const char *name;
+		int release_err, done_err, stop_err, stops, kept;
+	} cases[] = {
+		{"a release that succeeds", 0, 0, 0, 0, 0},
+		{"a release that fails", -EIO, 0, 0, 1, 0},
+		{"a release that fails later", -EINPROGRESS, -EIO, 0, 1, 0},
+		{"a release that succeeds later", -EINPROGRESS, 0, 0, 0, 0},
+		{"a release and a stop that fail", -EIO, 0, -EIO, 1, 1},
+	};
+	struct upcie_server_conn *conn = NULL;
+	struct upcie_server_map *map;
+	int ret = -1;
+
+	if (upcie_server_init(&srv)) {
+		return -1;
+	}
+	srv.ndevs = 1;
+	srv.aspaces[0].kind = UPCIE_IPC_ASPACE_KIND_IOMMUFD;
+	srv.ops.dma_unmap = failing_dma_unmap;
+	srv.pci_sysfs = "/nonexistent/upcie-test-sysfs";
+	srv.domain = (struct upcie_server_domain){
+		.arg = &srv,
+		.release = failing_release,
+		.stop = early_stop,
+		.reset = early_reset,
+	};
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+		int sv[2];
+
+		if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) ||
+		    upcie_server_adopt(&srv, sv[0])) {
+			goto out;
+		}
+		close(sv[1]);
+		conn = NULL;
+		for (int c = 0; c < UPCIE_SERVER_CONNS_MAX; ++c) {
+			conn = (srv.conns[c].sock == sv[0]) ? &srv.conns[c] : conn;
+		}
+		conn->devs = 1;
+		map = upcie_server_map_add(conn, UPCIE_IPC_MAP_KIND_HOST_FD, 0x100000, 4096);
+		if (!map) {
+			goto out;
+		}
+		g_release_err = cases[i].release_err;
+		g_stop_err = cases[i].stop_err;
+		g_stops = 0;
+		g_failed_unmaps = 0;
+		upcie_server_release(&srv, conn);
+		if ((cases[i].release_err == -EINPROGRESS) &&
+		    upcie_server_done(&srv, conn, cases[i].done_err)) {
+			goto out;
+		}
+		upcie_server_reclaim(&srv);
+		if ((g_stops != (uint32_t)cases[i].stops) || (conn->kept != cases[i].kept) ||
+		    (g_failed_unmaps != (uint32_t)!cases[i].kept) ||
+		    (cases[i].kept && !conn->maps)) {
+			printf("# FAILED: %s; stops(%u) kept(%d) unmaps(%u)\n", cases[i].name,
+			       g_stops, conn->kept, g_failed_unmaps);
+			goto out;
+		}
+		upcie_server_dev_recovered(&srv, 0);
+	}
+	// The last case's client stays kept until the server ends
+	upcie_server_term(&srv);
+	if (conn->maps || conn->kept) {
+		printf("# FAILED: the server ended with the kept client's mappings\n");
+		return -1;
+	}
+	return 0;
+out:
+	upcie_server_term(&srv);
+	return ret;
+}
 
 /**
  * A TCP socket whose close() waits LINGER_SECONDS, as a peer can send one:
@@ -4710,6 +5464,7 @@ main(void)
 		 test_channels_leave_descriptors_for_others},
 		{"the_base_keeps_what_an_owner_at_its_bound_closes",
 		 test_the_base_keeps_what_an_owner_at_its_bound_closes},
+		{"a_stopped_device_frees_the_memory", test_a_stopped_device_frees_the_memory},
 		{"term_tells_clients_before_release", test_term_tells_clients_before_release},
 		{"an_owner_at_its_close_bound_is_not_read",
 		 test_an_owner_at_its_close_bound_is_not_read},
@@ -4758,6 +5513,8 @@ main(void)
 		{"a_client_may_ask_for_its_arrangement",
 		 test_a_client_may_ask_for_its_arrangement},
 		{"mediated_needs_a_pin_limit", test_mediated_needs_a_pin_limit},
+		{"address_spaces_of_attachments_and_devices",
+		 test_address_spaces_of_attachments_and_devices},
 		{"a_delegated_client_lets_the_server_choose",
 		 test_a_delegated_client_lets_the_server_choose},
 		{"a_late_put_outlives_the_client", test_a_late_put_outlives_the_client},
@@ -4781,6 +5538,7 @@ main(void)
 		 test_a_device_the_server_opened_serves_itself},
 		{"the_mappers_of_an_address_space", test_the_mappers_of_an_address_space},
 		{"a_waiting_client_is_woken_once", test_a_waiting_client_is_woken_once},
+		{"a_failed_release_stops_the_device", test_a_failed_release_stops_the_device},
 		{"dma_map_arguments_are_checked", test_dma_map_arguments_are_checked},
 		{"an_answer_given_later_acts_as_one_given_at_once",
 		 test_an_answer_given_later_acts_as_one_given_at_once},
