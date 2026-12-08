@@ -242,15 +242,16 @@ jobs:
         if-no-files-found: warn
 
   #
-  # Build uPCIe against ROCm and run the HIP tests, which move data between an
-  # NVMe controller and the VRAM of an emulated AMD MI455X. The guest is
-  # systems-devenv's, which has ROCm, on its compute-node-emulated rig, where
-  # rocjitsu emulates the GPU. No other job has ROCm, so no other job compiles
-  # the HIP headers and tests. The guest has QEMU's intel-iommu and its kernel
-  # boots with iommu=pt, so the controller reaches VRAM by physical address
-  # while bound to uio_pci_generic and by IOVA while bound to vfio-pci.
-  # dmamem_nvme_vram_smoketest.yaml runs last, because it unbinds the GPU from
-  # amdgpu and the HIP tests need amdgpu.
+  # Build uPCIe against ROCm and run the tests that need this tree's
+  # experimental modules and a GPU, on systems-devenv's guest on its
+  # compute-node-emulated rig, where rocjitsu emulates an AMD MI455X. No other
+  # job has ROCm, so no other job compiles the HIP headers and tests. The guest
+  # has QEMU's intel-iommu and its kernel boots with iommu=pt, so the controller
+  # reaches VRAM and a registered dma-buf by physical address while bound to
+  # uio_pci_generic and by IOVA while bound to vfio-pci.
+  # dmamem_nvme_vram_smoketest.yaml moves data between the controller and the
+  # GPU's BAR, and runs last because it unbinds the GPU from amdgpu, which the
+  # other tests need.
   #
   verify-rocm:
     needs: source-archive
@@ -301,8 +302,14 @@ jobs:
     - name: CIJOE, test VRAM through physical addresses
       run: cd cijoe && cijoe tasks/hipmem_nvme.yaml $CONFIGS --monitor --output verify-rocm-test
 
+    - name: CIJOE, test a registered dma-buf through physical addresses
+      run: cd cijoe && cijoe tasks/dmabuf_registry_nvme.yaml $CONFIGS --monitor --output verify-rocm-dmabuf
+
     - name: CIJOE, test VRAM through iommu_map_pa
       run: cd cijoe && cijoe tasks/hipmem_nvme_iommu_map_pa.yaml $CONFIGS --monitor --output verify-rocm-iommu-map-pa
+
+    - name: CIJOE, test a registered dma-buf through iommu_map_pa
+      run: cd cijoe && cijoe tasks/dmabuf_registry_nvme_iommu_map_pa.yaml $CONFIGS --monitor --output verify-rocm-dmabuf-iommu-map-pa
 
     - name: CIJOE, test the GPU BAR through vfio-pci and iommufd
       run: cd cijoe && cijoe tasks/dmamem_nvme_vram_smoketest.yaml $CONFIGS --monitor --output verify-rocm-vram-bar
