@@ -81,8 +81,8 @@ The descriptions below follow the bottom-up layering.
   it; the module must also be loaded at runtime for the import to succeed.
 
   The GPU memory helpers (`cudamem_heap.h`, `cudamem_mapping.h`,
-  `hipmem_heap.h`) all reach their physical addresses through this path, so
-  they carry the same dependency.
+  `hipmem_heap.h`) and `dmamem_dmabuf_registry.h` all reach their physical
+  addresses through this path, so they carry the same dependency.
 
 ## DMA memory
 
@@ -100,13 +100,25 @@ The descriptions below follow the bottom-up layering.
   refcounted backing. Registration and removal are not thread-safe and the
   consumer serialises them; translation is lock-free.
 
-`dmamem_heap.h`, `dmamem_hostmem.h`, `dmamem_cuda.h`, `dmamem_hip.h`,
-`dmamem_memfd.h`, `dmamem_dmabuf.h`, `dmamem_udmabuf.h`, `dmamem_vaddr.h`
+`dmamem_heap.h`, `dmamem_hostmem.h`, `dmamem_memfd.h`, `dmamem_dmabuf.h`,
+`dmamem_udmabuf.h`, `dmamem_vaddr.h`
 : A suballocating heap over a dmamem, and the constructors for the flavours:
-  hugepages, CUDA and HIP allocations, a memfd, mapped in an IOAS or held for
-  a device emulated in software and exported through udmabuf, an existing
-  dma-buf, any memory by its address, and a range of an IOAS that someone else
-  mapped.
+  hugepages, a memfd, mapped in an IOAS or held for a device emulated in
+  software and exported through udmabuf, an existing dma-buf, any memory by
+  its address, and a range of an IOAS that someone else mapped.
+
+`dmamem_cuda.h`, `dmamem_hip.h`
+: Registry backends for device memory that CUDA and HIP allocate, which put
+  the physical addresses of the allocations in the LUT.
+
+`dmamem_dmabuf_registry.h`
+: **Experimental.** A registry whose registrations are dma-bufs that the
+  program exported itself, from host memory or from a device such as a GPU,
+  each described by a `struct upcie_mem_info` and registered with
+  `dmamem_register_dmabuf()`. This registry calls no GPU runtime: the program
+  allocates with its runtime and exports the dma-buf. The LUT holds the
+  physical addresses that `dmabuf_import` resolves, or, through
+  `dmamem_iommu_map_pa.h`, IOVAs.
 
 `dmamem_iommu_map_pa.h`
 : **Experimental.** Decorates a `dmamem_registry` backend so its allocations are
@@ -116,7 +128,9 @@ The descriptions below follow the bottom-up layering.
   resolves to IOVAs, not to the physical addresses one otherwise holds.
   Translation and the submit path are unchanged, so a backend serves both
   `iommu=pt/off` and an enforcing IOMMU with one implementation; see
-  `dmamem_from_cuda_iommu_map_pa()` and `dmamem_from_hip_iommu_map_pa()`. IOVAs
+  `dmamem_from_cuda_iommu_map_pa()`, `dmamem_from_hip_iommu_map_pa()`, and
+  `dmamem_from_iommu_map_pa()` with the callbacks of
+  `dmamem_dmabuf_registry.h`. IOVAs
   come from a caller-reserved window the domain's owner must be kept out of:
   `dmamem_iommu_map_pa_reserve_window()` under iommufd, once the target device
   is attached, or a window above installed RAM by convention under a type1
