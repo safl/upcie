@@ -94,8 +94,8 @@ The descriptions below follow the bottom-up layering.
   refcounted backing. Registration and removal are not thread-safe and the
   consumer serialises them; translation is lock-free.
 
-`dmamem_heap.h`, `dmamem_hostmem.h`, `dmamem_cuda.h`, `dmamem_hip.h`,
-`dmamem_memfd.h`, `dmamem_dmabuf.h`
+`dmamem_heap.h`, `dmamem_hostmem.h`, `dmamem_memfd.h`, `dmamem_dmabuf.h`,
+`dmamem_udmabuf.h`, `dmamem_vaddr.h`
 : A suballocating heap over a dmamem, and the constructors for the flavours:
   hugepages, CUDA and HIP allocations, a memfd, and an existing dma-buf.
 

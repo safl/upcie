@@ -90,6 +90,7 @@ extern "C" {
 #include <upcie/dmamem_memfd.h>
 #include <upcie/dmamem_dmabuf.h>
 #include <upcie/dmamem_udmabuf.h>
+#include <upcie/dmamem_vaddr.h>
 #include <upcie/dmamem_hostmem.h>
 #include <upcie/dmamem_heap.h>
 
