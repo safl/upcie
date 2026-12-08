@@ -1,5 +1,8 @@
-# upcie-nvme: the one NVMe controller uPCIe's tests drive, on a root port of its
-# own, so at 0000:01:00.0, which upcie.dut.nvme_bdf names. Booted by
+# upcie-nvme: the NVMe controller uPCIe's tests drive, on a root port of its own,
+# so at 0000:01:00.0, which upcie.dut.nvme_bdf names. A second controller, at
+# 0000:02:00.0, has a 64 MiB controller memory buffer: device memory that
+# vfio-pci can export as a dma-buf, which IOMMU_IOAS_MAP_FILE takes, unlike a
+# udmabuf, and which test_dmamem_vfio_bar.py maps. Booted by
 # systems-devenv's rig scripts, from its host container; see
 # /opt/systems-devenv/cijoe/scripts/rig.py there for the format.
 
@@ -11,3 +14,12 @@ serial = "beef0000"
 drives = ["id=nvme0n1,file={{ local.env.HOME }}/guests/upcie-nvme/nvme0n1.img,format=raw,if=none,discard=on,detect-zeroes=unmap"]
 children = ["nvme-ns,drive=nvme0n1,nsid=1,logical_block_size=4096,physical_block_size=4096"]
 image = {path = "{{ local.env.HOME }}/guests/upcie-nvme/nvme0n1.img", size = "8G"}
+
+[rig.devices.nvme1]
+provider = "qemu"
+labels = ["nvm"]
+device = "nvme,mdts=7,ioeventfd=on,cmb_size_mb=64"
+serial = "beef0001"
+drives = ["id=nvme1n1,file={{ local.env.HOME }}/guests/upcie-nvme/nvme1n1.img,format=raw,if=none,discard=on,detect-zeroes=unmap"]
+children = ["nvme-ns,drive=nvme1n1,nsid=1,logical_block_size=4096,physical_block_size=4096"]
+image = {path = "{{ local.env.HOME }}/guests/upcie-nvme/nvme1n1.img", size = "8G"}
