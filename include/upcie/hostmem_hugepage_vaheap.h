@@ -16,6 +16,7 @@
  * - hostmem_hugepage_vaheap_alloc() / hostmem_hugepage_vaheap_alloc_aligned() /
  * hostmem_hugepage_vaheap_alloc_array()
  * - hostmem_hugepage_vaheap_free()
+ * - hostmem_hugepage_vaheap_used()
  *
  * The allocators return a pointer, or NULL with errno set, as malloc() does.
  * The memory of an allocation is not zeroed, except that the hugepages are
@@ -229,4 +230,17 @@ hostmem_hugepage_vaheap_free(struct hostmem_hugepage_vaheap *vaheap, void *ptr)
 	}
 
 	upcie_heap_free(&vaheap->heap, offset);
+}
+
+/**
+ * Return the sum of the sizes of the heap's allocations
+ *
+ * For an allocation requested as a number of bytes, the sum includes that number rounded up to a
+ * multiple of the heap's default alignment. For an array, the sum includes elem_count * elem_size.
+ * The gap before an aligned allocation is a free block, which the sum does not include.
+ */
+static inline size_t
+hostmem_hugepage_vaheap_used(const struct hostmem_hugepage_vaheap *vaheap)
+{
+	return vaheap ? upcie_heap_used(&vaheap->heap) : 0;
 }

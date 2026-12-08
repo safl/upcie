@@ -375,6 +375,50 @@ test_alloc_fails_above_the_granule(void)
 }
 
 /**
+ * dmamem_heap_used() counts the blocks that are allocated, and none that are free
+ */
+static int
+test_used_counts_allocations(void)
+{
+	struct dmamem_heap heap;
+	struct dmamem dmem;
+	size_t a, b, used_a, used_b;
+
+	heap_lut_init(&dmem, &heap);
+
+	if (dmamem_heap_used(&heap) || dmamem_heap_used(NULL)) {
+		printf("FAILED: dmamem_heap_used() of an empty heap or of NULL is not 0\n");
+		return 1;
+	}
+
+	assert(!dmamem_heap_alloc(&heap, 5000, &a));
+	used_a = dmamem_heap_used(&heap);
+	assert(!dmamem_heap_alloc(&heap, 3 * 4096, &b));
+	used_b = dmamem_heap_used(&heap) - used_a;
+	if ((used_a < 5000) || (used_b < 3 * 4096)) {
+		printf("FAILED: %zu and %zu bytes in use for 5000 and 12288\n", used_a, used_b);
+		return 1;
+	}
+
+	dmamem_heap_free(&heap, a);
+	if (dmamem_heap_used(&heap) != used_b) {
+		printf("FAILED: %zu bytes in use after the free, not %zu\n",
+		       dmamem_heap_used(&heap), used_b);
+		return 1;
+	}
+	dmamem_heap_free(&heap, b);
+	if (dmamem_heap_used(&heap)) {
+		printf("FAILED: bytes in use after every block was freed\n");
+		return 1;
+	}
+
+	dmamem_heap_term(&heap);
+
+	printf("PASSED: dmamem_heap_used() counts the allocated blocks\n");
+	return 0;
+}
+
+/**
  * A size near SIZE_MAX fails with -ENOMEM and leaves the freelist unchanged,
  * also when the size plus the gap to the next aligned offset exceeds SIZE_MAX.
  */
@@ -472,6 +516,9 @@ main(void)
 		return 1;
 	}
 	if (test_alloc_fails_above_the_granule()) {
+		return 1;
+	}
+	if (test_used_counts_allocations()) {
 		return 1;
 	}
 
