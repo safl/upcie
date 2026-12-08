@@ -48,7 +48,7 @@
 #define DOMAIN_NO_ABORT 'N'
 #define DOMAIN_FDS_LOW 'L'   ///< RLIMIT_NOFILE a few channels above what the server holds
 #define DOMAIN_FDS_HIGH 'R'  ///< RLIMIT_NOFILE as it was
-#define DOMAIN_FDS_PROBE 'P' ///< Open as many descriptors as the server may park and receive
+#define DOMAIN_FDS_PROBE 'P' ///< Open as many descriptors as the server may accept and receive
 #define CHANNEL_REFUSE 0xee ///< A CHANNEL_CREATE payload the test domain refuses
 
 #define OP_FILL 1  ///< The device writes pattern into the range
@@ -299,12 +299,12 @@ test_handle(void *UPCIE_UNUSED(arg), struct upcie_server_conn *UPCIE_UNUSED(conn
 		}
 		getrlimit(RLIMIT_NOFILE, &was);
 		rl = was;
-		rl.rlim_cur = nopen + UPCIE_SERVER_FDS_RESERVE + UPCIE_SERVER_PARKED_MAX + 4;
+		rl.rlim_cur = nopen + UPCIE_SERVER_FDS_RESERVE + 4;
 		setrlimit(RLIMIT_NOFILE, &rl);
 		break;
 	}
 	case DOMAIN_FDS_PROBE: {
-		static int fds[UPCIE_SERVER_PARKED_MAX + UPCIE_SERVER_CONNS_MAX + UPCIE_IPC_RECV_FDS_MAX];
+		static int fds[UPCIE_SERVER_CONNS_MAX + UPCIE_IPC_RECV_FDS_MAX];
 		int n = 0, err = 0;
 
 		for (; n < (int)(sizeof(fds) / sizeof(*fds)); ++n) {
@@ -1364,9 +1364,9 @@ test_channels_leave_descriptors_for_others(void)
 		printf("# FAILED: %d channels under a low limit; err(%d)\n", n, err);
 		goto out;
 	}
-	// Room for every descriptor the base may park, and a client's message besides
+	// Room for a socket of every connection, and a client's message besides
 	if (domain_send(&c.conn, DOMAIN_FDS_PROBE, NULL)) {
-		printf("# FAILED: the channels took the room for parked descriptors\n");
+		printf("# FAILED: the channels took the room for connections\n");
 		goto out;
 	}
 	if (client_open(&other, 0) ||
@@ -4140,6 +4140,40 @@ full_closes(void *UPCIE_UNUSED(arg), uid_t owner)
 }
 
 /**
+ * The base keeps room for descriptors it may park only when it parks, with
+ * fd_close_full, so that a server without it gives channels at the default
+ * limit of 1024
+ */
+static int
+test_room_for_parked_descriptors_only_with_fd_close_full(void)
+{
+	static struct upcie_server srv;
+	struct rlimit was, rl;
+	int without, with;
+
+	if (upcie_server_init(&srv) || getrlimit(RLIMIT_NOFILE, &was)) {
+		return -1;
+	}
+	rl = was;
+	rl.rlim_cur = (was.rlim_max < 1024) ? was.rlim_max : 1024;
+	if (setrlimit(RLIMIT_NOFILE, &rl)) {
+		upcie_server_term(&srv);
+		return -1;
+	}
+	without = upcie_server_fds_room(&srv);
+	srv.fd_close_full = full_closes;
+	with = upcie_server_fds_room(&srv);
+	setrlimit(RLIMIT_NOFILE, &was);
+	upcie_server_term(&srv);
+	if (!without || with) {
+		printf("# FAILED: room at 1024 without fd_close_full(%d), with it(%d)\n", without,
+		       with);
+		return -1;
+	}
+	return 0;
+}
+
+/**
  * The base reads no connection whose owner's closes are at the bound, and
  * reads the others; it reads none while what it keeps of owners at their
  * bound could fill with one message
@@ -5056,6 +5090,8 @@ main(void)
 		{"term_tells_clients_before_release", test_term_tells_clients_before_release},
 		{"an_owner_at_its_close_bound_is_not_read",
 		 test_an_owner_at_its_close_bound_is_not_read},
+		{"room_for_parked_descriptors_only_with_fd_close_full",
+		 test_room_for_parked_descriptors_only_with_fd_close_full},
 		{"a_mediated_client_gets_no_physical_address",
 		 test_a_mediated_client_gets_no_physical_address},
 		{"dma_map_needs_the_device_and_its_policy",

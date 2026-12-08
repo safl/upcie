@@ -2506,14 +2506,14 @@ upcie_server_device_info(struct upcie_server *srv, struct upcie_server_conn *con
  * UPCIE_SERVER_FDS_RESERVE, the descriptors the base may yet park and those
  * fd_close may yet hold, below RLIMIT_NOFILE, so that one user's channels
  * cannot keep the server from accepting and receiving for every other user.
- * A server that gives channels therefore raises RLIMIT_NOFILE above the
- * default soft limit of 1024.
+ * The base parks only with fd_close_full, so a server with it raises
+ * RLIMIT_NOFILE above the default soft limit of 1024 to give channels.
  */
 static inline int
 upcie_server_fds_room(const struct upcie_server *srv)
 {
-	const uint64_t need = UPCIE_SERVER_FDS_RESERVE + (UPCIE_SERVER_PARKED_MAX - srv->nparked) +
-			      (uint64_t)srv->fd_close_max;
+	const uint64_t parkable = srv->fd_close_full ? UPCIE_SERVER_PARKED_MAX - srv->nparked : 0;
+	const uint64_t need = UPCIE_SERVER_FDS_RESERVE + parkable + (uint64_t)srv->fd_close_max;
 	struct rlimit rl;
 	uint64_t nopen = 0;
 	DIR *dir;
