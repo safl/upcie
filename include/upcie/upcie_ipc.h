@@ -1167,12 +1167,183 @@ upcie_ipc_conn_device_info(struct upcie_ipc_conn *conn, uint32_t dev_index,
 }
 
 
+/**
+ * Get a region's information and capabilities, and its descriptor
+ *
+ * @param conn The connection
+ * @param dev_index The device
+ * @param index The region, as VFIO_PCI_BAR0_REGION_INDEX
+ * @param info Buffer for struct vfio_region_info and the capabilities after it
+ * @param info_nbytes Its length; info->argsz is set from it
+ * @param fd Set to the region's descriptor, or -1 when none came
+ *
+ * @return 0 on success, -ENOSPC when the capabilities do not fit, with
+ *         info->argsz the length needed, negative errno as
+ *         upcie_ipc_conn_request()
+ */
+static inline int
+upcie_ipc_conn_region_info(struct upcie_ipc_conn *conn, uint32_t dev_index, uint32_t index,
+			   struct vfio_region_info *info, size_t info_nbytes, int *fd)
+{
+	size_t nbytes = sizeof(struct upcie_ipc_hdr) + info_nbytes;
+	struct upcie_ipc_region_info *msg;
+	int fds[UPCIE_IPC_FDS_MAX];
+	uint32_t nfds = 0;
+	int err;
+
+	*fd = -1;
+	if ((info_nbytes < sizeof(*info)) || (nbytes > conn->msg_nbytes_max)) {
+		return -EINVAL;
+	}
+
+	msg = calloc(1, nbytes);
+	if (!msg) {
+		return -ENOMEM;
+	}
+	msg->hdr.op = UPCIE_IPC_OP_DEVICE_GET_REGION_INFO;
+	msg->hdr.nbytes = sizeof(msg->hdr) + sizeof(msg->info);
+	msg->hdr.dev_index = dev_index;
+	msg->info.argsz = info_nbytes;
+	msg->info.index = index;
+
+	err = upcie_ipc_conn_request(conn, &msg->hdr, nbytes, NULL, 0, fds, &nfds);
+	if (!err && (nfds > 1)) {
+		upcie_ipc_fds_close(fds, &nfds);
+		err = -EPROTO;
+	}
+	if (!err && (msg->hdr.nbytes < sizeof(*msg))) {
+		upcie_ipc_fds_close(fds, &nfds);
+		err = -EPROTO;
+	}
+	if (!err) {
+		size_t got = msg->hdr.nbytes - sizeof(msg->hdr);
+
+		memcpy(info, &msg->info, got);
+		if (msg->info.argsz > info_nbytes) {
+			upcie_ipc_fds_close(fds, &nfds);
+			err = -ENOSPC;
+		} else if (msg->info.argsz > got) {
+			upcie_ipc_fds_close(fds, &nfds);
+			err = -EPROTO;
+		} else if (nfds) {
+			*fd = fds[0];
+		}
+	}
+	free(msg);
+
+	return err;
+}
+
+/**
+ * Reset a device, as VFIO_DEVICE_RESET
+ *
+ * A server resets a device only for a client that is its only user.
+ *
+ * @return 0 on success, -EBUSY when another client uses the device, negative
+ *         errno as upcie_ipc_conn_request()
+ */
+static inline int
+upcie_ipc_conn_device_reset(struct upcie_ipc_conn *conn, uint32_t dev_index)
+{
+	struct upcie_ipc_hdr msg = {
+		.op = UPCIE_IPC_OP_DEVICE_RESET, .nbytes = sizeof(msg), .dev_index = dev_index};
+
+	return upcie_ipc_conn_request(conn, &msg, sizeof(msg), NULL, 0, NULL, NULL);
+}
 
 
 
+/**
+ * Attach to a device, and receive the heap and the address space
+ *
+ * @param conn The connection
+ * @param dev_index The device
+ * @param arrangement The enum upcie_ipc_arrangement to ask for, or 0 for the
+ *                    server's choice; the reply's arrangement is the one given
+ * @param attach Filled from the reply
+ * @param heap_fd Set to the heap's memfd, or -1 when none came
+ * @param aspace_fd Set to the address space's descriptor, or -1 when none came
+ *
+ * @return 0 on success, -ENODEV for a device the server does not hold,
+ *         -EPERM when the server does not give UPCIE_IPC_ARRANGEMENT_DELEGATED,
+ *         as asked for, or at all while it has a heap it cannot seal, -EINVAL when it
+ *         differs from that of an earlier attach, -EPROTO when the
+ *         descriptors do not match the reply, an errno of the server's
+ *         domain, as -EBUSY or -EDQUOT, or a negative errno as
+ *         upcie_ipc_conn_request(); on error no descriptor is left open
+ */
+static inline int
+upcie_ipc_conn_attach_as(struct upcie_ipc_conn *conn, uint32_t dev_index, uint8_t arrangement,
+			 struct upcie_ipc_attach *attach, int *heap_fd, int *aspace_fd)
+{
+	int fds[UPCIE_IPC_FDS_MAX];
+	uint32_t nfds = 0, want;
+	int err;
 
+	*heap_fd = -1;
+	*aspace_fd = -1;
+	memset(attach, 0, sizeof(*attach));
+	attach->hdr.op = UPCIE_IPC_OP_ATTACH;
+	attach->hdr.nbytes = sizeof(*attach);
+	attach->hdr.dev_index = dev_index;
+	attach->arrangement = arrangement;
 
+	err = upcie_ipc_conn_request(conn, &attach->hdr, sizeof(*attach), NULL, 0, fds, &nfds);
+	if (err) {
+		return err;
+	}
+	want = (attach->heap_nbytes ? 1 : 0) + (attach->aspace_fd ? 1 : 0);
+	if ((attach->hdr.nbytes < sizeof(*attach)) || (nfds != want) ||
+	    (attach->aspace_kind < UPCIE_IPC_ASPACE_KIND_NONE) ||
+	    (attach->aspace_kind > UPCIE_IPC_ASPACE_KIND_DEVICE) ||
+	    (attach->iova_policy < UPCIE_IPC_IOVA_POLICY_PHYS) ||
+	    (attach->iova_policy > UPCIE_IPC_IOVA_POLICY_ALLOC) ||
+	    (attach->arrangement < UPCIE_IPC_ARRANGEMENT_DELEGATED) ||
+	    (attach->arrangement > UPCIE_IPC_ARRANGEMENT_MEDIATED) ||
+	    upcie_ipc_str_check(attach->bdf, sizeof(attach->bdf))) {
+		upcie_ipc_fds_close(fds, &nfds);
+		return -EPROTO;
+	}
+	if (attach->heap_nbytes) {
+		*heap_fd = fds[0];
+	}
+	if (attach->aspace_fd) {
+		*aspace_fd = fds[nfds - 1];
+	}
 
+	return 0;
+}
+
+/**
+ * Attach to a device in the arrangement the server chooses; see
+ * upcie_ipc_conn_attach_as()
+ */
+static inline int
+upcie_ipc_conn_attach(struct upcie_ipc_conn *conn, uint32_t dev_index,
+		      struct upcie_ipc_attach *attach, int *heap_fd, int *aspace_fd)
+{
+	return upcie_ipc_conn_attach_as(conn, dev_index, 0, attach, heap_fd, aspace_fd);
+}
+
+/**
+ * End the attachment to a device
+ *
+ * The client destroys its channels on the device first. Its mappings and heap
+ * allocations stay, as they belong to the address space and the connection. A
+ * removed device keeps its index for the client until it detaches or closes.
+ *
+ * @return 0 on success, -EPERM when the client is not attached, -EBUSY while
+ *         it has channels on the device or the domain still holds something
+ *         of the client's for it, negative errno as upcie_ipc_conn_request()
+ */
+static inline int
+upcie_ipc_conn_detach(struct upcie_ipc_conn *conn, uint32_t dev_index)
+{
+	struct upcie_ipc_hdr hdr = {
+		.op = UPCIE_IPC_OP_DETACH, .nbytes = sizeof(hdr), .dev_index = dev_index};
+
+	return upcie_ipc_conn_request(conn, &hdr, sizeof(hdr), NULL, 0, NULL, NULL);
+}
 
 
 

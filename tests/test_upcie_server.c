@@ -148,6 +148,18 @@ test_admit(void *UPCIE_UNUSED(arg), const struct ucred *UPCIE_UNUSED(cred))
 	return UPCIE_SERVER_ADMIT_FULL;
 }
 
+static int
+test_attach(void *UPCIE_UNUSED(arg), struct upcie_server_conn *UPCIE_UNUSED(conn),
+	    uint32_t UPCIE_UNUSED(dev_index), uint8_t UPCIE_UNUSED(arrangement))
+{
+	if (g_refuse_attach) {
+		g_refuse_attach = 0;
+		return -EDQUOT;
+	}
+	g_counts.attaches += 1;
+
+	return 0;
+}
 
 
 
@@ -263,11 +275,35 @@ test_readable(void *UPCIE_UNUSED(arg), struct upcie_server_conn *conn)
 	return conn != g_hold_conn;
 }
 
+static int
+test_region_info(void *UPCIE_UNUSED(arg), uint32_t UPCIE_UNUSED(dev_index),
+		 struct vfio_region_info *info, size_t UPCIE_UNUSED(info_nbytes), int *fd)
+{
+	if (info->index != VFIO_PCI_BAR0_REGION_INDEX) {
+		return -EINVAL;
+	}
+	memset(info, 0, sizeof(*info));
+	info->argsz = sizeof(*info);
+	info->index = VFIO_PCI_BAR0_REGION_INDEX;
+	info->flags = VFIO_REGION_INFO_FLAG_READ | VFIO_REGION_INFO_FLAG_WRITE |
+		      VFIO_REGION_INFO_FLAG_MMAP;
+	info->size = SERVER_BAR0_NBYTES;
+	*fd = g_bar0;
+
+	return sizeof(*info);
+}
 
 #define SERVER_EXPORT_NBYTES 4096 ///< The domain exports the first page of BAR0 alone
 
 
 
+static int
+test_reset(void *UPCIE_UNUSED(arg), uint32_t UPCIE_UNUSED(dev_index))
+{
+	g_counts.resets += 1;
+
+	return 0;
+}
 
 static int
 test_release(void *UPCIE_UNUSED(arg), struct upcie_server_conn *conn)
@@ -403,7 +439,10 @@ serve(void)
 		.name = SERVER_DOMAIN,
 		.observable = 1,
 		.handle = test_handle,
+		.region_info = test_region_info,
+		.reset = test_reset,
 		.release = test_release,
+		.attach = test_attach,
 		.status = test_status,
 		.device_info = test_device_info,
 		.readable = test_readable,
@@ -470,7 +509,31 @@ conn_status(struct upcie_ipc_conn *conn, uint8_t *buf, size_t nbytes)
 	return status;
 }
 
+/**
+ * Wait until the server lists nclients clients, since it sees a disconnect
+ * only when it next polls
+ */
+static struct upcie_ipc_status *
+conn_status_clients(struct upcie_ipc_conn *conn, uint8_t *buf, size_t nbytes, uint16_t nclients)
+{
+	for (int i = 0; i < 1000; ++i) {
+		struct upcie_ipc_status *status = conn_status(conn, buf, nbytes);
 
+		if (!status || (status->nclients == nclients)) {
+			return status;
+		}
+		usleep(1000);
+	}
+
+	printf("# FAILED: the server did not come to %u clients\n", nclients);
+	return NULL;
+}
+
+static const struct counts *
+status_counts(const struct upcie_ipc_status *status)
+{
+	return (const void *)((const uint8_t *)status + status->nbytes);
+}
 
 static int
 test_version_names_the_domain(void)
@@ -496,10 +559,144 @@ test_version_names_the_domain(void)
 
 
 
+/**
+ * A client detaches from a device marked failed, which the server answers EIO
+ * for the commands that use it
+ */
+static int
+test_a_failed_device_is_detached(void)
+{
+	static struct upcie_server srv;
+	struct upcie_ipc_hdr detach = {.op = UPCIE_IPC_OP_DETACH,
+				       .nbytes = sizeof(detach),
+				       .flags = UPCIE_IPC_HDR_TYPE_COMMAND};
+	struct upcie_server_conn *conn = &srv.conns[0];
+	int reply_fds[UPCIE_IPC_FDS_MAX];
+	uint32_t reply_nfds = 0;
+	int n;
+
+	if (upcie_server_init(&srv)) {
+		return -1;
+	}
+	srv.ndevs = 1;
+	srv.devs[0].status.flags = UPCIE_IPC_DEV_FLAG_FAILED;
+	conn->arranged = 1;
+	conn->devs = 1;
+	conn->fds_max = UPCIE_IPC_FDS_MAX;
+	n = upcie_server_dispatch(&srv, conn, &detach, NULL, 0, reply_fds, &reply_nfds);
+	upcie_server_term(&srv);
+	if ((n != (int)sizeof(detach)) || conn->devs) {
+		printf("# FAILED: detach from a failed device; n(%d) devs(0x%" PRIx64 ")\n", n,
+		       (uint64_t)conn->devs);
+		return -1;
+	}
+
+	return 0;
+}
+
+static int
+test_reset_waits_for_the_only_user(void)
+{
+	static uint8_t buf[SERVER_MSG_NBYTES_MAX];
+	struct upcie_ipc_attach attach;
+	struct upcie_ipc_conn a, b;
+	struct upcie_ipc_status *status;
+	int err, heap_fd, aspace_fd, resets;
+
+	if (conn_open(&a) || conn_open(&b)) {
+		return -1;
+	}
+	for (int i = 0; i < 2; ++i) {
+		err = upcie_ipc_conn_attach(i ? &b : &a, 0, &attach, &heap_fd, &aspace_fd);
+		if (err) {
+			printf("# FAILED: attach; err(%d)\n", err);
+			return -1;
+		}
+		close(heap_fd);
+		close(aspace_fd);
+	}
+
+	err = upcie_ipc_conn_device_reset(&a, 0);
+	if (err != -EBUSY) {
+		printf("# FAILED: reset of a shared device; err(%d)\n", err);
+		return -1;
+	}
+
+	upcie_ipc_conn_close(&b);
+	status = conn_status_clients(&a, buf, sizeof(buf), 1);
+	if (!status) {
+		return -1;
+	}
+	resets = status_counts(status)->resets;
+
+	err = upcie_ipc_conn_device_reset(&a, 0);
+	status = conn_status(&a, buf, sizeof(buf));
+	if (err || !status || (status_counts(status)->resets != resets + 1)) {
+		printf("# FAILED: reset by the only user; err(%d)\n", err);
+		return -1;
+	}
+	upcie_ipc_conn_close(&a);
+
+	return 0;
+}
 
 
 
+static int
+test_observer_reads_only(void)
+{
+	static uint8_t buf[SERVER_MSG_NBYTES_MAX];
+	uint8_t cmd[sizeof(struct upcie_ipc_hdr) + 1] = {0};
+	struct upcie_ipc_hdr *msg = (void *)cmd;
+	uint64_t dbuf[DEV_INFO_NBYTES / 8] = {0};
+	struct upcie_ipc_attach attach;
+	struct upcie_ipc_status *status;
+	struct upcie_ipc_conn a, obs;
+	int err, heap_fd, aspace_fd, found = 0;
 
+	if (conn_open(&a)) {
+		return -1;
+	}
+	msg->op = UPCIE_IPC_OP_DOMAIN;
+	msg->nbytes = sizeof(cmd);
+	cmd[sizeof(*msg)] = DOMAIN_ADMIT_OBSERVER;
+	err = upcie_ipc_conn_request(&a, msg, sizeof(cmd), NULL, 0, NULL, NULL);
+	if (err || conn_open(&obs)) {
+		printf("# FAILED: asking for an observer; err(%d)\n", err);
+		return -1;
+	}
+	if (!(obs.flags & UPCIE_IPC_VERSION_FLAG_OBSERVER)) {
+		printf("# FAILED: version did not say observer; flags(0x%x)\n", obs.flags);
+		return -1;
+	}
+
+	err = upcie_ipc_conn_attach(&obs, 0, &attach, &heap_fd, &aspace_fd);
+	if ((err != -EPERM) || (heap_fd != -1)) {
+		printf("# FAILED: an observer attached; err(%d)\n", err);
+		return -1;
+	}
+	err = upcie_ipc_conn_device_info(&obs, 0, (void *)dbuf, sizeof(dbuf));
+	status = conn_status(&obs, buf, sizeof(buf));
+	if (err || !status) {
+		printf("# FAILED: an observer read nothing; err(%d)\n", err);
+		return -1;
+	}
+	for (uint16_t i = 0; i < status->nclients; ++i) {
+		struct upcie_ipc_status_client *c =
+			upcie_ipc_status_entry(status, UPCIE_IPC_STATUS_PART_CLIENT, i);
+
+		found += (c->flags & UPCIE_IPC_CLIENT_FLAG_OBSERVER) ? 1 : 0;
+	}
+	if (found != 1) {
+		printf("# FAILED: the status lists %d observers\n", found);
+		return -1;
+	}
+
+	upcie_ipc_conn_close(&obs);
+	upcie_ipc_conn_close(&a);
+
+	return 0;
+}
 
 static int
 domain_send(struct upcie_ipc_conn *conn, char what)
@@ -1461,6 +1658,38 @@ foreign_socket(uid_t uid)
 }
 
 /**
+ * A client that has not attached gets EPERM for DEVICE_RESET of a device that has not failed, and
+ * the device is not reset
+ */
+static int
+test_reset_needs_an_attachment(void)
+{
+	static uint8_t buf[SERVER_MSG_NBYTES_MAX];
+	struct upcie_ipc_status *status;
+	struct upcie_ipc_conn a;
+	int err, resets;
+
+	if (conn_open(&a)) {
+		return -1;
+	}
+	status = conn_status(&a, buf, sizeof(buf));
+	if (!status) {
+		return -1;
+	}
+	resets = status_counts(status)->resets;
+
+	err = upcie_ipc_conn_device_reset(&a, 0);
+	status = conn_status(&a, buf, sizeof(buf));
+	if ((err != -EPERM) || !status || (status_counts(status)->resets != resets)) {
+		printf("# FAILED: reset without an attachment; err(%d)\n", err);
+		return -1;
+	}
+	upcie_ipc_conn_close(&a);
+
+	return 0;
+}
+
+/**
  * Without an admit callback, the server refuses a peer of another uid, as
  * the kernel reports it, and hands its socket to fd_close as that uid's
  */
@@ -1520,6 +1749,10 @@ main(void)
 		{"a_failed_post_ends_the_connection", test_a_failed_post_ends_the_connection},
 		{"posting_reads_notices_meanwhile", test_posting_reads_notices_meanwhile},
 		{"the_end_waits_behind_notices", test_the_end_waits_behind_notices},
+		{"reset_needs_an_attachment", test_reset_needs_an_attachment},
+		{"reset_waits_for_the_only_user", test_reset_waits_for_the_only_user},
+		{"a_failed_device_is_detached", test_a_failed_device_is_detached},
+		{"observer_reads_only", test_observer_reads_only},
 		{"another_user_is_refused_by_default", test_another_user_is_refused_by_default},
 		{"failed_version_closes", test_failed_version_closes},
 		{"a_domain_checks_the_device_as_the_base_does",
