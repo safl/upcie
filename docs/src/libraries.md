@@ -57,6 +57,13 @@ The descriptions below follow the bottom-up layering.
   the function, and describe the device and its regions as
   `VFIO_DEVICE_GET_INFO` and `VFIO_DEVICE_GET_REGION_INFO` do.
 
+`upcie_aspace.h`
+: The address space in which a driver opens its devices and allocates the
+  memory for their DMA: the IOAS of an iommufd, a type1 container, or none, in
+  which devices access memory at its physical address. The devices of one IOMMU
+  group must be opened in one address space. An address space can also contain
+  more hugepage memory and dma-bufs, such as the BAR of a peer device.
+
 ## Host memory
 
 `hostmem.h`
