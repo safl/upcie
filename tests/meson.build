@@ -68,6 +68,9 @@ endforeach
 
 # Pure host-memory tests needing threads
 thread_test_sources = files(
+  'test_upcie_server.c',
+  'test_upcie_server_listen.c',
+  'test_upcie_server_status.c',
 )
 foreach src : thread_test_sources
   exe = executable(
