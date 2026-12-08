@@ -21,6 +21,8 @@ test_sources = files(
   'test_dmamem_heap.c',
   'test_dmamem_registry.c',
   'test_dmamem_shared_hostmem.c',
+  'test_upcie_ring.c',
+  'test_upcie_ring_alone.c',
   'test_upcie_mem.c',
   'test_dmamem_iommu_map_pa_unwind.c',
 )
@@ -34,6 +36,8 @@ hwfree_tests = [
   'test_dmamem_heap',
   'test_dmamem_registry',
   'test_dmamem_dmabuf_registry',
+  'test_upcie_ring',
+  'test_upcie_ring_alone',
   'test_upcie_mem',
   'test_dmamem_iommu_map_pa_unwind',
 ]
@@ -65,3 +69,18 @@ foreach src : thread_test_sources
   test(fs.stem(src), exe)
 endforeach
 
+# upcie_ring.h as OpenCL C, as a GPU kernel includes it
+clang = find_program('clang', required: false)
+if clang.found()
+  foreach std : ['CL1.2', 'CL3.0']
+    test(
+      'test_upcie_ring_opencl_' + std.replace('.', ''),
+      clang,
+      args: [
+        '-x', 'cl', '-cl-std=' + std, '-fsyntax-only', '-Werror',
+        '-I', meson.project_source_root() / 'include',
+        meson.current_source_dir() / 'test_upcie_ring.cl',
+      ],
+    )
+  endforeach
+endif
