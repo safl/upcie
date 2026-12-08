@@ -4003,7 +4003,8 @@ failing_release(void *UPCIE_UNUSED(arg), struct upcie_server_conn *UPCIE_UNUSED(
 /**
  * A release that fails, at once or later, has the base stop the client's
  * devices before it frees the client's memory, as a held region does; when
- * the stop fails too, the memory and the slot stay until the server ends
+ * the stop fails too, the memory and the slot stay until the server ends, which
+ * frees what it kept of the client
  */
 static int
 test_a_failed_release_stops_the_device(void)
@@ -4072,7 +4073,13 @@ test_a_failed_release_stops_the_device(void)
 		}
 		upcie_server_dev_recovered(&srv, 0);
 	}
-	ret = 0;
+	// The last case's client stays kept until the server ends
+	upcie_server_term(&srv);
+	if (conn->maps || conn->kept) {
+		printf("# FAILED: the server ended with the kept client's mappings\n");
+		return -1;
+	}
+	return 0;
 out:
 	upcie_server_term(&srv);
 	return ret;

@@ -2219,6 +2219,28 @@ upcie_server_term(struct upcie_server *srv)
 		}
 		pthread_mutex_lock(&srv->lock);
 	}
+	// A client whose release and stop failed was kept until the server ends;
+	// its memory stays mapped, as the device may still reach it
+	for (int i = 0; i < UPCIE_SERVER_CONNS_MAX; ++i) {
+		struct upcie_server_conn *conn = &srv->conns[i];
+
+		if (!conn->stranded) {
+			continue;
+		}
+		for (int c = 0; c < UPCIE_SERVER_CHANNELS_MAX; ++c) {
+			if (conn->channels[c]) {
+				upcie_server_channel_free(conn->channels[c]);
+			}
+		}
+		free(conn->maps);
+		conn->maps = NULL;
+		conn->kept = 0;
+		conn->stranded = 0;
+		if (srv->domain.released) {
+			srv->domain.released(srv->domain.arg, conn);
+		}
+		conn->domain = NULL;
+	}
 	if (srv->sock >= 0) {
 		close(srv->sock);
 		unlink(srv->path);
