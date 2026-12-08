@@ -29,8 +29,9 @@
  *
  * With client-unplug, the client stays attached while it unbinds the device
  * from vfio-pci, which completes once the server closed the device on
- * vfio-pci's request interrupt: by the base's default, or by the domain's
- * dev_request with a mode ending in "-domain".
+ * vfio-pci's request interrupt, by the domain's dev_request of a mode ending
+ * in "-domain". The base arms the request interrupt only for a domain with
+ * dev_request, and the server checks that it did so in every vfio mode.
  *
  * Usage:
  *   test_upcie_server_nvme server <bdf> <socket> [vfio|type1][-base|-domain]
@@ -75,14 +76,13 @@ runtime_term(struct runtime *rt)
 	if (rt->desc_alive) {
 		dmamem_heap_free(&rt->heap, rt->desc_off);
 	}
-	// The base closed a device the kernel asked back for, and its BARs with it
-	if (rt->ctrlr_alive && rt->dev.backend) {
+	if (rt->ctrlr_alive) {
 		nvme_min_close(&rt->ctrlr);
 	}
 	if (rt->heap_alive) {
 		dmamem_heap_term(&rt->heap);
 	}
-	if (rt->dev_alive && rt->dev.backend) {
+	if (rt->dev_alive) {
 		upcie_aspace_device_close(&rt->aspace, &rt->dev);
 	}
 	if (rt->aspace_alive) {
@@ -243,6 +243,13 @@ server(const char *bdf, const char *path, uint8_t kind, uint8_t where, int dev_r
 		upcie_server_term(&g_srv);
 		runtime_term(&g_rt);
 		return err;
+	}
+	if ((kind != UPCIE_IPC_ASPACE_KIND_NONE) && ((g_srv.devs[0].req_fd >= 0) != dev_request)) {
+		printf("# FAILED: request interrupt armed(%d) with dev_request(%d)\n",
+		       g_srv.devs[0].req_fd >= 0, dev_request);
+		upcie_server_term(&g_srv);
+		runtime_term(&g_rt);
+		return -EIO;
 	}
 	g_srv.heap = &g_rt.heap;
 	g_srv.heap_desc_offset = g_rt.desc_off;

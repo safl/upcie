@@ -227,65 +227,6 @@ hp_polled(struct upcie_server *srv, int fd)
 }
 
 /**
- * The kernel's request for a device back, when the domain does not take it,
- * stops the device's DMA, removes the device and closes it
- */
-static int
-test_a_request_for_the_device_removes_it(void)
-{
-	struct hotplug *hp = &g_hp;
-	struct upcie_device *dev = &hp->devs[0];
-	uint16_t cmd = PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER;
-	struct upcie_ipc_conn conn;
-	int ret = -1, config = -1, efd;
-
-	if (hp_open(hp, &conn)) {
-		return -1;
-	}
-	dev->config_fd = memfd_create("config", MFD_CLOEXEC);
-	if ((dev->config_fd < 0) || ftruncate(dev->config_fd, 256) ||
-	    upcie_device_config_write(dev, PCI_COMMAND, &cmd, sizeof(cmd))) {
-		printf("# FAILED: the configuration space\n");
-		goto out;
-	}
-	config = dup(dev->config_fd);
-	if ((upcie_server_dev_add(&hp->srv, dev) != 0) || hp_attach_dev(&conn, 0)) {
-		printf("# FAILED: add and attach\n");
-		goto out;
-	}
-	efd = hp_irq(&hp->srv.devs[0].req_fd);
-	if ((efd < 0) || !hp_polled(&hp->srv, efd)) {
-		goto out;
-	}
-	if (upcie_server_step(&hp->srv, efd, POLLIN)) {
-		printf("# FAILED: upcie_server_step() of the request\n");
-		goto out;
-	}
-	if (!(hp->srv.devs[0].status.flags & UPCIE_IPC_DEV_FLAG_REMOVED) ||
-	    (hp->srv.devs[0].req_fd != -1) || dev->backend) {
-		printf("# FAILED: removed and closed; flags(0x%x) req_fd(%d) backend(%u)\n",
-		       hp->srv.devs[0].status.flags, hp->srv.devs[0].req_fd, dev->backend);
-		goto out;
-	}
-	if ((pread(config, &cmd, sizeof(cmd), PCI_COMMAND) != sizeof(cmd)) ||
-	    (cmd != PCI_COMMAND_MEMORY)) {
-		printf("# FAILED: Bus Master Enable left set; cmd(0x%x)\n", cmd);
-		goto out;
-	}
-	if (hp_sync(&conn) ||
-	    !hp_event_is(hp, 1, UPCIE_IPC_DEVICE_EVENT_REMOVED, 0, "0000:00:00.0")) {
-		goto out;
-	}
-	ret = 0;
-out:
-	if (config >= 0) {
-		close(config);
-	}
-	hp_close(hp, &conn);
-	return ret;
-}
-
-/**
  * A domain with dev_request is given the request, and the device stays until
  * the domain removes it
  */
@@ -727,7 +668,6 @@ main(void)
 		 test_disconnect_local_releases_the_client},
 		{"a_client_in_the_servers_process_maps_the_heap",
 		 test_a_client_in_the_servers_process_maps_the_heap},
-		{"a_request_for_the_device_removes_it", test_a_request_for_the_device_removes_it},
 		{"a_request_goes_to_the_domain", test_a_request_goes_to_the_domain},
 		{"an_error_fails_the_device", test_an_error_fails_the_device},
 		{"a_device_filled_by_hand_has_no_interrupts",

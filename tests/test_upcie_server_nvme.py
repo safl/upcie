@@ -104,14 +104,13 @@ def test_server_base_heap_at_an_iova_base(cijoe, bdf, server_mode):
 @pytest.mark.skipif(
     not iommu_available(), reason="guest exposes no IOMMU groups; vfio-pci unavailable"
 )
-@pytest.mark.parametrize("server_mode", ["vfio", "vfio-domain", "type1", "type1-domain"])
+@pytest.mark.parametrize("server_mode", ["vfio-domain", "type1-domain"])
 @pytest.mark.parametrize("bdf", uio_devices())
 def test_server_base_unplug(cijoe, bdf, server_mode):
     """An unbind of the device completes while a client is attached.
 
-    vfio-pci's request interrupt has the server remove and close the device,
-    by the base's default or by the domain's dev_request; the client is told,
-    and detaches.
+    vfio-pci's request interrupt has the domain's dev_request remove and close
+    the device; the client is told, and detaches.
     """
 
     err, _ = cijoe.run("devbind --bind vfio-pci")

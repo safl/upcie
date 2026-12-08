@@ -566,9 +566,9 @@ struct upcie_server_domain {
 	 * DMA, fail what it held of every client, remove it with
 	 * upcie_server_dev_remove() and close it. It runs on the thread of
 	 * upcie_server_step() and under the base's lock, so it may hand the
-	 * work to a thread of its own. NULL has the base clear Bus Master
-	 * Enable, remove the device and close it with upcie_device_close(),
-	 * which suits a domain that touches the device on no thread of its own.
+	 * work to a thread of its own. Set it before upcie_server_dev_add(),
+	 * which arms the request interrupt only when it is set; without it, an
+	 * unbind waits until the server closes the device of its own accord.
 	 */
 	void (*dev_request)(void *arg, uint32_t dev_index, struct upcie_device *device);
 
@@ -1730,10 +1730,10 @@ upcie_server_dev_fail(struct upcie_server *srv, uint32_t dev_index)
  * information and the properties are filled from the device, and the base
  * answers UPCIE_IPC_OP_DEVICE_GET_REGION_INFO and UPCIE_IPC_OP_DEVICE_RESET
  * from it where the domain does not, and clears Bus Master Enable through it.
- * For a device open through vfio-pci, the base polls the request and error
- * interrupts, and handles them in upcie_server_step() as the domain's
- * dev_request and dev_error say. Every connected client is sent
- * UPCIE_IPC_OP_DEVICE_EVENT with
+ * For a device open through vfio-pci, the base polls the error interrupt, and
+ * the request interrupt when the domain has dev_request, and handles them in
+ * upcie_server_step() as the domain's dev_error and dev_request say. Every
+ * connected client is sent UPCIE_IPC_OP_DEVICE_EVENT with
  * UPCIE_IPC_DEVICE_EVENT_ADDED. The device stays the caller's, open until the
  * server ends or upcie_server_dev_remove() returns.
  *
@@ -1787,7 +1787,9 @@ upcie_server_dev_add(struct upcie_server *srv, struct upcie_device *device)
 	d->props.numa_node = -1;
 	// Without them the server learns of a removal or an error only by a
 	// failing command, so a device that has neither is served all the same
-	d->req_fd = upcie_device_irq_eventfd(device, VFIO_PCI_REQ_IRQ_INDEX);
+	d->req_fd = srv->domain.dev_request
+			    ? upcie_device_irq_eventfd(device, VFIO_PCI_REQ_IRQ_INDEX)
+			    : -1;
 	d->err_fd = upcie_device_irq_eventfd(device, VFIO_PCI_ERR_IRQ_INDEX);
 	d->req_fd = (d->req_fd < 0) ? -1 : d->req_fd;
 	d->err_fd = (d->err_fd < 0) ? -1 : d->err_fd;
@@ -3564,11 +3566,7 @@ upcie_server_dev_irq(struct upcie_server *srv, uint32_t dev_index, int fd)
 	}
 	if (srv->domain.dev_request) {
 		srv->domain.dev_request(srv->domain.arg, dev_index, device);
-		return 0;
 	}
-	upcie_server_bus_master_clear(srv, dev_index);
-	upcie_server_dev_remove(srv, dev_index);
-	upcie_device_close(device);
 
 	return 0;
 }
