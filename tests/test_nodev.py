@@ -56,3 +56,9 @@ def test_dmamem_udmabuf(cijoe):
     """A range of a memfd dmamem exported as a dma-buf through /dev/udmabuf"""
 
     run_nodev(cijoe, "test_dmamem_udmabuf", iommu=False)
+
+
+def test_vfio_map_region_at(cijoe):
+    """A mapping placed over a reservation, with a memfd in place of the device fd"""
+
+    run_nodev(cijoe, "test_vfio_map_region_at", iommu=False)

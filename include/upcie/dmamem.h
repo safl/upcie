@@ -303,6 +303,7 @@ dmamem_destroy(struct dmamem *dmem)
  * can be mapped over a range that was reserved before, for example with
  * PROT_NONE. The mapping is shared; the caller unmaps it with munmap() or maps
  * over it again, and dmamem_destroy() does not unmap it.
+ * vfio_map_region_at() maps a BAR over a reservation in the same way.
  *
  * @param dmem    A dmamem that owns its fd (owned=1).
  * @param at      Page-aligned address to map at.
