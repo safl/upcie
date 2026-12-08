@@ -384,6 +384,30 @@ upcie_ipc_mem_pagemap(uint64_t va, uint32_t npages, uint64_t page_nbytes, uint64
 	return err;
 }
 
+#ifndef MADV_POPULATE_WRITE
+#define MADV_POPULATE_WRITE 23
+#endif
+
+/**
+ * Fault in every page of [vaddr, vaddr + nbytes) for writing
+ *
+ * pagemap gives no frame for a page that was never touched, and anonymous
+ * memory that was only read maps the shared zero page, whose frame a device
+ * would then write. A kernel before 5.14 lacks MADV_POPULATE_WRITE; the pages
+ * are then left as they are.
+ *
+ * @return 0 on success, negative errno as madvise()
+ */
+static inline int
+upcie_ipc_mem_populate(void *vaddr, uint64_t nbytes)
+{
+	if (madvise(vaddr, nbytes, MADV_POPULATE_WRITE) && (errno != EINVAL)) {
+		return -errno;
+	}
+
+	return 0;
+}
+
 /**
  * Report memory of this process by its physical addresses, one per granule of
  * the registry, for an address space without an IOMMU
@@ -391,8 +415,8 @@ upcie_ipc_mem_pagemap(uint64_t va, uint32_t npages, uint64_t page_nbytes, uint64
  * @param desc Set to a description of the addresses, for the caller to adopt
  *             and free
  *
- * @return 0 on success, -ENOMEM, negative errno as upcie_ipc_mem_pagemap() or
- *         upcie_ipc_conn_map_report()
+ * @return 0 on success, -ENOMEM, negative errno as upcie_ipc_mem_populate(),
+ *         upcie_ipc_mem_pagemap() or upcie_ipc_conn_map_report()
  */
 static inline int
 upcie_ipc_mem_map_pages(struct upcie_ipc_mem *mem, void *vaddr, uint64_t nbytes, uint32_t flags,
@@ -415,8 +439,11 @@ upcie_ipc_mem_map_pages(struct upcie_ipc_mem *mem, void *vaddr, uint64_t nbytes,
 		*desc = NULL;
 		return -ENOMEM;
 	}
-	err = upcie_ipc_mem_pagemap((uint64_t)vaddr, (uint32_t)npages, gran,
-				    (uint64_t *)(report + 1));
+	err = upcie_ipc_mem_populate(vaddr, npages * gran);
+	if (!err) {
+		err = upcie_ipc_mem_pagemap((uint64_t)vaddr, (uint32_t)npages, gran,
+					    (uint64_t *)(report + 1));
+	}
 	if (!err) {
 		report->hdr.dev_index = mem->dev_index;
 		report->nbytes = nbytes;
