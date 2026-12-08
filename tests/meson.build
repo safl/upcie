@@ -31,6 +31,7 @@ test_sources = files(
   'test_nvme_controller_rebuild.c',
   'test_nvme_cplane.c',
   'test_nvme_cplane_msg.c',
+  'test_upcie_mem.c',
   'test_dmamem_iommu_map_pa_unwind.c',
   'test_nvme_fatal.c',
 )
@@ -45,6 +46,7 @@ hwfree_tests = [
   'test_dmamem_registry',
   'test_nvme_qid',
   'test_nvme_cplane_msg',
+  'test_upcie_mem',
   'test_dmamem_iommu_map_pa_unwind',
   'test_nvme_fatal',
 ]
