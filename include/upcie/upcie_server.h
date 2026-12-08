@@ -1,3 +1,49 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Copyright (c) Simon Andreas Frimann Lund <os@safl.dk>
+
+/**
+ * The server of the uPCIe device server protocol
+ *
+ * Helpers for answering clients: who is connected, the reply to
+ * UPCIE_IPC_OP_VERSION, replies and failures, and notices. On them, the
+ * server base, struct upcie_server, answers the protocol's operations for a
+ * server, keeps what each client holds and releases it when the client goes,
+ * and hands the rest to the server's domain.
+ *
+ * @file upcie_server.h
+ * @version 0.13.1
+ */
+
+#ifndef __UPCIE_SERVER_H
+#define __UPCIE_SERVER_H
+
+/**
+ * Who is on the other end of a connection
+ *
+ * SO_PEERCRED is vouched for by the kernel, so the peer cannot claim a uid it
+ * does not have. What to admit is the server's policy.
+ *
+ * @param sock A connected unix socket
+ * @param cred Pre-allocated credentials to fill
+ *
+ * @return 0 on success, negative errno on error
+ */
+static inline int
+upcie_server_peer_cred(int sock, struct ucred *cred)
+{
+	socklen_t nbytes = sizeof(*cred);
+
+	if ((sock < 0) || !cred) {
+		return -EINVAL;
+	}
+
+	if (getsockopt(sock, SOL_SOCKET, SO_PEERCRED, cred, &nbytes)) {
+		return -errno;
+	}
+
+	return 0;
+}
+
 /**
  * Start the reply to a command
  *
@@ -20,6 +66,7 @@ upcie_server_reply_init(struct upcie_ipc_hdr *reply, const struct upcie_ipc_hdr 
 	reply->flags = UPCIE_IPC_HDR_TYPE_REPLY;
 	reply->nbytes = nbytes;
 }
+
 /**
  * Make the reply to a command a report of its failure
  *
@@ -35,6 +82,7 @@ upcie_server_reply_error(struct upcie_ipc_hdr *reply, const struct upcie_ipc_hdr
 	reply->flags |= UPCIE_IPC_HDR_FLAG_ERROR;
 	reply->error = (err < 0) ? (uint32_t)-err : (uint32_t)err;
 }
+
 /**
  * Refuse a peer at its UPCIE_IPC_OP_VERSION, with a reason text
  *
@@ -78,6 +126,7 @@ upcie_server_version_refuse(const struct upcie_ipc_version *cmd, uint32_t msg_nb
 
 	return reply->hdr.nbytes;
 }
+
 /**
  * Fill the reply to UPCIE_IPC_OP_VERSION
  *
@@ -143,6 +192,7 @@ upcie_server_version_reply(const struct upcie_ipc_version *cmd, uint32_t msg_nby
 
 	return 0;
 }
+
 /**
  * Send a notice: a command of the server's that wants no reply
  *
@@ -163,3 +213,2319 @@ upcie_server_notify(int sock, struct upcie_ipc_hdr *msg)
 
 	return upcie_ipc_send(sock, msg, NULL, MSG_DONTWAIT);
 }
+
+#define UPCIE_SERVER_CONNS_MAX 64  ///< Connections a server holds at once, observers included
+/** Descriptors the base keeps open for owners whose closes are at the server's bound */
+#define UPCIE_SERVER_PARKED_MAX 1024
+#define UPCIE_SERVER_DEVS_MAX 64   ///< Devices a server serves, a bit each in a client's devs
+#define UPCIE_SERVER_MAPS_MAX 1024 ///< The default of upcie_server.maps_max
+#define UPCIE_SERVER_OUTBOX_NBYTES (64ULL << 20) ///< Default outbox_max_nbytes
+#define UPCIE_SERVER_OUTBOX_READ_MAX 64          ///< Default outbox_read_max
+#define UPCIE_SERVER_CHANNELS_MAX 32     ///< Channels of one client; each holds a descriptor
+#define UPCIE_SERVER_ASPACES_MAX (UPCIE_SERVER_CONNS_MAX + 1) ///< One per client and the base's
+#define UPCIE_SERVER_ASPACE_HEAP \
+	0x1U ///< The address space holds the heap where its description says
+
+/**
+ * A message the client's socket could not take yet, in a connection's outbox
+ */
+struct upcie_server_out {
+	struct upcie_server_out *next;
+	uint32_t nfds;              ///< Descriptors in fds, the base's duplicates
+	int fds[UPCIE_IPC_FDS_MAX]; ///< Closed once the message is sent or dropped
+	uint64_t msg[];             ///< The message, msg->nbytes long
+};
+
+/**
+ * What a server makes of a connecting peer
+ */
+enum upcie_server_admit {
+	UPCIE_SERVER_ADMIT_REFUSE = 0,   ///< Close the connection
+	UPCIE_SERVER_ADMIT_FULL = 1,     ///< A client
+	UPCIE_SERVER_ADMIT_OBSERVER = 2, ///< An observer; see upcie_ipc_op_observable()
+	/**
+	 * A client in UPCIE_IPC_ARRANGEMENT_MEDIATED; refused unless the server
+	 * sets pin_max_nbytes. Without an IOMMU the domain checks every address
+	 * a request names against the client's regions
+	 */
+	UPCIE_SERVER_ADMIT_MEDIATED = 3,
+};
+
+/** In the region state of a mapping: requests may name it */
+#define UPCIE_SERVER_REGION_VALID (1ULL << 31)
+/** In the region state of a mapping: the requests that hold it */
+#define UPCIE_SERVER_REGION_HELD_MASK (UPCIE_SERVER_REGION_VALID - 1)
+
+struct upcie_server;
+struct upcie_server_channel;
+
+/**
+ * A connection of the server base
+ */
+struct upcie_server_conn {
+	int sock;                ///< -1 when the slot is free
+	uint32_t id;             ///< The client's id in the status, from 1
+	struct ucred cred;       ///< From SO_PEERCRED at connect
+	char comm[16];           ///< The peer's command name at connect
+	uint64_t connected_s;    ///< When it connected, in seconds since the epoch
+	uint64_t devs;           ///< The devices it attached to, a bit per device index
+	uint8_t aspaces[UPCIE_SERVER_DEVS_MAX]; ///< Each attachment's address space
+	uint32_t msg_nbytes_max; ///< Agreed in UPCIE_IPC_OP_VERSION
+	uint32_t fds_max;        ///< Agreed in UPCIE_IPC_OP_VERSION
+	int observer;            ///< An observer, as admitted or as it asked
+	int sees_all;            ///< Admitted as an observer: the status hides nothing from it
+	int mediated;            ///< In UPCIE_IPC_ARRANGEMENT_MEDIATED
+	int arranged;            ///< Its first UPCIE_IPC_OP_ATTACH fixed the arrangement
+	int version_done;        ///< UPCIE_IPC_OP_VERSION succeeded
+	void *domain; ///< The domain's state for the connection; the base clears it after released
+	int owed;     ///< A callback returned -EINPROGRESS, and the domain owes the answer
+	int closing;  ///< The owed answer is the end of a release
+	struct upcie_ipc_hdr owed_cmd;     ///< The header of the command owed an answer
+	struct upcie_server_channel *owed_channel; ///< Freed with the owed answer to its destroy
+	struct upcie_server_map *maps;             ///< nmaps of them
+	uint32_t nmaps; ///< The server's maps_max when the client was admitted; 0 for an observer
+	uint32_t maps_hi; ///< One past the highest slot of maps ever used; the slots from it are
+			  ///< unused
+	struct upcie_server_channel *channels[UPCIE_SERVER_CHANNELS_MAX]; ///< NULL when free
+	int kept; ///< Ended, but its channels and mappings are kept, and the slot with them
+	int stranded; ///< Kept until the server ends: its release failed and no stop took
+	struct upcie_server_out *out_head; ///< The outbox, oldest first; NULL when empty
+	struct upcie_server_out *out_tail; ///< Its newest
+	uint32_t nout;                     ///< Messages in it
+	uint64_t out_nbytes;               ///< Their bytes
+	/** The reason text of the command failing now; see upcie_server_error_text() */
+	char error_text[UPCIE_IPC_ERROR_TEXT_NBYTES];
+};
+
+/**
+ * Give the command a callback is failing a reason text for a person to read
+ *
+ * Called from the callback before it returns a negative errno, or before
+ * upcie_server_done() or upcie_server_send() fail a command it owed. The base
+ * sends the text with the failed reply. A text that does not fit is cut.
+ */
+static inline void
+upcie_server_error_text(struct upcie_server_conn *conn, const char *text)
+{
+	size_t n = strnlen(text, sizeof(conn->error_text) - 1);
+
+	memcpy(conn->error_text, text, n);
+	conn->error_text[n] = '\0';
+}
+
+/**
+ * Append the connection's reason text, if any, to a failed reply, and forget it
+ *
+ * @param conn The connection whose command failed
+ * @param reply The failed reply
+ * @param room The bytes reply may hold, its header included
+ */
+static inline void
+upcie_server_error_text_put(struct upcie_server_conn *conn, struct upcie_ipc_hdr *reply,
+			    size_t room)
+{
+	size_t n = strnlen(conn->error_text, sizeof(conn->error_text) - 1);
+
+	if (n && (reply->flags & UPCIE_IPC_HDR_FLAG_ERROR) &&
+	    (reply->nbytes + n + 1 <= room) && (reply->nbytes + n + 1 <= conn->msg_nbytes_max)) {
+		memcpy((uint8_t *)reply + reply->nbytes, conn->error_text, n);
+		((uint8_t *)reply)[reply->nbytes + n] = '\0';
+		reply->nbytes += (uint32_t)(n + 1);
+	}
+	conn->error_text[0] = '\0';
+}
+
+/**
+ * A mapping, a heap allocation or memory of the domain's, kept for a client
+ *
+ * Each is a region, a mapping the client reported too, and is named by its
+ * handle: the generation in region_state and its slot. region_state holds the
+ * generation in bits 32 to 63, UPCIE_SERVER_REGION_VALID, and the holds on
+ * the region, and is accessed atomically, since the domain holds a region
+ * while the thread that steps unmaps it. The generation outlives the slot's
+ * uses, so that no handle is given twice.
+ */
+struct upcie_server_map {
+	struct upcie_ipc_status_map status; ///< As the status lists it
+	uint64_t heap_offset;               ///< UPCIE_IPC_MAP_KIND_HEAP: offset in the heap
+	uint64_t desc_offset; ///< Its description in the heap, or UPCIE_IPC_DMA_MAP_NO_DESC
+	int reported;                       ///< Made by the client, from UPCIE_IPC_OP_MAP_REPORT
+	int used;                           ///< 0 when the slot is free
+	uint64_t region_state;
+	uint32_t region_access; ///< Its UPCIE_IPC_DMA_MAP_FLAG_READ and UPCIE_IPC_DMA_MAP_FLAG_WRITE
+	uint32_t dev_index;     ///< A mapping: the device its command named
+	uint64_t cookie;        ///< A mapping made by dma_map: what dma_map set, for dma_unmap
+	/** A heap allocation in a heap without an IOMMU: the heap's dmamem, whose table the
+	 * server holds in memory no client maps */
+	struct dmamem *lut;
+	/** A report by physical addresses: one per page, in memory no client maps; NULL otherwise
+	 */
+	uint64_t *pages;
+	uint32_t page_shift; ///< With pages: log2 of the bytes each address covers
+};
+
+/**
+ * A channel of a client: its rings, in memory the server shares with it
+ *
+ * The base creates and frees it, and the domain takes requests and places
+ * completions with upcie_server_channel_take(), upcie_server_channel_complete()
+ * and upcie_server_channel_publish(), from one thread at a time, without the
+ * base's lock; the taker waits on upcie_server_channel_wake_fd() and takes the
+ * client's wake-ups with upcie_server_channel_drain(). The fields under "the
+ * taker's" belong to that thread. The server keeps its own indices there and
+ * never reads them back from the channel's memory, which the client can write.
+ */
+struct upcie_server_channel {
+	struct upcie_server *srv;
+	struct upcie_server_conn *conn;
+	uint32_t id;        ///< The client's name for it: its slot in the client's channels, plus 1
+	uint32_t dev_index; ///< The device it was created for
+	int memfd;          ///< The channel's memory until the reply passed it, then -1
+	void *mem;          ///< Mapped shared
+	uint64_t mem_nbytes;
+	struct upcie_ring *sq; ///< The submission ring, the client its producer
+	struct upcie_ring *cq; ///< The completion ring, the server its producer
+	uint8_t *sq_slots;
+	uint8_t *cq_slots;
+	uint32_t sq_nslots;
+	uint32_t cq_nslots;
+	uint32_t sq_slot_nbytes;
+	uint32_t cq_slot_nbytes;
+	uint32_t sq_entry_slots_max;
+	void *domain; ///< The domain's state for the channel; the base does not touch it
+	int wake_fd;   ///< The server's end of the channel's wake socket
+	int wake_peer; ///< The client's end until the reply passed it, then -1
+
+	// The taker's
+	uint64_t sq_head;      ///< Slots taken from the submission ring
+	uint64_t cq_tail;      ///< Completions placed, published or not
+	uint64_t cq_published; ///< Completions published
+	uint32_t inflight;     ///< Requests taken and not yet completed
+};
+
+/**
+ * A device the server serves, as the server opened it
+ */
+struct upcie_server_dev {
+	struct upcie_ipc_status_dev status;  ///< As the status lists it
+	struct vfio_device_info info;        ///< The reply to UPCIE_IPC_OP_DEVICE_GET_INFO
+	struct upcie_ipc_device_props props; ///< Its first capability; the base fills hdr
+	struct upcie_device *device;         ///< From upcie_server_dev_add(); NULL otherwise
+};
+
+/**
+ * How the server maps memory passed in UPCIE_IPC_OP_DMA_MAP
+ *
+ * The base checks the command, the overlap and the ownership; these map and
+ * unmap. The base closes the descriptor after dma_map returns, so a mapping
+ * has to hold the memory by other means, as IOMMU_IOAS_MAP_FILE does.
+ */
+struct upcie_server_aspace_ops {
+	/**
+	 * Map fd as cmd says, for the device cmd->hdr.dev_index names, into
+	 * aspace, the index in srv->aspaces of the client's attachment,
+	 * choosing the IOVA by policy, which is the address space's, or
+	 * UPCIE_IPC_IOVA_POLICY_ALLOC for a mediated client and with
+	 * UPCIE_IPC_DMA_MAP_FLAG_ANY_IOVA; set *iova unless policy is
+	 * UPCIE_IPC_IOVA_POLICY_VA, and *desc_offset, and *cookie to what
+	 * dma_unmap needs to tell this mapping from another of the same range,
+	 * as for one dma-buf mapped for two devices; return 0 or a negative
+	 * errno, -EINVAL for an IOVA the address space does not allow, as
+	 * iommufd answers for one in a reserved range
+	 */
+	int (*dma_map)(void *arg, int fd, const struct upcie_ipc_dma_map *cmd, uint8_t aspace,
+		       enum upcie_ipc_iova_policy policy, uint64_t *iova, uint64_t *desc_offset,
+		       uint64_t *cookie);
+	/**
+	 * Remove a mapping: one dma_map made, with its cookie, or one the client
+	 * made itself through the passed address space and reported, which
+	 * map->reported tells and which has no cookie; return 0 or a negative
+	 * errno
+	 */
+	int (*dma_unmap)(void *arg, const struct upcie_server_map *map);
+	void *arg; ///< Passed to both
+	/**
+	 * 1 when the device cannot lose a page of a client's memfd before
+	 * dma_unmap: dma_map holds a long-term pin on every page it gives the
+	 * device, as pin_user_pages() with FOLL_LONGTERM, or the device reaches
+	 * the memory only through the server's own mapping, as a device emulated
+	 * in software does. In an address space of UPCIE_IPC_ASPACE_KIND_NONE,
+	 * or one with UPCIE_SERVER_ASPACE_UNTRANSLATED, the base maps a
+	 * mediated client's memfd only then, since the client can free an
+	 * unpinned page by punching a hole in the memfd, and the kernel can move
+	 * one, while the device keeps its physical address
+	 */
+	int holds_pages;
+};
+
+/**
+ * The server's domain, which the base hands what is not the protocol's
+ *
+ * The callbacks run on the thread that calls upcie_server_step(), with the
+ * base's lock held. What finishes a release, stop, heap_free, released and the
+ * mapper's dma_unmap, also runs on a thread that calls upcie_server_done() or
+ * upcie_server_reclaim(), with the lock held. handle, region_info, reset,
+ * channel_close and release may return -EINPROGRESS to answer
+ * later from another thread, with upcie_server_send()
+ * or upcie_server_done(); until then the base reads nothing more from that
+ * connection and frees nothing of it. A callback must not call those two
+ * itself, nor wait for a thread that does.
+ */
+/** The domain's stop stopped all of the device's DMA */
+#define UPCIE_SERVER_STOPPED 1
+
+struct upcie_server_domain {
+	const char *name; ///< As in "nvme 1", sent in reply to UPCIE_IPC_OP_VERSION
+	void *arg;        ///< Passed to every callback
+
+	/**
+	 * 1 when an observer's UPCIE_IPC_OP_DOMAIN goes to handle, which then
+	 * answers what an observer may not send, by conn->observer, with
+	 * -EPERM; release is then called for observers too, as for one that
+	 * subscribed to the domain's notices
+	 */
+	int observable;
+
+	/**
+	 * Answer UPCIE_IPC_OP_DOMAIN: msg holds the command, buf_nbytes long;
+	 * write the reply's payload after the header and return the reply's
+	 * nbytes, or a negative errno. Keep a received descriptor by setting
+	 * its slot in fds to -1; the base closes the rest. Descriptors put in
+	 * reply_fds are sent and not closed. For a command with
+	 * UPCIE_IPC_HDR_FLAG_NO_REPLY in msg->flags nothing is sent, and a
+	 * negative errno ends the connection; a domain that reports such a
+	 * failure in a notice returns 0. A command that acts on a device names
+	 * it in msg->dev_index; check it with upcie_server_dev_check()
+	 */
+	int (*handle)(void *arg, struct upcie_server_conn *conn, struct upcie_ipc_hdr *msg,
+		      size_t buf_nbytes, int *fds, uint32_t nfds, int *reply_fds,
+		      uint32_t *reply_nfds);
+
+	/**
+	 * Allocate from the server's heap for UPCIE_IPC_OP_HEAP_ALLOC: nbytes,
+	 * aligned to align, which is 0 for the domain's own alignment. Set
+	 * *offset and *alloc_nbytes, what the allocation took, and return 0 or a
+	 * negative errno. NULL allocates from heap with the base's allocator.
+	 * Set it and heap_free together. Both are called with the server's lock
+	 * held. A domain that allocates from the heap for itself takes the same
+	 * lock, so that one lock guards the heap, or guards the heap with a lock
+	 * of its own, taken inside the server's lock, and sets heap_used
+	 */
+	int (*heap_alloc)(void *arg, struct upcie_server_conn *conn, uint64_t nbytes,
+			  uint64_t align, uint64_t *offset, uint64_t *alloc_nbytes);
+	/** Free what heap_alloc gave, at offset */
+	void (*heap_free)(void *arg, struct upcie_server_conn *conn, uint64_t offset);
+	/**
+	 * Return the bytes allocated from the heap, for UPCIE_IPC_OP_STATUS,
+	 * called with the server's lock held. NULL counts dmamem_heap_used() of
+	 * heap under the server's lock alone; a domain that guards the heap with
+	 * a lock of its own sets it and counts under that lock
+	 */
+	uint64_t (*heap_used)(void *arg);
+
+	/**
+	 * Fill a region's information, info_nbytes of room, as
+	 * VFIO_DEVICE_GET_REGION_INFO; return the bytes of info filled, or a
+	 * negative errno; set *fd to the region's descriptor, which is sent
+	 * and not closed, or -1. When NULL, the base answers with
+	 * upcie_device_region_info() for a device of upcie_server_dev_add()
+	 */
+	int (*region_info)(void *arg, uint32_t dev_index, struct vfio_region_info *info,
+			   size_t info_nbytes, int *fd);
+
+	/**
+	 * Export nbytes at offset of region index of a device as a dma-buf, for
+	 * UPCIE_IPC_OP_DEVICE_REGION_EXPORT; return 0 with *fd set to the
+	 * dma-buf, which the base closes once the reply is sent, or a negative
+	 * errno, -EACCES for a range the domain does not export to the client.
+	 * upcie_device_region_export() exports from a device of
+	 * upcie_server_dev_add(). When NULL, the base answers EOPNOTSUPP
+	 */
+	int (*region_export)(void *arg, struct upcie_server_conn *conn, uint32_t dev_index,
+			     uint32_t index, uint64_t offset, uint64_t nbytes, int *fd);
+
+	/**
+	 * Reset a device; 0 or a negative errno. When NULL, the base resets a
+	 * device of upcie_server_dev_add() with upcie_device_reset()
+	 */
+	int (*reset)(void *arg, uint32_t dev_index);
+
+	/**
+	 * Make a device reach none of a client's memory, for a client that went
+	 * while regions of it are still held, or whose release failed, after
+	 * release: return 0 when the
+	 * device no longer reaches the client's memory and goes on serving the
+	 * other clients, as when the domain aborted only that client's queues,
+	 * UPCIE_SERVER_STOPPED when the domain stopped all of the device's DMA,
+	 * as by a function reset, or a negative errno. The base then frees the
+	 * client's memory. NULL, or an errno, has the base clear Bus Master
+	 * Enable in the device's configuration space; after that, or after
+	 * UPCIE_SERVER_STOPPED, the device is failed until a reset. It runs on
+	 * the thread that ends the release, which after release returned
+	 * -EINPROGRESS is the caller of upcie_server_done(), and after release
+	 * for the same conn, so what it needs of the connection must outlive
+	 * release. It runs for every device of the client, on that one thread
+	 * and under the base's lock, so it must not wait for a thread of another
+	 * device; it returns an errno for a device it cannot stop from there
+	 */
+	int (*stop)(void *arg, struct upcie_server_conn *conn, uint32_t dev_index);
+
+	/**
+	 * Called when a client goes, before the base removes its mappings,
+	 * frees its heap memory and frees its channels, so the domain can stop
+	 * the device using them, put the regions it holds, free the memory it
+	 * entered and stop using the channels. A region the domain still holds,
+	 * as under a queue whose deletion failed, keeps every mapping of the
+	 * client in place. A domain without released frees what conn->domain
+	 * points to here. Return 0; a negative errno when a device may still
+	 * reach the client's memory, as after a failed delete of a queue in heap
+	 * memory, for which the base calls stop as for a held region; or
+	 * -EINPROGRESS and finish with upcie_server_done(), whose err works the same. A domain
+	 * that waits for a thread that takes the base's lock, as upcie_server_done() does, returns
+	 * -EINPROGRESS
+	 */
+	int (*release)(void *arg, struct upcie_server_conn *conn);
+
+	/**
+	 * Called once the base has removed a gone client's mappings, freed its
+	 * heap memory and forgotten its regions, after release, or after
+	 * upcie_server_reclaim() for a client whose regions were held. The
+	 * domain removes here the address spaces it gave the client with
+	 * upcie_server_conn_aspace(), which it keeps valid, with the device's
+	 * translation behind them, until then, since the base's dma_unmap still
+	 * names them, and frees what conn->domain points to, which the base
+	 * clears after. Runs with the base's lock held, on the thread that steps
+	 * or that calls upcie_server_done() or upcie_server_reclaim(). NULL for
+	 * none
+	 */
+	void (*released)(void *arg, struct upcie_server_conn *conn);
+
+	/**
+	 * Called for the first UPCIE_IPC_OP_ATTACH of a device by a client that
+	 * the base would answer with success, before it changes anything of the
+	 * client's; arrangement is
+	 * the one the client would have. Return 0, or a negative errno, as
+	 * -EBUSY or -EDQUOT, with which the base answers. NULL accepts every
+	 * attachment
+	 */
+	int (*attach)(void *arg, struct upcie_server_conn *conn, uint32_t dev_index,
+		      uint8_t arrangement);
+
+	/**
+	 * Called for UPCIE_IPC_OP_DETACH of a device by a client that has no
+	 * channel on it, before the base ends the attachment; undo what attach
+	 * did. Return 0, or a negative errno, as -EBUSY while the client holds
+	 * something of the domain's on the device, and the attachment stays.
+	 * NULL ends every attachment
+	 */
+	int (*detach)(void *arg, struct upcie_server_conn *conn, uint32_t dev_index);
+
+	/**
+	 * A slot of a channel's submission ring, a power of two of at least
+	 * UPCIE_IPC_CHANNEL_SLOT_NBYTES_MIN; 0 when the domain takes no requests
+	 */
+	uint32_t sq_slot_nbytes;
+	uint32_t cq_slot_nbytes;     ///< A slot of the completion ring, and a completion, likewise
+	uint32_t sq_entry_slots_max; ///< The most slots a request may take; 0 for 1
+	/** The most slots of a ring, a power of two; 0 for UPCIE_SERVER_RING_NSLOTS_MAX */
+	uint32_t ring_nslots_max;
+
+	/**
+	 * A channel was created; start taking from it. msg holds the reply's
+	 * structure, and after it the domain's payload of the command,
+	 * msg->hdr.nbytes - sizeof(*msg) bytes long; write the reply's payload
+	 * there, at most room bytes, and return its length, or a negative
+	 * errno, and the base frees the channel. A domain that takes no payload
+	 * returns -EINVAL for one. A domain that completes the channel's
+	 * requests in the order of their submission sets
+	 * UPCIE_IPC_CHANNEL_FLAG_IN_ORDER in msg->flags, which is zero at the
+	 * call; the base does not check the order
+	 */
+	int (*channel_open)(void *arg, struct upcie_server_channel *ch,
+			    struct upcie_ipc_channel_info *msg, size_t room);
+
+	/**
+	 * The client destroys a channel: stop taking from it and finish what
+	 * the device holds of it; return 0 when done, or -EINPROGRESS and call
+	 * upcie_server_done() when done, after which the base frees it. The
+	 * domain either waits for the device or aborts what the device holds.
+	 * It completes an aborted request with error ECANCELED, and only once
+	 * the device no longer reaches the request's regions and
+	 * upcie_server_region_put() has let go of them
+	 */
+	int (*channel_close)(void *arg, struct upcie_server_channel *ch);
+
+	/**
+	 * Write the domain's blob of the status, nbytes of room, at least
+	 * status_nbytes when the message has that much; return its bytes, or a
+	 * negative errno
+	 */
+	int (*status)(void *arg, void *buf, size_t nbytes);
+
+	/** The most bytes status writes, which the base keeps from the map entries */
+	uint32_t status_nbytes;
+
+	/**
+	 * Whether the base reads conn's next command; NULL reads every
+	 * connection. Asked at each upcie_server_pollfds(); a domain that
+	 * makes a connection readable from another thread calls
+	 * upcie_server_wake() after
+	 */
+	int (*readable)(void *arg, struct upcie_server_conn *conn);
+
+	/**
+	 * Called when conn's outbox has emptied into its socket, so the domain
+	 * can send what it held back with upcie_server_notice(); NULL for none
+	 */
+	void (*drained)(void *arg, struct upcie_server_conn *conn);
+
+	/**
+	 * Answer conn for a device in UPCIE_IPC_OP_DEVICE_GET_INFO: update what
+	 * changes in props, as mem_free_nbytes, and write the domain's
+	 * capability at cap, nbytes of room, setting its version and its
+	 * payload after the header. Return the capability's bytes, header
+	 * included, 0 for none, or a negative errno; bytes beyond nbytes say
+	 * the room needed, and the base sends no capability
+	 */
+	int (*device_info)(void *arg, struct upcie_server_conn *conn, uint32_t dev_index,
+			   struct upcie_ipc_device_props *props,
+			   struct upcie_ipc_info_cap_hdr *cap, size_t nbytes);
+};
+
+/**
+ * The server base: connections, admission, the protocol's operations, status
+ *
+ * The base has no thread and no loop. A server polls the descriptors
+ * upcie_server_pollfds() gives and calls upcie_server_step() with each that
+ * is ready. It answers each command before it reads the next and never waits
+ * for a client. A reply or a notice that the client's socket cannot take
+ * waits in the connection's outbox and goes out in order once the socket
+ * takes it. The base stops reading a connection whose outbox holds
+ * outbox_read_max messages, and ends one whose outbox would hold more than
+ * outbox_max_nbytes.
+ *
+ * The server adds its devices with upcie_server_dev_add(), or sets ndevs and
+ * devs itself before the first step, and adds and removes devices at any time
+ * with upcie_server_dev_add() and upcie_server_dev_remove(). It sets its address space in
+ * aspaces[0] with upcie_server_use_aspace(), or aspace_fd and ops itself, sets heap,
+ * heap_desc_offset, domain and admit, and adds address spaces with
+ * upcie_server_aspace_add(), after
+ * upcie_server_init() and before the first step. upcie_server_send() and
+ * upcie_server_done() may be called from any thread; every other function
+ * from the thread that steps.
+ */
+struct upcie_server {
+	/**
+	 * Close a descriptor a peer sent, or a connection's socket, on a thread
+	 * that serves no client, without waiting; NULL closes it on the thread
+	 * that steps. close() waits on the peer for a file of a FUSE file system
+	 * the peer serves, without bound when the peer never answers. A server
+	 * that waits on the thread that steps serves no client meanwhile, and a
+	 * close that waits holds back every close queued behind it, so the
+	 * server queues the closes of each owner, the uid of the peer that sent
+	 * the descriptor, apart from other owners' and bounds what waits per
+	 * owner. The base starts no thread, so the server brings its own, and
+	 * sets this after upcie_server_init().
+	 */
+	void (*fd_close)(void *arg, int fd, uid_t owner);
+
+	/**
+	 * 1 when the closes of owner that wait are at the server's bound; the
+	 * base then reads no connection of owner, keeps what owner closes
+	 * instead of calling fd_close, up to UPCIE_SERVER_PARKED_MAX, and
+	 * accepts no connection while that could fill. The server calls
+	 * upcie_server_wake() when one of owner's closes is done. NULL for no
+	 * bound
+	 */
+	int (*fd_close_full)(void *arg, uid_t owner);
+	void *fd_close_arg; ///< Passed to fd_close and fd_close_full
+	/**
+	 * The most descriptors fd_close holds at once, queued or closing, across
+	 * owners; 0 when fd_close is NULL. A channel is created only while the
+	 * process has room for these besides the parked ones and
+	 * UPCIE_SERVER_FDS_RESERVE
+	 */
+	uint32_t fd_close_max;
+
+	/**
+	 * Where the base finds a device's configuration space, as
+	 * "<pci_sysfs>/<bdf>/config", to clear Bus Master Enable when the
+	 * domain cannot stop the device; NULL for /sys/bus/pci/devices
+	 */
+	const char *pci_sysfs;
+
+	int sock;                   ///< The listening socket, -1 when there is none
+	char path[108];             ///< Where it listens
+	uint32_t msg_nbytes_max;    ///< The longest message the server accepts, at most
+				    ///< UPCIE_IPC_MSG_NBYTES_MAX
+	uint32_t fds_max;           ///< The most descriptors per message it accepts, at most
+				    ///< UPCIE_IPC_FDS_MAX
+	uint64_t pgsizes;           ///< The IOMMU page sizes, a bit per size, 0 without one
+	uint64_t outbox_max_nbytes; ///< Bytes a connection's outbox holds at most
+	uint32_t outbox_read_max;   ///< Messages in an outbox that stop reading the connection
+	uint64_t started_s;         ///< When upcie_server_init() ran
+	uint32_t client_id_next;
+
+	struct upcie_server_dev devs[UPCIE_SERVER_DEVS_MAX];
+	uint32_t ndevs;
+
+	/**
+	 * kind, iova_policy, ioas_id; the base counts the rest; kind 0 for an
+	 * index not in use. Devices are in aspaces[0] unless
+	 * upcie_server_dev_aspace() says otherwise, and an attachment is in its
+	 * device's unless the domain says otherwise; aspace_fd and the iommufd
+	 * are those of aspaces[0]
+	 */
+	struct upcie_ipc_status_aspace aspaces[UPCIE_SERVER_ASPACES_MAX];
+	uint8_t aspace_flags[UPCIE_SERVER_ASPACES_MAX]; ///< UPCIE_SERVER_ASPACE_*
+	uint32_t naspaces;                              ///< One past the highest index in use
+	int aspace_fd;             ///< Passed in ATTACH to clients of aspaces[0] when >= 0
+	struct iommufd *iommufd;   ///< Set by upcie_server_use_iommufd()
+	struct vfio_container *container; ///< Set by upcie_server_use_aspace() for type1
+	struct dmamem_heap *heap;  ///< Shared with clients, NULL for none
+	uint64_t heap_desc_offset; ///< The heap's description, in the heap
+	struct upcie_server_aspace_ops ops; ///< NULL dma_map refuses UPCIE_IPC_OP_DMA_MAP
+	struct upcie_server_domain domain;
+	/**
+	 * Bytes a client may map with UPCIE_IPC_OP_DMA_MAP; 0 for no limit,
+	 * which refuses UPCIE_SERVER_ADMIT_MEDIATED
+	 */
+	uint64_t pin_max_nbytes;
+	/**
+	 * Regions one client may have: its mappings, heap allocations and domain
+	 * memory together; UPCIE_SERVER_MAPS_MAX by default. A change applies to
+	 * clients admitted after it
+	 */
+	uint32_t maps_max;
+
+	/**
+	 * Decide what a peer is, from its credentials; NULL admits the
+	 * server's own uid as a client and refuses every other
+	 */
+	enum upcie_server_admit (*admit)(void *arg, const struct ucred *cred);
+	void *admit_arg; ///< Passed to admit
+
+	struct upcie_server_conn conns[UPCIE_SERVER_CONNS_MAX];
+	pthread_mutex_t lock; ///< Held by a step, and by an answer from another thread
+	int wake[2];          ///< A pipe; an answer from another thread wakes the poll with it
+	struct {
+		int fd;
+		uid_t owner;
+	} parked[UPCIE_SERVER_PARKED_MAX]; ///< Kept from fd_close while their owner is at its bound
+	uint32_t nparked;
+	uint8_t buf[UPCIE_IPC_MSG_NBYTES_MAX] __attribute__((aligned(8))); ///< Holds a message, so aligned as one
+};
+
+/**
+ * Initialize a server base with no devices, no heap, no domain and no socket
+ *
+ * @return 0 on success, negative errno on error
+ */
+static inline int
+upcie_server_init(struct upcie_server *srv)
+{
+	pthread_mutexattr_t attr;
+	int err;
+
+	memset(srv, 0, sizeof(*srv));
+	srv->wake[0] = srv->wake[1] = -1;
+	if (pipe2(srv->wake, O_NONBLOCK | O_CLOEXEC)) {
+		return -errno;
+	}
+	err = pthread_mutexattr_init(&attr);
+	if (!err) {
+		// Error-checking, so that a callback calling upcie_server_send() or
+		// upcie_server_done() gets -EDEADLK rather than hanging the server
+		err = pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_ERRORCHECK);
+		if (!err) {
+			err = pthread_mutex_init(&srv->lock, &attr);
+		}
+		pthread_mutexattr_destroy(&attr);
+	}
+	if (err) {
+		close(srv->wake[0]);
+		close(srv->wake[1]);
+		return -err;
+	}
+	srv->sock = -1;
+	srv->aspace_fd = -1;
+	srv->msg_nbytes_max = UPCIE_IPC_MSG_NBYTES_MAX;
+	srv->fds_max = UPCIE_IPC_FDS_MAX;
+	srv->outbox_max_nbytes = UPCIE_SERVER_OUTBOX_NBYTES;
+	srv->outbox_read_max = UPCIE_SERVER_OUTBOX_READ_MAX;
+	srv->maps_max = UPCIE_SERVER_MAPS_MAX;
+	srv->started_s = (uint64_t)time(NULL);
+	srv->client_id_next = 1;
+	srv->aspaces[0].kind = UPCIE_IPC_ASPACE_KIND_NONE;
+	srv->aspaces[0].iova_policy = UPCIE_IPC_IOVA_POLICY_PHYS;
+	srv->naspaces = 1;
+	srv->aspace_flags[0] = UPCIE_SERVER_ASPACE_HEAP;
+	for (int i = 0; i < UPCIE_SERVER_CONNS_MAX; ++i) {
+		srv->conns[i].sock = -1;
+	}
+	for (int i = 0; i < UPCIE_SERVER_DEVS_MAX; ++i) {
+		srv->devs[i].props.numa_node = -1;
+	}
+
+	return 0;
+}
+
+/**
+ * Wake the thread that polls, so that it asks upcie_server_pollfds() again
+ */
+static inline void
+upcie_server_wake(struct upcie_server *srv)
+{
+	ssize_t UPCIE_UNUSED(rc) = write(srv->wake[1], "", 1);
+}
+
+static inline void
+upcie_server_out_pop(struct upcie_server_conn *conn)
+{
+	struct upcie_server_out *out = conn->out_head;
+
+	conn->out_head = out->next;
+	if (!conn->out_head) {
+		conn->out_tail = NULL;
+	}
+	conn->nout -= 1;
+	conn->out_nbytes -= ((struct upcie_ipc_hdr *)out->msg)->nbytes;
+	upcie_ipc_fds_close(out->fds, &out->nfds);
+	free(out);
+}
+
+/**
+ * Close a descriptor a peer sent, or a connection's socket, with fd_close when
+ * the server has one
+ *
+ * A socket stops lingering first, which reaches no file system and fails with
+ * ENOTSOCK for anything else, so that only a FUSE file can make the close wait.
+ */
+static inline void
+upcie_server_fd_close(struct upcie_server *srv, int fd, uid_t owner)
+{
+	const struct linger off = {0};
+
+	setsockopt(fd, SOL_SOCKET, SO_LINGER, &off, sizeof(off));
+	// The server bounds what waits per owner, so the base keeps what the
+	// owner closes past its bound, as from connections it keeps opening
+	if (srv->fd_close_full && (srv->nparked < UPCIE_SERVER_PARKED_MAX) &&
+	    srv->fd_close_full(srv->fd_close_arg, owner)) {
+		srv->parked[srv->nparked].fd = fd;
+		srv->parked[srv->nparked].owner = owner;
+		srv->nparked += 1;
+		return;
+	}
+	if (srv->fd_close) {
+		srv->fd_close(srv->fd_close_arg, fd, owner);
+	} else {
+		close(fd);
+	}
+}
+
+/**
+ * Hand fd_close what the base kept of owners now below their bound; with all,
+ * everything it kept, as when the server ends
+ */
+static inline void
+upcie_server_parked_close(struct upcie_server *srv, int all)
+{
+	uint32_t kept = 0;
+
+	for (uint32_t i = 0; i < srv->nparked; ++i) {
+		int fd = srv->parked[i].fd;
+		uid_t owner = srv->parked[i].owner;
+
+		if (!all && srv->fd_close_full(srv->fd_close_arg, owner)) {
+			srv->parked[kept++] = srv->parked[i];
+			continue;
+		}
+		if (srv->fd_close) {
+			srv->fd_close(srv->fd_close_arg, fd, owner);
+		} else {
+			close(fd);
+		}
+	}
+	srv->nparked = kept;
+}
+
+/**
+ * Whether the base takes more from peers, a connection or a message: not
+ * while what it keeps of owners at their bound could fill with the
+ * descriptors of one message and the socket of every connection, since
+ * closing a peer's socket can wait as closing what the peer sent can
+ */
+static inline int
+upcie_server_parking_room(const struct upcie_server *srv)
+{
+	return srv->nparked + UPCIE_SERVER_CONNS_MAX + UPCIE_IPC_RECV_FDS_MAX <
+	       UPCIE_SERVER_PARKED_MAX;
+}
+
+/**
+ * Whether the closes of the connection's owner are at the server's bound, so
+ * that the base reads nothing more from it
+ */
+static inline int
+upcie_server_closes_full(const struct upcie_server *srv, const struct upcie_server_conn *conn)
+{
+	return srv->fd_close_full && srv->fd_close_full(srv->fd_close_arg, conn->cred.uid);
+}
+
+/**
+ * Close descriptors a peer sent with upcie_server_fd_close(), and forget them;
+ * a descriptor of -1 was taken and is skipped
+ */
+static inline void
+upcie_server_fds_close(struct upcie_server *srv, uid_t owner, int *fds, uint32_t *nfds)
+{
+	for (uint32_t i = 0; i < *nfds; ++i) {
+		if (fds[i] >= 0) {
+			upcie_server_fd_close(srv, fds[i], owner);
+		}
+	}
+	*nfds = 0;
+}
+
+/**
+ * Drop what a connection's outbox holds
+ */
+static inline void
+upcie_server_out_free(struct upcie_server_conn *conn)
+{
+	while (conn->out_head) {
+		upcie_server_out_pop(conn);
+	}
+}
+
+/**
+ * Send what a connection's outbox holds, in order, until its socket takes no
+ * more
+ *
+ * @return 0 when the socket took all of it or is full, negative errno when
+ *         sending failed
+ */
+static inline int
+upcie_server_out_flush(struct upcie_server_conn *conn)
+{
+	while (conn->out_head) {
+		struct upcie_server_out *out = conn->out_head;
+		int err;
+
+		err = upcie_ipc_send(conn->sock, (void *)out->msg, out->nfds ? out->fds : NULL,
+				     MSG_DONTWAIT);
+		if (err == -EAGAIN) {
+			return 0;
+		}
+		if (err) {
+			return err;
+		}
+		upcie_server_out_pop(conn);
+	}
+
+	return 0;
+}
+
+/**
+ * Send a message to a connection, after what its outbox holds
+ *
+ * What the socket cannot take now goes to the outbox, with duplicates of the
+ * descriptors, so the caller keeps fds either way. Called with srv->lock held.
+ *
+ * @param srv The server
+ * @param conn The connection
+ * @param msg The message, its header complete
+ * @param fds Its msg->nfds descriptors, or NULL
+ * @param drop_at Drop the message rather than queue it when the outbox holds
+ *                this many messages; 0 never drops
+ *
+ * @return 0 when sent or queued, -EAGAIN when dropped, -ENOBUFS when the
+ *         outbox would hold more than outbox_max_nbytes, negative errno when
+ *         sending failed
+ */
+static inline int
+upcie_server_out_send(struct upcie_server *srv, struct upcie_server_conn *conn,
+		      const struct upcie_ipc_hdr *msg, const int *fds, uint32_t drop_at)
+{
+	struct upcie_server_out *out;
+	int err;
+
+	if (!conn->out_head) {
+		err = upcie_ipc_send(conn->sock, msg, fds, MSG_DONTWAIT);
+		if (err != -EAGAIN) {
+			return err;
+		}
+	}
+	if (drop_at && (conn->nout >= drop_at)) {
+		return -EAGAIN;
+	}
+	if (conn->out_nbytes + msg->nbytes > srv->outbox_max_nbytes) {
+		return -ENOBUFS;
+	}
+
+	out = calloc(1, sizeof(*out) + msg->nbytes);
+	if (!out) {
+		return -ENOMEM;
+	}
+	memcpy(out->msg, msg, msg->nbytes);
+	for (uint32_t i = 0; i < msg->nfds; ++i) {
+		out->fds[i] = fcntl(fds[i], F_DUPFD_CLOEXEC, 0);
+		if (out->fds[i] < 0) {
+			err = -errno;
+			upcie_ipc_fds_close(out->fds, &out->nfds);
+			free(out);
+			return err;
+		}
+		out->nfds += 1;
+	}
+
+	if (conn->out_tail) {
+		conn->out_tail->next = out;
+	} else {
+		conn->out_head = out;
+	}
+	conn->out_tail = out;
+	conn->nout += 1;
+	conn->out_nbytes += msg->nbytes;
+
+	return 0;
+}
+
+
+static inline void
+upcie_server_heap_free(struct upcie_server *srv, struct upcie_server_conn *conn, uint64_t offset)
+{
+	if (srv->domain.heap_alloc) {
+		srv->domain.heap_free(srv->domain.arg, conn, offset);
+		return;
+	}
+	dmamem_heap_free(srv->heap, offset);
+}
+
+
+/**
+ * Forget a mapping's slot, and the physical addresses a report gave
+ */
+static inline void
+upcie_server_map_clear(struct upcie_server_map *map)
+{
+	free(map->pages);
+	map->pages = NULL;
+	map->used = 0;
+}
+
+/**
+ * Whether a range of an address space overlaps a mapping the server knows of
+ * there: its heap, and the mappings, allocations and domain memory of every
+ * client
+ */
+static inline int
+upcie_server_map_overlaps(const struct upcie_server *srv, uint8_t aspace, uint64_t iova,
+			  uint64_t nbytes)
+{
+	if ((srv->aspace_flags[aspace] & UPCIE_SERVER_ASPACE_HEAP) && srv->heap &&
+	    (srv->heap->dmem->translator == DMAMEM_XLATE_ARITHMETIC) &&
+	    (iova < srv->heap->dmem->base_iova + srv->heap->dmem->size) &&
+	    (srv->heap->dmem->base_iova < iova + nbytes)) {
+		return 1;
+	}
+	for (int c = 0; c < UPCIE_SERVER_CONNS_MAX; ++c) {
+		const struct upcie_server_map *maps = srv->conns[c].maps;
+
+		for (uint32_t i = 0; maps && (i < srv->conns[c].maps_hi); ++i) {
+			const struct upcie_server_map *map = &maps[i];
+
+			// A report by physical addresses holds no range of an IOVA
+			if (map->used && !map->pages && (map->status.aspace == aspace) &&
+			    (iova < map->status.iova + map->status.nbytes) &&
+			    (map->status.iova < iova + nbytes)) {
+				return 1;
+			}
+		}
+	}
+
+	return 0;
+}
+
+
+
+
+
+
+
+
+
+/**
+ * Whether a device is at the index, not removed
+ */
+static inline int
+upcie_server_dev_present(const struct upcie_server *srv, uint32_t dev_index)
+{
+	return (dev_index < srv->ndevs) &&
+	       !(srv->devs[dev_index].status.flags & UPCIE_IPC_DEV_FLAG_REMOVED);
+}
+
+/**
+ * Remove an address space that upcie_server_aspace_add() added, once no
+ * device, attachment or mapping is in it, as after the release of its last
+ * client; with the base's lock held
+ *
+ * @return 0 on success, -EINVAL for aspaces[0] or an index not in use, -EBUSY
+ *         while something is in it
+ */
+static inline int
+upcie_server_aspace_remove(struct upcie_server *srv, uint8_t aspace)
+{
+	if (!aspace || (aspace >= srv->naspaces) || !srv->aspaces[aspace].kind) {
+		return -EINVAL;
+	}
+	for (uint32_t d = 0; d < srv->ndevs; ++d) {
+		if (upcie_server_dev_present(srv, d) && (srv->devs[d].status.aspace == aspace)) {
+			return -EBUSY;
+		}
+	}
+	for (int c = 0; c < UPCIE_SERVER_CONNS_MAX; ++c) {
+		const struct upcie_server_conn *conn = &srv->conns[c];
+
+		// A released client keeps its devs until the slot is taken again
+		for (uint32_t d = 0; ((conn->sock >= 0) || conn->maps) && (d < srv->ndevs); ++d) {
+			if ((conn->devs & (1ULL << d)) && (conn->aspaces[d] == aspace)) {
+				return -EBUSY;
+			}
+		}
+		for (uint32_t i = 0; conn->maps && (i < conn->nmaps); ++i) {
+			if (conn->maps[i].used && (conn->maps[i].status.aspace == aspace)) {
+				return -EBUSY;
+			}
+		}
+	}
+	memset(&srv->aspaces[aspace], 0, sizeof(srv->aspaces[aspace]));
+	srv->aspace_flags[aspace] = 0;
+	while ((srv->naspaces > 1) && !srv->aspaces[srv->naspaces - 1].kind) {
+		srv->naspaces -= 1;
+	}
+
+	return 0;
+}
+
+static inline int
+upcie_server_notice(struct upcie_server *srv, struct upcie_server_conn *conn,
+		    struct upcie_ipc_hdr *msg, uint32_t drop_at);
+
+/**
+ * Whether a client is attached to the device at the index, a client whose
+ * release waits for its regions included
+ */
+static inline int
+upcie_server_dev_held(const struct upcie_server *srv, uint32_t dev_index)
+{
+	for (int c = 0; c < UPCIE_SERVER_CONNS_MAX; ++c) {
+		const struct upcie_server_conn *conn = &srv->conns[c];
+
+		// A released client keeps its devs until the slot is taken again
+		if (((conn->sock >= 0) || conn->maps) && (conn->devs & (1ULL << dev_index))) {
+			return 1;
+		}
+	}
+
+	return 0;
+}
+
+/**
+ * Tell every connected client that a device was added or removed; with the
+ * base's lock held
+ */
+static inline void
+upcie_server_dev_event(struct upcie_server *srv, uint32_t dev_index, uint32_t event)
+{
+	for (int c = 0; c < UPCIE_SERVER_CONNS_MAX; ++c) {
+		struct upcie_server_conn *conn = &srv->conns[c];
+		struct upcie_ipc_device_event msg = {
+			.hdr = {.op = UPCIE_IPC_OP_DEVICE_EVENT,
+				.nbytes = sizeof(msg),
+				.dev_index = dev_index},
+			.event = event,
+		};
+
+		if ((conn->sock < 0) || conn->closing || !conn->version_done) {
+			continue;
+		}
+		snprintf(msg.bdf, sizeof(msg.bdf), "%s", srv->devs[dev_index].status.bdf);
+		upcie_server_notice(srv, conn, &msg.hdr, 0);
+	}
+}
+
+/**
+ * Serve a device the server opened, at the lowest free device index; at any
+ * time, from any thread and from inside a callback
+ *
+ * An index is free when no device was added at it, or when its device was
+ * removed and no client is attached to it any more. The status, the device
+ * information and the properties are filled from the device, and the base
+ * answers UPCIE_IPC_OP_DEVICE_GET_REGION_INFO and UPCIE_IPC_OP_DEVICE_RESET
+ * from it where the domain does not, and clears Bus Master Enable through it.
+ * Every connected client is sent UPCIE_IPC_OP_DEVICE_EVENT with
+ * UPCIE_IPC_DEVICE_EVENT_ADDED. The device stays the caller's, open until the
+ * server ends or upcie_server_dev_remove() returns.
+ *
+ * @return The device index, -ENOSPC when no index is free, the errno of
+ *         upcie_device_info(), or a negative errno when taking the base's lock
+ *         failed
+ */
+static inline int
+upcie_server_dev_add(struct upcie_server *srv, struct upcie_device *device)
+{
+	struct upcie_server_dev *d;
+	uint32_t index;
+	int locked, err;
+
+	// Error-checking, so a callback, which holds the lock, gets EDEADLK
+	locked = pthread_mutex_lock(&srv->lock);
+	if (locked && (locked != EDEADLK)) {
+		return -locked;
+	}
+	for (index = 0; index < srv->ndevs; ++index) {
+		if ((srv->devs[index].status.flags & UPCIE_IPC_DEV_FLAG_REMOVED) &&
+		    !upcie_server_dev_held(srv, index)) {
+			break;
+		}
+	}
+	if (index >= UPCIE_SERVER_DEVS_MAX) {
+		err = -ENOSPC;
+		goto out;
+	}
+	d = &srv->devs[index];
+	memset(d, 0, sizeof(*d));
+	err = upcie_device_info(device, &d->info);
+	if (err) {
+		d->status.flags = UPCIE_IPC_DEV_FLAG_REMOVED;
+		goto out;
+	}
+	d->device = device;
+	snprintf(d->status.bdf, sizeof(d->status.bdf), "%s", device->func.bdf);
+	d->status.vendor_id = device->func.ident.vendor_id;
+	d->status.device_id = device->func.ident.device_id;
+	d->status.backend = device->backend;
+	d->status.iommu_group = device->iommu_group;
+	for (int i = 0; i < PCI_NBARS; ++i) {
+		d->status.bars[i].nbytes = device->func.bars[i].size;
+		d->status.bars[i].mapped = device->func.bars[i].region ? 1 : 0;
+	}
+	d->props.vendor_id = device->func.ident.vendor_id;
+	d->props.device_id = device->func.ident.device_id;
+	d->props.class_code = device->func.ident.classcode & 0xFFFFFF;
+	d->props.numa_node = -1;
+	if (index == srv->ndevs) {
+		srv->ndevs += 1;
+	}
+	upcie_server_dev_event(srv, index, UPCIE_IPC_DEVICE_EVENT_ADDED);
+	err = (int)index;
+out:
+	if (!locked) {
+		pthread_mutex_unlock(&srv->lock);
+	}
+
+	return err;
+}
+
+
+
+
+static inline void
+upcie_server_channel_free(struct upcie_server_channel *ch)
+{
+	if (ch->id) {
+		ch->conn->channels[ch->id - 1] = NULL;
+	}
+	if (ch->mem) {
+		munmap(ch->mem, ch->mem_nbytes);
+	}
+	if (ch->memfd >= 0) {
+		close(ch->memfd);
+	}
+	if (ch->wake_fd >= 0) {
+		close(ch->wake_fd);
+	}
+	if (ch->wake_peer >= 0) {
+		close(ch->wake_peer);
+	}
+	free(ch);
+}
+
+static inline int
+upcie_server_regions_held(const struct upcie_server_conn *conn)
+{
+	for (uint32_t i = 0; conn->maps && (i < conn->nmaps); ++i) {
+		if (__atomic_load_n(&conn->maps[i].region_state, __ATOMIC_ACQUIRE) &
+		    UPCIE_SERVER_REGION_HELD_MASK) {
+			return 1;
+		}
+	}
+
+	return 0;
+}
+
+/**
+ * Clear Bus Master Enable of a device through its configuration space: that of
+ * its upcie_device, or else the one in sysfs
+ *
+ * @return 0 on success, negative errno as open() or pci_config_bus_master_set()
+ */
+static inline int
+upcie_server_bus_master_clear(const struct upcie_server *srv, uint32_t dev_index)
+{
+	char path[512];
+	int fd, err;
+
+	if (srv->devs[dev_index].device) {
+		return upcie_device_bus_master_set(srv->devs[dev_index].device, 0);
+	}
+
+	snprintf(path, sizeof(path), "%s/%.*s/config",
+		 srv->pci_sysfs ? srv->pci_sysfs : "/sys/bus/pci/devices", PCI_BDF_LEN,
+		 srv->devs[dev_index].status.bdf);
+	fd = open(path, O_RDWR | O_CLOEXEC);
+	if (fd < 0) {
+		return -errno;
+	}
+	err = pci_config_bus_master_set(fd, 0, 0);
+	close(fd);
+
+	return err;
+}
+
+/**
+ * Stop the devices a client attached to, by the domain's stop or else by
+ * clearing Bus Master Enable, and mark them failed
+ *
+ * @return 0 when every one was stopped, -ENODEV when the client attached to
+ *         none, or the errno of the device that could not be stopped
+ */
+static inline int
+upcie_server_devices_stop(struct upcie_server *srv, struct upcie_server_conn *conn)
+{
+	if (!conn->devs) {
+		return -ENODEV;
+	}
+	for (uint32_t i = 0; i < srv->ndevs; ++i) {
+		int err = -ENOSYS;
+
+		// The server stopped a removed device before it removed it
+		if (!(conn->devs & (1ULL << i)) || !upcie_server_dev_present(srv, i)) {
+			continue;
+		}
+		if (srv->domain.stop) {
+			err = srv->domain.stop(srv->domain.arg, conn, i);
+		}
+		if (!err) {
+			continue;
+		}
+		if (err < 0) {
+			UPCIE_DEBUG("FAILED: the domain did not stop dev(%u); err(%d)", i, err);
+			err = upcie_server_bus_master_clear(srv, i);
+			if (err) {
+				return err;
+			}
+		}
+		srv->devs[i].status.flags |= UPCIE_IPC_DEV_FLAG_FAILED;
+	}
+
+	return 0;
+}
+
+static inline void
+upcie_server_release_finish(struct upcie_server *srv, struct upcie_server_conn *conn, int failed)
+{
+	int held, keep_memory = 0;
+
+	// Invalid first, so that no request takes a hold after the check
+	for (uint32_t i = 0; conn->maps && (i < conn->nmaps); ++i) {
+		__atomic_fetch_and(&conn->maps[i].region_state, ~UPCIE_SERVER_REGION_VALID,
+				   __ATOMIC_ACQ_REL);
+	}
+	held = upcie_server_regions_held(conn);
+	conn->owed_channel = NULL;
+	// The device still holds the client's memory after the domain's release.
+	// Once the device is stopped the memory is freed; without that it is kept,
+	// as unmapping would hand its IOVAs to the next client while the device
+	// reaches them. Either way the region table, the channels and the slot
+	// wait for upcie_server_reclaim(), since the taker still puts the regions
+	// and completes the requests through ch->conn, which must not name
+	// another client. No region is valid any more, so later requests of the
+	// channels fail
+	// A release that failed leaves the device reaching the memory as a held
+	// region does, but no put tells when it stops, so a failed stop keeps the
+	// memory until the server ends
+	if (held || (failed && conn->devs)) {
+		int err = upcie_server_devices_stop(srv, conn);
+
+		keep_memory = err != 0;
+		UPCIE_DEBUG("FAILED: client(%u) released with regions held(%d) or failed(%d); "
+			    "stop(%d)",
+			    conn->id, held, failed, err);
+		conn->stranded = keep_memory && !held;
+		// The domain's stop may have put the last hold already
+		held = keep_memory || upcie_server_regions_held(conn);
+		conn->kept = held;
+	}
+	for (int i = 0; !held && (i < UPCIE_SERVER_CHANNELS_MAX); ++i) {
+		if (conn->channels[i]) {
+			upcie_server_channel_free(conn->channels[i]);
+		}
+	}
+	for (uint32_t i = 0; !keep_memory && conn->maps && (i < conn->nmaps); ++i) {
+		struct upcie_server_map *map = &conn->maps[i];
+
+		if (!map->used) {
+			continue;
+		}
+		switch (map->status.kind) {
+		case UPCIE_IPC_MAP_KIND_HOST:
+		case UPCIE_IPC_MAP_KIND_HOST_FD:
+		case UPCIE_IPC_MAP_KIND_DMABUF:
+			// A reported mapping too, as the client cannot remove it any
+			// more; unless its range was unmapped and given to another
+			// mapping, which the unmap would remove with it
+			map->used = 0;
+			// A report by physical addresses mapped nothing
+			if (map->pages) {
+				break;
+			}
+			if (map->reported &&
+			    upcie_server_map_overlaps(srv, map->status.aspace, map->status.iova,
+						      map->status.nbytes)) {
+				UPCIE_DEBUG("FAILED: client(%u) reported a mapping that overlaps "
+					    "another; not unmapped",
+					    conn->id);
+				break;
+			}
+			if (srv->ops.dma_unmap) {
+				srv->ops.dma_unmap(srv->ops.arg, map);
+			}
+			break;
+		case UPCIE_IPC_MAP_KIND_HEAP:
+			upcie_server_heap_free(srv, conn, map->heap_offset);
+			break;
+		default:
+			break;
+		}
+		upcie_server_map_clear(map);
+	}
+	if (!held) {
+		free(conn->maps);
+		conn->maps = NULL;
+	}
+
+	upcie_server_out_free(conn);
+	if (conn->sock >= 0) {
+		upcie_server_fd_close(srv, conn->sock, conn->cred.uid);
+	}
+	conn->sock = -1;
+	conn->owed = 0;
+	conn->closing = 0;
+	if (!held) {
+		if (srv->domain.released) {
+			srv->domain.released(srv->domain.arg, conn);
+		}
+		conn->domain = NULL;
+	}
+}
+
+
+/**
+ * End a connection and release what its client held
+ *
+ * The domain's release runs first, then the base unmaps the client's
+ * mappings, those it reported too, frees its heap memory and forgets the
+ * regions the domain entered. When release returns -EINPROGRESS, the rest waits
+ * for upcie_server_done(), and the connection keeps its place until then.
+ */
+static inline void
+upcie_server_release(struct upcie_server *srv, struct upcie_server_conn *conn)
+{
+	int err = 0;
+
+	if ((conn->sock < 0) || conn->closing) {
+		return;
+	}
+	if (srv->domain.release && (!conn->observer || srv->domain.observable)) {
+		err = srv->domain.release(srv->domain.arg, conn);
+	}
+
+	upcie_server_release_finish(srv, conn, err < 0);
+}
+
+/**
+ * Add a connected socket as a connection, after admitting its peer
+ *
+ * @return 0 on success, -EPERM when the peer is refused, -EMFILE when the
+ *         server holds UPCIE_SERVER_CONNS_MAX connections, negative errno on
+ *         error; on error sock is closed
+ */
+static inline int
+upcie_server_adopt(struct upcie_server *srv, int sock)
+{
+	enum upcie_server_admit admit;
+	struct upcie_server_conn *conn = NULL;
+	struct upcie_server_map *maps = NULL;
+	struct ucred cred;
+	char path[64];
+	FILE *fp;
+	int err;
+
+	err = upcie_server_peer_cred(sock, &cred);
+	if (err) {
+		upcie_server_fd_close(srv, sock, (uid_t)-1);
+		return err;
+	}
+	if (srv->admit) {
+		admit = srv->admit(srv->admit_arg, &cred);
+	} else {
+		admit = (cred.uid == geteuid()) ? UPCIE_SERVER_ADMIT_FULL
+						: UPCIE_SERVER_ADMIT_REFUSE;
+	}
+	// Without a pin limit one client could pin all memory
+	if ((admit == UPCIE_SERVER_ADMIT_REFUSE) ||
+	    ((admit == UPCIE_SERVER_ADMIT_MEDIATED) && !srv->pin_max_nbytes)) {
+		upcie_server_fd_close(srv, sock, cred.uid);
+		return -EPERM;
+	}
+
+	for (int i = 0; i < UPCIE_SERVER_CONNS_MAX; ++i) {
+		if ((srv->conns[i].sock < 0) && !srv->conns[i].kept) {
+			conn = &srv->conns[i];
+			break;
+		}
+	}
+	if (!conn) {
+		upcie_server_fd_close(srv, sock, cred.uid);
+		return -EMFILE;
+	}
+
+	if (admit != UPCIE_SERVER_ADMIT_OBSERVER) {
+		maps = srv->maps_max ? calloc(srv->maps_max, sizeof(*maps)) : NULL;
+		if (!maps) {
+			upcie_server_fd_close(srv, sock, cred.uid);
+			return -ENOMEM;
+		}
+	}
+	memset(conn, 0, sizeof(*conn));
+	conn->maps = maps;
+	conn->nmaps = maps ? srv->maps_max : 0;
+	conn->sock = sock;
+	conn->id = srv->client_id_next++;
+	conn->cred = cred;
+	conn->connected_s = (uint64_t)time(NULL);
+	conn->observer = (admit == UPCIE_SERVER_ADMIT_OBSERVER);
+	conn->sees_all = conn->observer;
+	conn->mediated = (admit == UPCIE_SERVER_ADMIT_MEDIATED);
+	conn->msg_nbytes_max = UPCIE_IPC_MSG_NBYTES_BASE;
+	conn->fds_max = UPCIE_IPC_FDS_BASE;
+
+	snprintf(path, sizeof(path), "/proc/%d/comm", (int)cred.pid);
+	fp = fopen(path, "r");
+	if (fp) {
+		if (fgets(conn->comm, sizeof(conn->comm), fp)) {
+			conn->comm[strcspn(conn->comm, "\n")] = '\0';
+		}
+		fclose(fp);
+	}
+
+	return 0;
+}
+
+/**
+ * Listen for clients on a unix socket at path, replacing a stale one
+ *
+ * The socket is bound to path with ".new" appended and renamed to path once it
+ * listens, so a client never finds path bound but not yet listening. The name
+ * with ".new" must fit in sun_path.
+ *
+ * @return 0 on success, negative errno on error
+ */
+static inline int
+upcie_server_listen(struct upcie_server *srv, const char *path)
+{
+	struct sockaddr_un addr = {.sun_family = AF_UNIX};
+	int sock, err;
+
+	if (!path || (srv->sock >= 0)) {
+		return -EINVAL;
+	}
+	if (snprintf(addr.sun_path, sizeof(addr.sun_path), "%s.new", path) >=
+	    (int)sizeof(addr.sun_path)) {
+		return -ENAMETOOLONG;
+	}
+
+	sock = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+	if (sock < 0) {
+		return -errno;
+	}
+	unlink(addr.sun_path);
+	if (bind(sock, (struct sockaddr *)&addr, sizeof(addr))) {
+		err = -errno;
+		close(sock);
+		return err;
+	}
+	if (listen(sock, 16) || rename(addr.sun_path, path)) {
+		err = -errno;
+		unlink(addr.sun_path);
+		close(sock);
+		return err;
+	}
+
+	srv->sock = sock;
+	snprintf(srv->path, sizeof(srv->path), "%s", path);
+
+	return 0;
+}
+
+/**
+ * Release every client, and stop listening
+ *
+ * Waits for answers owed by the domain, so the thread that answers has to
+ * run until this returns. Every connection is shut down first, so no client
+ * receives an answer owed to it; it sees its connection end instead, and
+ * upcie_server_done() returns -EPIPE.
+ */
+static inline void
+upcie_server_term(struct upcie_server *srv)
+{
+	pthread_mutex_lock(&srv->lock);
+	// Every client learns that the server is going before the domain's
+	// release deletes its queues, so that it fails what it has in flight
+	for (int i = 0; i < UPCIE_SERVER_CONNS_MAX; ++i) {
+		if (srv->conns[i].sock >= 0) {
+			shutdown(srv->conns[i].sock, SHUT_RDWR);
+		}
+	}
+	for (;;) {
+		struct pollfd pfd = {.fd = srv->wake[0], .events = POLLIN};
+		char drain[64];
+		int owed = 0;
+
+		for (int i = 0; i < UPCIE_SERVER_CONNS_MAX; ++i) {
+			if (!srv->conns[i].owed) {
+				upcie_server_release(srv, &srv->conns[i]);
+			}
+			owed += srv->conns[i].owed ? 1 : 0;
+		}
+		if (!owed) {
+			break;
+		}
+		pthread_mutex_unlock(&srv->lock);
+		poll(&pfd, 1, 1000);
+		while (read(srv->wake[0], drain, sizeof(drain)) > 0) {
+		}
+		pthread_mutex_lock(&srv->lock);
+	}
+	if (srv->sock >= 0) {
+		close(srv->sock);
+		unlink(srv->path);
+		srv->sock = -1;
+	}
+	upcie_server_parked_close(srv, 1);
+	pthread_mutex_unlock(&srv->lock);
+
+	close(srv->wake[0]);
+	close(srv->wake[1]);
+	srv->wake[0] = srv->wake[1] = -1;
+	pthread_mutex_destroy(&srv->lock);
+}
+
+/**
+ * Fill the descriptors to poll: the wake pipe, the listening socket, and the
+ * connections
+ *
+ * A connection is polled for POLLOUT while its outbox holds messages, and for
+ * POLLIN unless it is owed an answer, its outbox holds outbox_read_max
+ * messages, or the domain's readable says not to. One owed an answer with an
+ * empty outbox is left out.
+ *
+ * @return How many were filled, at most max
+ */
+static inline int
+upcie_server_pollfds(struct upcie_server *srv, struct pollfd *fds, int max)
+{
+	int n = 0;
+
+	pthread_mutex_lock(&srv->lock);
+	if (n < max) {
+		fds[n++] = (struct pollfd){.fd = srv->wake[0], .events = POLLIN};
+	}
+	if ((srv->sock >= 0) && (n < max) && upcie_server_parking_room(srv)) {
+		fds[n++] = (struct pollfd){.fd = srv->sock, .events = POLLIN};
+	}
+	for (int i = 0; (i < UPCIE_SERVER_CONNS_MAX) && (n < max); ++i) {
+		struct upcie_server_conn *conn = &srv->conns[i];
+		short events = 0;
+
+		if (conn->sock < 0) {
+			continue;
+		}
+		if (conn->out_head) {
+			events |= POLLOUT;
+		}
+		if (!conn->owed && (conn->nout < srv->outbox_read_max) &&
+		    !upcie_server_closes_full(srv, conn) && upcie_server_parking_room(srv) &&
+		    (!srv->domain.readable || srv->domain.readable(srv->domain.arg, conn))) {
+			events |= POLLIN;
+		}
+		// An owed connection reports a hang-up without asking, and until its
+		// answer nothing can end it
+		if (conn->owed && !events) {
+			continue;
+		}
+		fds[n++] = (struct pollfd){.fd = conn->sock, .events = events};
+	}
+	pthread_mutex_unlock(&srv->lock);
+
+	return n;
+}
+
+/**
+ * Whether the status withholds a client's identity and addresses from the asker:
+ * from one of another user, unless the asker is root or was admitted as an
+ * observer
+ */
+static inline int
+upcie_server_status_hides(const struct upcie_server_conn *asker,
+			  const struct upcie_server_conn *conn)
+{
+	return !asker->sees_all && asker->cred.uid && (conn->cred.uid != asker->cred.uid);
+}
+
+static inline int
+upcie_server_status_fill(struct upcie_server *srv, const struct upcie_server_conn *asker,
+			 struct upcie_ipc_hdr *msg, size_t buf_nbytes)
+{
+	struct upcie_ipc_status *status = (void *)((uint8_t *)msg + sizeof(*msg));
+	size_t avail = buf_nbytes - sizeof(*msg);
+	size_t blob = srv->domain.status ? srv->domain.status_nbytes : 0;
+	uint32_t nmaps = 0;
+	uint16_t nclients = 0, nclients_fit, nmaps_fit;
+	int err, n;
+
+	for (int c = 0; c < UPCIE_SERVER_CONNS_MAX; ++c) {
+		const struct upcie_server_map *maps = srv->conns[c].maps;
+
+		nclients += (srv->conns[c].sock >= 0) ? 1 : 0;
+		for (uint32_t i = 0; maps && (i < srv->conns[c].nmaps); ++i) {
+			nmaps += maps[i].used ? 1 : 0;
+		}
+	}
+
+	nmaps_fit = (nmaps < UINT16_MAX) ? (uint16_t)nmaps : UINT16_MAX;
+	nclients_fit = nclients;
+	// The maps, then the clients, give way to the domain's blob, which a reader
+	// may need whole
+	for (;;) {
+		err = upcie_ipc_status_init(status, (blob < avail) ? avail - blob : 0, srv->ndevs,
+					    srv->naspaces, nmaps_fit, nclients_fit);
+		if (!err || (!nmaps_fit && !nclients_fit)) {
+			break;
+		}
+		if (nmaps_fit) {
+			nmaps_fit /= 2;
+		} else {
+			nclients_fit -= 1;
+		}
+	}
+	if (err) {
+		return err;
+	}
+	status->pid = getpid();
+	status->started_s = srv->started_s;
+	if (nmaps_fit < nmaps) {
+		status->flags |= UPCIE_IPC_STATUS_FLAG_MAPS_CUT;
+	}
+	if (nclients_fit < nclients) {
+		status->flags |= UPCIE_IPC_STATUS_FLAG_CLIENTS_CUT;
+	}
+
+	for (uint32_t d = 0; d < srv->ndevs; ++d) {
+		struct upcie_ipc_status_dev *dev =
+			upcie_ipc_status_entry(status, UPCIE_IPC_STATUS_PART_DEV, d);
+
+		*dev = srv->devs[d].status;
+		upcie_ipc_str_pad(dev->bdf, sizeof(dev->bdf));
+	}
+
+	for (uint32_t a = 0; a < srv->naspaces; ++a) {
+		struct upcie_ipc_status_aspace *aspace =
+			upcie_ipc_status_entry(status, UPCIE_IPC_STATUS_PART_ASPACE, a);
+
+		*aspace = srv->aspaces[a];
+		aspace->ndevs = 0;
+		for (uint32_t d = 0; d < srv->ndevs; ++d) {
+			aspace->ndevs += (upcie_server_dev_present(srv, d) &&
+					  (srv->devs[d].status.aspace == a))
+						 ? 1
+						 : 0;
+		}
+		if ((srv->aspace_flags[a] & UPCIE_SERVER_ASPACE_HEAP) && srv->heap) {
+			aspace->heap_nbytes = srv->heap->dmem->size;
+			aspace->heap_used = srv->domain.heap_used
+						    ? srv->domain.heap_used(srv->domain.arg)
+						    : dmamem_heap_used(srv->heap);
+		}
+	}
+
+	n = 0;
+	for (int c = 0; c < UPCIE_SERVER_CONNS_MAX; ++c) {
+		const struct upcie_server_map *maps = srv->conns[c].maps;
+
+		for (uint32_t i = 0; maps && (i < srv->conns[c].nmaps) && (n < nmaps_fit); ++i) {
+			struct upcie_ipc_status_map *entry;
+
+			if (!maps[i].used) {
+				continue;
+			}
+			entry = upcie_ipc_status_entry(status, UPCIE_IPC_STATUS_PART_MAP, n++);
+			*entry = maps[i].status;
+			if (upcie_server_status_hides(asker, &srv->conns[c])) {
+				entry->iova = 0;
+				entry->st_dev = 0;
+				entry->st_ino = 0;
+			}
+		}
+	}
+
+	n = 0;
+	for (int i = 0; i < UPCIE_SERVER_CONNS_MAX; ++i) {
+		const struct upcie_server_conn *conn = &srv->conns[i];
+		struct upcie_ipc_status_client *client;
+
+		if ((conn->sock < 0) || (n >= nclients_fit)) {
+			continue;
+		}
+		client = upcie_ipc_status_entry(status, UPCIE_IPC_STATUS_PART_CLIENT, n++);
+		client->id = conn->id;
+		client->pid = conn->cred.pid;
+		client->uid = conn->cred.uid;
+		client->flags = conn->observer ? UPCIE_IPC_CLIENT_FLAG_OBSERVER : 0;
+		memcpy(client->comm, conn->comm, sizeof(client->comm));
+		client->connected_s = conn->connected_s;
+		client->devs = conn->devs;
+		if (upcie_server_status_hides(asker, conn)) {
+			client->pid = 0;
+			client->uid = UPCIE_IPC_STATUS_UID_REDACTED;
+			client->flags |= UPCIE_IPC_CLIENT_FLAG_REDACTED;
+			memset(client->comm, 0, sizeof(client->comm));
+		}
+		for (uint32_t m = 0; conn->maps && (m < conn->nmaps); ++m) {
+			const struct upcie_server_map *map = &conn->maps[m];
+
+			if (map->used && (map->status.kind < UPCIE_IPC_MAP_KIND_COUNT)) {
+				client->nmaps[map->status.kind] += 1;
+				client->map_nbytes[map->status.kind] += map->status.nbytes;
+			}
+		}
+	}
+
+	if (srv->domain.status) {
+		n = srv->domain.status(srv->domain.arg, (uint8_t *)status + status->nbytes,
+				       avail - status->nbytes);
+		if (n < 0) {
+			return n;
+		}
+		status->domain_nbytes = (uint32_t)n;
+	}
+
+	return (int)(sizeof(*msg) + status->nbytes + status->domain_nbytes);
+}
+
+/**
+ * Answer UPCIE_IPC_OP_DEVICE_GET_INFO: the device's information, its
+ * properties, and the domain's capability; return the reply's nbytes or a
+ * negative errno
+ */
+static inline int
+upcie_server_device_info(struct upcie_server *srv, struct upcie_server_conn *conn,
+			 uint32_t dev_index, struct upcie_ipc_device_info *msg, size_t buf_nbytes)
+{
+	const size_t props_at = sizeof(msg->info);
+	const size_t domain_at = props_at + sizeof(struct upcie_ipc_device_props);
+	struct upcie_ipc_device_props *props;
+	struct upcie_ipc_info_cap_hdr *domain;
+	size_t room = buf_nbytes - sizeof(msg->hdr);
+	size_t need = domain_at;
+	int n = 0;
+
+	if (msg->info.argsz < sizeof(msg->info)) {
+		return -EINVAL;
+	}
+	if (msg->info.argsz < room) {
+		room = msg->info.argsz;
+	}
+
+	props = (void *)((uint8_t *)&msg->info + props_at);
+	domain = (void *)((uint8_t *)&msg->info + domain_at);
+	memcpy(props, &srv->devs[dev_index].props, sizeof(*props));
+	upcie_ipc_str_pad(props->name, sizeof(props->name));
+	upcie_ipc_str_pad(props->driver, sizeof(props->driver));
+	upcie_ipc_str_pad(props->firmware, sizeof(props->firmware));
+	props->hdr.id = UPCIE_IPC_DEVICE_INFO_CAP_PROPS;
+	props->hdr.version = UPCIE_IPC_DEVICE_PROPS_VERSION;
+	props->hdr.next = 0;
+
+	if (srv->domain.device_info) {
+		size_t cap_room = (room > domain_at) ? (room - domain_at) : 0;
+
+		memset(domain, 0, cap_room);
+		n = srv->domain.device_info(srv->domain.arg, conn, dev_index, props, domain,
+					    cap_room);
+		if (n < 0) {
+			return n;
+		}
+		if (n && ((size_t)n < sizeof(*domain))) {
+			return -EPROTO;
+		}
+		need += (size_t)((n + 7) & ~7);
+	}
+
+	memcpy(&msg->info, &srv->devs[dev_index].info, sizeof(msg->info));
+	msg->info.flags |= VFIO_DEVICE_FLAGS_CAPS;
+	msg->info.argsz = need;
+	if (need > room) {
+		msg->info.cap_offset = 0;
+		return sizeof(*msg);
+	}
+	msg->info.cap_offset = props_at;
+	if (n) {
+		props->hdr.next = domain_at;
+		domain->id = UPCIE_IPC_DEVICE_INFO_CAP_DOMAIN;
+		domain->next = 0;
+	}
+
+	return (int)(sizeof(msg->hdr) + need);
+}
+
+
+
+
+/**
+ * Check that a client may use the device a domain command names, as the base
+ * checks for its own operations
+ *
+ * @param srv The server
+ * @param conn The client
+ * @param dev_index The command's dev_index
+ *
+ * @return 0, or -ENODEV for a device the server does not have, -EPERM for one
+ *         the client has not attached, -EIO for one that failed
+ */
+static inline int
+upcie_server_dev_check(const struct upcie_server *srv, const struct upcie_server_conn *conn,
+		       uint32_t dev_index)
+{
+	if (!upcie_server_dev_present(srv, dev_index)) {
+		return -ENODEV;
+	}
+	if (!(conn->devs & (1ULL << dev_index))) {
+		return -EPERM;
+	}
+	if (srv->devs[dev_index].status.flags & UPCIE_IPC_DEV_FLAG_FAILED) {
+		return -EIO;
+	}
+
+	return 0;
+}
+
+
+
+/**
+ * Answer one command of a client; return the reply's nbytes or a negative errno
+ */
+static inline int
+upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
+		      struct upcie_ipc_hdr *msg, int *fds, uint32_t nfds, int *reply_fds,
+		      uint32_t *reply_nfds)
+{
+	struct upcie_ipc_hdr cmd = *msg;
+	size_t buf_nbytes = conn->msg_nbytes_max;
+
+	if ((cmd.op == UPCIE_IPC_OP_DEVICE_GET_INFO) || (cmd.op == UPCIE_IPC_OP_DEVICE_RESET) ||
+	    (cmd.op == UPCIE_IPC_OP_DEVICE_GET_REGION_INFO) || (cmd.op == UPCIE_IPC_OP_ATTACH) ||
+	    (cmd.op == UPCIE_IPC_OP_CHANNEL_CREATE) || (cmd.op == UPCIE_IPC_OP_DMA_MAP) ||
+	    (cmd.op == UPCIE_IPC_OP_MAP_REPORT) || (cmd.op == UPCIE_IPC_OP_DEVICE_REGION_EXPORT) ||
+	    (cmd.op == UPCIE_IPC_OP_DETACH)) {
+		if ((cmd.dev_index >= srv->ndevs) ||
+		    (!upcie_server_dev_present(srv, cmd.dev_index) &&
+		     (cmd.op != UPCIE_IPC_OP_DETACH))) {
+			return -ENODEV;
+		}
+		// ATTACH of a failed device fails, so its reset needs no attachment
+		if ((cmd.op != UPCIE_IPC_OP_DEVICE_GET_INFO) && (cmd.op != UPCIE_IPC_OP_ATTACH) &&
+		    !(conn->devs & (1ULL << cmd.dev_index)) &&
+		    !((cmd.op == UPCIE_IPC_OP_DEVICE_RESET) &&
+		      (srv->devs[cmd.dev_index].status.flags & UPCIE_IPC_DEV_FLAG_FAILED))) {
+			return -EPERM;
+		}
+		// A client reports its own mappings and detaches whatever became of
+		// the device
+		if ((srv->devs[cmd.dev_index].status.flags & UPCIE_IPC_DEV_FLAG_FAILED) &&
+		    (cmd.op != UPCIE_IPC_OP_DEVICE_GET_INFO) &&
+		    (cmd.op != UPCIE_IPC_OP_DEVICE_RESET) && (cmd.op != UPCIE_IPC_OP_MAP_REPORT) &&
+		    (cmd.op != UPCIE_IPC_OP_DETACH)) {
+			return -EIO;
+		}
+		// A mediated client reaches the device only through the server
+		if (conn->mediated && ((cmd.op == UPCIE_IPC_OP_DEVICE_RESET) ||
+				       (cmd.op == UPCIE_IPC_OP_DEVICE_GET_REGION_INFO) ||
+				       (cmd.op == UPCIE_IPC_OP_DEVICE_REGION_EXPORT))) {
+			return -EPERM;
+		}
+	}
+	// The arrangement, and with it what the client may do, comes with ATTACH
+	if (!conn->arranged &&
+	    ((cmd.op == UPCIE_IPC_OP_DMA_MAP) || (cmd.op == UPCIE_IPC_OP_HEAP_ALLOC) ||
+	     (cmd.op == UPCIE_IPC_OP_MAP_REPORT))) {
+		return -EPERM;
+	}
+
+	switch (cmd.op) {
+	case UPCIE_IPC_OP_DEVICE_GET_INFO:
+		return upcie_server_device_info(srv, conn, cmd.dev_index, (void *)msg, buf_nbytes);
+
+	case UPCIE_IPC_OP_STATUS:
+		if (conn->mediated) {
+			return -EPERM;
+		}
+		return upcie_server_status_fill(srv, conn, msg, buf_nbytes);
+
+	case UPCIE_IPC_OP_DOMAIN:
+		if (!srv->domain.handle) {
+			return -ENOSYS;
+		}
+		return srv->domain.handle(srv->domain.arg, conn, msg, buf_nbytes, fds, nfds,
+					  reply_fds, reply_nfds);
+
+	default:
+		return -ENOSYS;
+	}
+}
+
+static inline int
+upcie_server_step_locked(struct upcie_server *srv, int fd, short revents)
+{
+	struct upcie_ipc_hdr *msg = (void *)srv->buf;
+	struct upcie_server_conn *conn = NULL;
+	int fds[UPCIE_IPC_RECV_FDS_MAX], reply_fds[UPCIE_IPC_FDS_MAX];
+	uint32_t nfds = 0, reply_nfds = 0;
+	struct upcie_ipc_hdr cmd;
+	int n, err, close_after = 0, exported = -1;
+
+	if (fd == srv->sock) {
+		int sock;
+
+		if (!upcie_server_parking_room(srv)) {
+			return 0;
+		}
+		sock = accept4(srv->sock, NULL, NULL, SOCK_CLOEXEC);
+		if (sock < 0) {
+			return ((errno == EAGAIN) || (errno == EINTR)) ? 0 : -errno;
+		}
+		err = upcie_server_adopt(srv, sock);
+		return (err == -EPERM) ? 0 : err;
+	}
+
+	for (int i = 0; i < UPCIE_SERVER_CONNS_MAX; ++i) {
+		if (srv->conns[i].sock == fd) {
+			conn = &srv->conns[i];
+			break;
+		}
+	}
+	if (!conn) {
+		return -ENOENT;
+	}
+	if (revents & POLLOUT) {
+		int queued = (conn->out_head != NULL);
+
+		if (upcie_server_out_flush(conn)) {
+			revents |= POLLERR;
+			revents &= ~POLLIN;
+		} else if (!conn->out_head) {
+			if (queued && srv->domain.drained) {
+				srv->domain.drained(srv->domain.arg, conn);
+			}
+		}
+	}
+	if ((revents & (POLLERR | POLLHUP | POLLNVAL)) && !(revents & POLLIN)) {
+		// Nothing more reaches the client; an owed connection ends with its answer
+		if (conn->owed) {
+			upcie_server_out_free(conn);
+			shutdown(conn->sock, SHUT_RDWR);
+		} else {
+			upcie_server_release(srv, conn);
+		}
+		return 0;
+	}
+	if (!(revents & POLLIN) || upcie_server_closes_full(srv, conn) ||
+	    !upcie_server_parking_room(srv)) {
+		return 0;
+	}
+
+	err = upcie_ipc_recv_all(conn->sock, msg, conn->msg_nbytes_max, fds, &nfds, MSG_DONTWAIT);
+	if (!err && (nfds > conn->fds_max)) {
+		err = -EPROTO;
+	}
+	if (err) {
+		upcie_server_fds_close(srv, conn->cred.uid, fds, &nfds);
+	}
+	if (err == -EAGAIN) {
+		return 0;
+	}
+	if (err) {
+		upcie_server_release(srv, conn);
+		return 0;
+	}
+	cmd = *msg;
+	conn->error_text[0] = '\0';
+
+	if (((cmd.flags & UPCIE_IPC_HDR_TYPE_MASK) != UPCIE_IPC_HDR_TYPE_COMMAND) ||
+	    (cmd.flags & UPCIE_IPC_HDR_FLAG_ERROR)) {
+		n = -EPROTO;
+		close_after = 1;
+	} else if ((cmd.flags & UPCIE_IPC_HDR_FLAG_NO_REPLY) &&
+		   ((cmd.op != UPCIE_IPC_OP_DOMAIN) || !conn->version_done || conn->observer)) {
+		upcie_server_fds_close(srv, conn->cred.uid, fds, &nfds);
+		upcie_server_release(srv, conn);
+		return 0;
+	} else if (cmd.op == UPCIE_IPC_OP_VERSION) {
+		struct upcie_ipc_version *version = (void *)msg;
+		uint32_t nbytes_max = (srv->msg_nbytes_max < sizeof(srv->buf))
+					      ? srv->msg_nbytes_max
+					      : (uint32_t)sizeof(srv->buf);
+		uint32_t fds_max =
+			(srv->fds_max < UPCIE_IPC_FDS_MAX) ? srv->fds_max : UPCIE_IPC_FDS_MAX;
+
+		// A failed VERSION carries the server's version and limits; the buffer
+		// past a short command holds an earlier message
+		if (cmd.nbytes < sizeof(*version)) {
+			memset((uint8_t *)msg + cmd.nbytes, 0, sizeof(*version) - cmd.nbytes);
+		}
+		if (conn->version_done || (cmd.nbytes < sizeof(*version))) {
+			n = (int)upcie_server_version_refuse(
+				version, nbytes_max, fds_max,
+				conn->version_done ? -EPROTO : -EINVAL, NULL, version);
+			close_after = 1;
+			upcie_server_fds_close(srv, conn->cred.uid, fds, &nfds);
+			goto send;
+		} else {
+			if (version->flags & UPCIE_IPC_VERSION_FLAG_OBSERVER) {
+				conn->observer = 1;
+			}
+			err = upcie_server_version_reply(
+				version, nbytes_max, fds_max, srv->pgsizes,
+				srv->domain.name ? srv->domain.name : "",
+				conn->observer ? UPCIE_IPC_VERSION_FLAG_OBSERVER : 0, version,
+				&conn->msg_nbytes_max, &conn->fds_max);
+			conn->version_done = !err;
+			close_after = (err != 0);
+			n = (int)version->hdr.nbytes;
+			upcie_server_fds_close(srv, conn->cred.uid, fds, &nfds);
+			goto send;
+		}
+	} else if (!conn->version_done) {
+		n = -EPROTO;
+		close_after = 1;
+	} else if (conn->observer && !upcie_ipc_op_observable(cmd.op) &&
+		   !((cmd.op == UPCIE_IPC_OP_DOMAIN) && srv->domain.observable)) {
+		n = -EPERM;
+	} else if (cmd.nbytes < upcie_ipc_op_cmd_nbytes(cmd.op)) {
+		n = -EINVAL;
+	} else {
+		n = upcie_server_dispatch(srv, conn, msg, fds, nfds, reply_fds, &reply_nfds);
+		if ((cmd.op == UPCIE_IPC_OP_DEVICE_REGION_EXPORT) && reply_nfds) {
+			exported = reply_fds[0];
+		}
+		if ((n >= 0) && (reply_nfds > conn->fds_max)) {
+			n = -EMSGSIZE;
+		}
+	}
+
+	upcie_server_fds_close(srv, conn->cred.uid, fds, &nfds);
+
+	if (cmd.flags & UPCIE_IPC_HDR_FLAG_NO_REPLY) {
+		if (n < 0) {
+			upcie_server_release(srv, conn);
+		}
+		return 0;
+	}
+	if (n < 0) {
+		upcie_server_reply_error(msg, &cmd, n);
+		upcie_server_error_text_put(conn, msg, sizeof(srv->buf));
+		reply_nfds = 0;
+	} else {
+		upcie_server_reply_init(msg, &cmd, (uint32_t)n);
+	}
+
+send:
+	msg->nfds = reply_nfds;
+	err = upcie_server_out_send(srv, conn, msg, reply_fds, 0);
+	// The reply passed the channel's memory, or a duplicate waits in the outbox
+	if (exported >= 0) {
+		close(exported);
+	}
+	if (err || close_after) {
+		upcie_server_release(srv, conn);
+	}
+
+	return 0;
+}
+
+/**
+ * Accept a connection, or read and answer one message of a connection
+ *
+ * @param srv The server
+ * @param fd A descriptor from upcie_server_pollfds() that poll() found ready
+ * @param revents What poll() found
+ *
+ * @return 0 on success, also when a connection ended, negative errno when
+ *         accepting failed; the server goes on either way
+ */
+static inline int
+upcie_server_step(struct upcie_server *srv, int fd, short revents)
+{
+	int err;
+
+	if (fd == srv->wake[0]) {
+		char drain[64];
+
+		while (read(srv->wake[0], drain, sizeof(drain)) > 0) {
+		}
+		if (srv->nparked) {
+			pthread_mutex_lock(&srv->lock);
+			upcie_server_parked_close(srv, 0);
+			pthread_mutex_unlock(&srv->lock);
+		}
+		return 0;
+	}
+
+	pthread_mutex_lock(&srv->lock);
+	err = upcie_server_step_locked(srv, fd, revents);
+	pthread_mutex_unlock(&srv->lock);
+
+	return err;
+}
+
+
+
+
+/**
+ * Send a connection a notice, a command of the server's that wants no reply
+ *
+ * The notice goes out after what the connection's outbox holds. May be called
+ * from any thread, and from inside a callback, as before the reply to the
+ * command it answers. conn must be one whose release the domain has not seen.
+ *
+ * @param srv The server
+ * @param conn The connection
+ * @param msg The notice; its op, msg_id and nbytes are kept, and its flags
+ *            become UPCIE_IPC_HDR_TYPE_COMMAND with UPCIE_IPC_HDR_FLAG_NO_REPLY
+ * @param drop_at Drop the notice rather than queue it when the outbox holds
+ *                this many messages, for a notice the domain may drop; 0
+ *                never drops
+ *
+ * @return 0 when sent or queued, -EAGAIN when the notice was dropped,
+ *         -EMSGSIZE when it is longer than agreed, -ENOTCONN when conn has
+ *         ended, -ENOBUFS when the outbox would hold more than
+ *         outbox_max_nbytes, which ends the connection, negative errno when
+ *         sending failed, which ends it too
+ */
+static inline int
+upcie_server_notice(struct upcie_server *srv, struct upcie_server_conn *conn,
+		    struct upcie_ipc_hdr *msg, uint32_t drop_at)
+{
+	int locked, err;
+
+	// Error-checking, so a callback, which holds the lock, gets EDEADLK
+	locked = pthread_mutex_lock(&srv->lock);
+	if (locked && (locked != EDEADLK)) {
+		return -locked;
+	}
+
+	msg->flags = UPCIE_IPC_HDR_TYPE_COMMAND | UPCIE_IPC_HDR_FLAG_NO_REPLY;
+	msg->error = 0;
+	msg->nfds = 0;
+	if ((conn->sock < 0) || conn->closing) {
+		err = -ENOTCONN;
+	} else if ((msg->nbytes < sizeof(*msg)) || (msg->nbytes > conn->msg_nbytes_max)) {
+		err = -EMSGSIZE;
+	} else {
+		err = upcie_server_out_send(srv, conn, msg, NULL, drop_at);
+		if (err && (err != -EAGAIN)) {
+			shutdown(conn->sock, SHUT_RDWR);
+		}
+		upcie_server_wake(srv);
+	}
+
+	if (!locked) {
+		pthread_mutex_unlock(&srv->lock);
+	}
+
+	return err;
+}
+
+/**
+ * How much waits in a connection's outbox
+ *
+ * May be called from any thread, and from inside a callback.
+ *
+ * @param srv The server
+ * @param conn The connection
+ * @param nmsgs Set to the messages waiting
+ * @param nbytes Set to their bytes
+ *
+ * @return 0 on success, negative errno when the lock fails
+ */
+static inline int
+upcie_server_outbox(struct upcie_server *srv, struct upcie_server_conn *conn, uint32_t *nmsgs,
+		    uint64_t *nbytes)
+{
+	int locked = pthread_mutex_lock(&srv->lock);
+
+	if (locked && (locked != EDEADLK)) {
+		return -locked;
+	}
+	*nmsgs = conn->nout;
+	*nbytes = conn->out_nbytes;
+	if (!locked) {
+		pthread_mutex_unlock(&srv->lock);
+	}
+
+	return 0;
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+/**
+ * Step the server until a client's socket has something to read
+ *
+ * The pump of a client in the server's own process, which upcie_server_connect_local()
+ * sets: while the client waits for a reply, it steps the server, so that one
+ * thread serves its own commands through the protocol. The client's socket is
+ * polled with the server's, so an answer another thread sends wakes it.
+ *
+ * @param arg The server
+ * @param sock The client's socket
+ *
+ * @return 0, or a negative errno of poll()
+ */
+static inline int
+upcie_server_pump(void *arg, int sock)
+{
+	struct upcie_server *srv = arg;
+	struct pollfd fds[UPCIE_SERVER_CONNS_MAX + 3];
+	int n, ready;
+
+	n = upcie_server_pollfds(srv, fds, UPCIE_SERVER_CONNS_MAX + 2);
+	fds[n++] = (struct pollfd){.fd = sock, .events = POLLIN};
+	ready = poll(fds, (nfds_t)n, -1);
+	if (ready < 0) {
+		return (errno == EINTR) ? 0 : -errno;
+	}
+	for (int i = 0; i < n - 1; ++i) {
+		if (fds[i].revents) {
+			upcie_server_step(srv, fds[i].fd, fds[i].revents);
+		}
+	}
+
+	return 0;
+}
+
+/**
+ * Connect a client in the server's own process, over a socket pair
+ *
+ * The client speaks the protocol as any other: the server admits it by its
+ * credentials, which are the process's own, and releases what it holds when
+ * it closes. Its requests step the server while they wait; the process steps
+ * the server itself too when other clients connect to it. The pump polls only
+ * the server's descriptors and the client's socket, so a domain that answers
+ * a command later, with upcie_server_done(), needs another thread to do so.
+ *
+ * @param srv The server
+ * @param conn The connection to set up
+ * @param flags UPCIE_IPC_VERSION_FLAG_OBSERVER to be an observer only, or 0
+ *
+ * @return 0 on success, negative errno as upcie_server_adopt() or
+ *         upcie_ipc_conn_open_pumped()
+ */
+static inline int
+upcie_server_connect_local(struct upcie_server *srv, struct upcie_ipc_conn *conn, uint32_t flags)
+{
+	int sv[2], err;
+
+	if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv)) {
+		return -errno;
+	}
+	pthread_mutex_lock(&srv->lock);
+	err = upcie_server_adopt(srv, sv[0]);
+	pthread_mutex_unlock(&srv->lock);
+	if (err) {
+		close(sv[1]);
+		return err;
+	}
+	err = upcie_ipc_conn_open_pumped(conn, sv[1], flags, upcie_server_pump, srv);
+	if (err) {
+		close(sv[1]);
+	}
+
+	return err;
+}
+
+/**
+ * Close a client of upcie_server_connect_local(), and step the server for it
+ *
+ * The client's socket is closed and the server stepped with what is ready
+ * then, the client's end included, so the server starts its release without
+ * waiting for the process to step it. The rest is as for any client: when the
+ * domain's release answers later, the release finishes once it does.
+ *
+ * @param srv The server
+ * @param conn The connection that upcie_server_connect_local() set up
+ *
+ * @return 0, or a negative errno of poll()
+ */
+static inline int
+upcie_server_disconnect_local(struct upcie_server *srv, struct upcie_ipc_conn *conn)
+{
+	struct pollfd fds[UPCIE_SERVER_CONNS_MAX + 2];
+	int n, ready;
+
+	upcie_ipc_conn_close(conn);
+
+	n = upcie_server_pollfds(srv, fds, UPCIE_SERVER_CONNS_MAX + 2);
+	ready = poll(fds, (nfds_t)n, 0);
+	if (ready < 0) {
+		return (errno == EINTR) ? 0 : -errno;
+	}
+	for (int i = 0; i < n; ++i) {
+		if (fds[i].revents) {
+			upcie_server_step(srv, fds[i].fd, fds[i].revents);
+		}
+	}
+
+	return 0;
+}
+
+#endif /* __UPCIE_SERVER_H */
