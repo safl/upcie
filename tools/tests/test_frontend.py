@@ -128,6 +128,38 @@ def main():
             proc,
         )
 
+        program(execdir, "upcie-plain", "#!/bin/sh\n")
+        program(execdir, "upcie-odd", "#!/bin/sh\n")
+        with open(os.path.join(extdir, "odd.extension"), "w", encoding="utf-8") as ext:
+            ext.write("section=nosuch\ndescription=Odd one\n")
+        os.chmod(os.path.join(extdir, "odd.extension"), 0o644)
+        names = run(upcie, ["--list-cmds"], env).stdout.split()
+        proc = run(upcie, [], env)
+        fails += check(
+            "the overview lists every command --list-cmds prints",
+            proc.returncode == 0
+            and names
+            and all(f"  upcie {name} " in proc.stdout for name in names),
+            proc,
+        )
+        fails += check(
+            "the overview lists a program without a known section under Other commands",
+            "\nOther commands:\n" in proc.stdout
+            and proc.stdout.index("Other commands:") < proc.stdout.index("upcie odd ")
+            and "Odd one" in proc.stdout,
+            proc,
+        )
+        fails += check(
+            "the overview lists the options",
+            all(
+                f"\n  {opt} " in proc.stdout
+                for opt in ["--help", "--version", "--exec-path", "--list-cmds[=test]"]
+            ),
+            proc,
+        )
+        os.remove(os.path.join(execdir, "upcie-plain"))
+        os.remove(os.path.join(execdir, "upcie-odd"))
+
         program(execdir, "upcie-test-one", "#!/bin/sh\necho one\n")
         proc = run(upcie, ["test"], env)
         fails += check(

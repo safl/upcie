@@ -498,10 +498,25 @@ cli_extension_read(const char *name, char *section, size_t section_len, char *de
 	return section[0] ? 0 : -ENOENT;
 }
 
+static const char *const g_cli_sections[] = {"measure", "host", "serve"};
+
+static bool
+cli_section_known(const char *section)
+{
+	for (size_t i = 0; i < sizeof g_cli_sections / sizeof(*g_cli_sections); ++i) {
+		if (!strcmp(g_cli_sections[i], section)) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
 /**
  * Lists the programs on the exec path that are not test programs or built-ins and whose
- * '<name>.extension' names 'section', such as 'upcie-foo' as 'upcie foo'. The heading is printed
- * before the first row when 'nrows' is zero.
+ * '<name>.extension' names 'section', such as 'upcie-foo' as 'upcie foo'. With 'section' NULL, it
+ * lists those without a '<name>.extension' or whose section is none of g_cli_sections. The heading
+ * is printed before the first row when 'nrows' is zero.
  *
  * @return 'nrows' plus the number of rows printed
  */
@@ -520,8 +535,11 @@ cli_extensions_pr(const char *section, const char *heading, int nrows)
 			continue;
 		}
 		if (cli_extension_read(names[i], ext_section, sizeof(ext_section), descr,
-				       sizeof(descr)) ||
-		    strcmp(ext_section, section)) {
+				       sizeof(descr))) {
+			ext_section[0] = '\0';
+			descr[0] = '\0';
+		}
+		if (section ? strcmp(ext_section, section) : cli_section_known(ext_section)) {
 			continue;
 		}
 		if (!nrows++ && heading) {
@@ -538,7 +556,8 @@ cli_extensions_pr(const char *section, const char *heading, int nrows)
 static int
 cli_overview(void)
 {
-	printf("Usage: upcie <command> [<args>] [--help]\n");
+	printf("Usage: upcie <command> [<args>]\n");
+	printf("       upcie <option>\n");
 	printf("\n");
 	printf("Inspect and change what a user-space driver on uPCIe depends on\n");
 	printf("\n");
@@ -549,11 +568,23 @@ cli_overview(void)
 	if (cli_extensions_pr("host", "Set up the host:", 0)) {
 		printf("\n");
 	}
-	if (cli_extensions_pr("serve", "Serve devices:", 0)) {
+	printf("Serve devices:\n");
+	cli_row("upcie conform", cli_builtin("conform")->descr);
+	cli_extensions_pr("serve", NULL, 1);
+	printf("\n");
+	if (cli_extensions_pr(NULL, "Other commands:", 0)) {
 		printf("\n");
 	}
 	printf("Groups, run one to list its commands:\n");
-	cli_row("upcie test", "installed test programs");
+	cli_row("upcie test", cli_builtin("test")->descr);
+	printf("\n");
+	printf("Options:\n");
+	cli_row("--help", "Print this overview");
+	cli_row("--version", "Print the version of upcie");
+	cli_row("--exec-path", "Print the directories searched for 'upcie-<name>' programs");
+	cli_row("--list-cmds[=test]", "Print the commands, or the test programs, one per line");
+	printf("\n");
+	printf("See 'upcie <command> --help' for the usage of a command\n");
 
 	return 0;
 }
