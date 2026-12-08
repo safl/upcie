@@ -4,9 +4,10 @@
  * dmamem registry decorator: address device memory through iommu-map-pa
  * =====================================================================
  *
- * The device-memory registry backends (dmamem_cuda.h, dmamem_hip.h) put
- * physical addresses in the LUT. A device consumes those directly with
- * iommu=pt/off, and cannot use them at all once an IOMMU translates for it.
+ * The device-memory registry backends (dmamem_cuda.h, dmamem_hip.h,
+ * dmamem_dmabuf_registry.h) put physical addresses in the LUT. A device
+ * consumes those directly with iommu=pt/off, and cannot use them at all once an
+ * IOMMU translates for it.
  *
  * iommufd would be the place to install the missing translation, but as of
  * kernel 6.19 IOMMU_IOAS_MAP_FILE rejects the dma-bufs CUDA and HIP export
@@ -18,7 +19,9 @@
  * before, then the mapping is installed and the LUT is rewritten to hold the
  * IOVAs. Translation is unchanged, so a backend serves both worlds with one
  * implementation: dmamem_from_cuda_registry() for iommu=pt/off,
- * dmamem_from_cuda_iommu_map_pa() for an enforcing IOMMU.
+ * dmamem_from_cuda_iommu_map_pa() for an enforcing IOMMU, and likewise
+ * dmamem_from_dmabuf_registry() and dmamem_from_iommu_map_pa() with the same
+ * callbacks.
  *
  * A decorated LUT therefore holds IOVAs rather than the physical addresses
  * DMAMEM_XLATE_LUT usually implies; enum dmamem_translator says so too.
@@ -110,8 +113,8 @@ struct dmamem_iommu_map_pa {
 /**
  * Open the helper and claim an IOVA window on it.
  *
- * The inner backend is left unset; a flavour constructor such as
- * dmamem_from_cuda_iommu_map_pa() fills it in.
+ * The inner backend is left unset; dmamem_from_iommu_map_pa(), or a flavour
+ * constructor such as dmamem_from_cuda_iommu_map_pa(), fills it in.
  *
  * @param imp         Caller-allocated handle to initialise
  * @param bdf         Target device in "0000:bb:dd.f" form
@@ -602,8 +605,10 @@ dmamem_iommu_map_pa_release(void *ctx, struct dmabuf *attach)
 /**
  * Build a registry-translating dmamem whose backings are mapped for the IOMMU.
  *
- * The generic half of the flavour constructors. A flavour passes its backend
- * here, then fills in `dmem->base_va`, `dmem->size` and `dmem->backing` after.
+ * The caller, a flavour constructor such as dmamem_from_cuda_iommu_map_pa() or
+ * a user of the callbacks of dmamem_dmabuf_registry.h, passes its registry
+ * backend, and may fill in `dmem->base_va`, `dmem->size` and `dmem->backing`
+ * after.
  *
  * The backend is bound to the handle on first use, since that is what the
  * decorator's populate reaches through. Every dmamem on one handle therefore
@@ -612,7 +617,7 @@ dmamem_iommu_map_pa_release(void *ctx, struct dmabuf *attach)
  *
  * The dmamem owns the registry; dmamem_destroy() unmaps every backing. `imp` is
  * borrowed and must outlive it. `va_bits` bounds the LUT reservation, as in
- * dmamem_from_cuda_registry().
+ * dmamem_from_cuda_registry() and dmamem_from_dmabuf_registry().
  *
  * @return 0 on success, negative errno on failure. -EBUSY when the handle is
  *         already bound to a different backend.

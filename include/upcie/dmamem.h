@@ -337,13 +337,14 @@ dmamem_map_at(const struct dmamem *dmem, void *at, uint64_t offset, size_t size)
  * serialises that.
  *
  * Registration claims whole granules of what `vaddr` lies in: the buffer
- * object on ROCm, the mapping or else the allocation on CUDA, and the
- * registration itself for host memory. Small allocations that an allocator
- * packs into one object or mapping share it. When the base of what is claimed
- * is not granule aligned, the registration is refused with -EOPNOTSUPP. Note
- * also that translating an address in the unused remainder of a claimed
- * granule yields a wrong address rather than an error; do I/O only on ranges
- * that registered successfully.
+ * object on ROCm, the mapping or else the allocation on CUDA, what the
+ * registry's range callback recovers, such as the dma-buf a registration of
+ * dmamem_register_dmabuf() lies in, and otherwise the registration itself.
+ * Small allocations that an allocator packs into one object or mapping share
+ * it. When the base of what is claimed is not granule aligned, the
+ * registration is refused with -EOPNOTSUPP. Note also that translating an
+ * address in the unused remainder of a claimed granule yields a wrong address
+ * rather than an error; do I/O only on ranges that registered successfully.
  *
  * @return 0 on success, -EOPNOTSUPP when the dmamem does not translate through
  *         a registry, other negative errno on failure.

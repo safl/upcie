@@ -12,7 +12,9 @@ NVMe PRPs from the resulting IOVA range.
 uPCIe consumes it through `<upcie/dmamem_iommu_map_pa.h>`, which
 wraps the helper as a `dmamem_registry` backend decorator so device memory
 resolves through `dmamem_va_to_iova()` like everything else; see
-`dmamem_from_cuda_iommu_map_pa()` and `dmamem_from_hip_iommu_map_pa()`. The raw
+`dmamem_from_cuda_iommu_map_pa()`, `dmamem_from_hip_iommu_map_pa()`, and
+`dmamem_from_iommu_map_pa()` with the callbacks of `dmamem_dmabuf_registry.h`.
+The raw
 ioctl wrappers in `<upcie/experimental/iommu_map_pa.h>` remain available for
 callers that want to place mappings themselves.
 
