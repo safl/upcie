@@ -25,6 +25,7 @@ test_sources = files(
   'test_dmamem_heap.c',
   'test_dmamem_registry.c',
   'test_dmamem_shared_hostmem.c',
+  'test_upcie_ipc.c',
   'test_upcie_ring.c',
   'test_upcie_ring_alone.c',
   'test_upcie_mem.c',
@@ -42,6 +43,7 @@ hwfree_tests = [
   'test_dmamem_heap',
   'test_dmamem_registry',
   'test_dmamem_dmabuf_registry',
+  'test_upcie_ipc',
   'test_upcie_ring',
   'test_upcie_ring_alone',
   'test_upcie_mem',
@@ -56,6 +58,7 @@ foreach src : test_sources
     bin_name,
     src,
     include_directories: incdir,
+    dependencies: threads_dep,
     install: true,
   )
   if hwfree_tests.contains(bin_name)
@@ -71,11 +74,27 @@ foreach src : thread_test_sources
     fs.stem(src),
     src,
     include_directories: incdir,
-    dependencies: dependency('threads'),
+    dependencies: threads_dep,
     install: true,
   )
   test(fs.stem(src), exe)
 endforeach
+
+# The headers against musl, built with zig
+zig = find_program('zig', required: false)
+if zig.found()
+  test(
+    'test_musl_headers',
+    zig,
+    args: [
+      'cc', '-target', 'x86_64-linux-musl', '-Wall', '-Wextra', '-Wsign-compare', '-Werror',
+      '-c', '-o', meson.current_build_dir() / 'test_musl_headers.o',
+      '-I', meson.project_source_root() / 'include',
+      '-I', meson.project_build_root() / 'include',
+      meson.current_source_dir() / 'test_musl_headers.c',
+    ],
+  )
+endif
 
 # upcie_ring.h as OpenCL C, as a GPU kernel includes it
 clang = find_program('clang', required: false)

@@ -28,8 +28,12 @@ add_project_arguments(['-include', 'upcie_config.h'], language: 'c')
 
 # For other Meson projects: dependency('upcie') finds this one when it is a
 # wrap or subproject, and an installed uPCIe through upcie.pc otherwise
+# upcie_server.h takes a pthread mutex
+threads_dep = dependency('threads')
+
 upcie_dep = declare_dependency(
-  include_directories: include_directories('include')
+  include_directories: include_directories('include'),
+  dependencies: threads_dep,
 )
 meson.override_dependency('upcie', upcie_dep)
 
@@ -62,9 +66,11 @@ if not get_option('skip-install')
       'include/upcie/mmio.h',
       'include/upcie/pci.h',
       'include/upcie/upcie.h',
+      'include/upcie/upcie_ipc.h',
       'include/upcie/upcie_mem.h',
       'include/upcie/upcie_ipc_msg.h',
       'include/upcie/upcie_ring.h',
+      'include/upcie/upcie_server.h',
       'include/upcie/upcie_versions.h',
       'include/upcie/vfioctl.h',
       'include/upcie/upcie_device.h',
@@ -89,6 +95,7 @@ if not get_option('skip-install')
     name: 'upcie',
     description: 'User-space PCIe device interaction, header-only',
     url: 'https://github.com/safl/upcie',
+    libraries: threads_dep,
   )
 endif
 
