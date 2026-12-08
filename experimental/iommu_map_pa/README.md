@@ -12,7 +12,7 @@ NVMe PRPs from the resulting IOVA range.
 uPCIe consumes it through `<upcie/dmamem_iommu_map_pa.h>`, which
 wraps the helper as a `dmamem_registry` backend decorator so device memory
 resolves through `dmamem_va_to_iova()` like everything else; see
-`dmamem_from_cuda_iommu_map_pa()` and `dmamem_from_hip_iommu_map_pa()`. The raw
+`dmamem_from_iommu_map_pa()` and `dmamem_dmabuf_registry.h`. The raw
 ioctl wrappers in `<upcie/experimental/iommu_map_pa.h>` remain available for
 callers that want to place mappings themselves.
 
@@ -67,21 +67,21 @@ sudo insmod experimental/iommu_map_pa/module/iommu_map_pa.ko
 
 ## Exercise it
 
-`tests/test_dmamem_cuda_iommu_map_pa_nvme_readwrite` drives the module through
-uPCIe: an NVMe on vfio-cdev + iommufd, CUDA VRAM reached through the decorator,
-and I/O verified in both directions. It builds with the rest of the tests when
-CUDA is present. `tests/test_dmamem_hip_iommu_map_pa_nvme_readwrite` is the HIP
-counterpart, takes the same arguments, and builds when ROCm is present.
+`tests/test_dmamem_dmabuf_registry_nvme`, given a vfio cdev, drives the module
+through uPCIe: an NVMe on vfio-cdev + iommufd, and a udmabuf of host memory,
+registered with `dmamem_register_dmabuf()` and reached through the decorator,
+as a GPU's dma-buf is. The controller writes from one registration and reads
+into another.
 
 > [!WARNING]
 > It writes to namespace 1, LBA 0 of the selected NVMe controller. Run it only
 > on a disposable test device whose contents may be destroyed.
 
 Run it after binding the target NVMe to `vfio-pci`, reserving huge pages, and
-loading this module and `dmabuf_import`:
+loading this module, `dmabuf_import` and `udmabuf`:
 
 ```sh
-sudo ./builddir/tests/test_dmamem_cuda_iommu_map_pa_nvme_readwrite \
+sudo ./builddir/tests/test_dmamem_dmabuf_registry_nvme \
     0000:01:00.0 /dev/vfio/devices/vfio0
 ```
 
