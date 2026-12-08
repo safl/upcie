@@ -1,3 +1,7 @@
+# 'upcie test <name>' runs upcie-test-<name> from the libexec directory of the
+# upcie command, so each installed test is linked there by that name too
+upcie_test_execdir = get_option('libexecdir') / 'upcie'
+
 test_sources = files(
   'test_vfioctl.c',
   'test_vfio_map_region_at.c',
@@ -101,6 +105,11 @@ foreach src : test_sources
       ),
     )
   endif
+  install_symlink(
+    'upcie-test-' + bin_name.substring(5),
+    pointing_to: get_option('prefix') / get_option('bindir') / bin_name,
+    install_dir: upcie_test_execdir,
+  )
 endforeach
 
 # A consumer that includes a libc header before uPCIe's, without _GNU_SOURCE
@@ -120,23 +129,29 @@ thread_test_sources = files(
   'test_nvme_shutdown.c',
 )
 foreach src : thread_test_sources
+  bin_name = fs.stem(src)
   exe = executable(
-    fs.stem(src),
+    bin_name,
     src,
     include_directories: incdir,
     dependencies: dependency('threads'),
     install: true,
   )
-  test(fs.stem(src), exe)
+  test(bin_name, exe)
   test(
-    fs.stem(src) + '_ndebug',
+    bin_name + '_ndebug',
     executable(
-      fs.stem(src) + '_ndebug',
+      bin_name + '_ndebug',
       src,
       include_directories: incdir,
       dependencies: dependency('threads'),
       c_args: ['-DNDEBUG'],
     ),
+  )
+  install_symlink(
+    'upcie-test-' + bin_name.substring(5),
+    pointing_to: get_option('prefix') / get_option('bindir') / bin_name,
+    install_dir: upcie_test_execdir,
   )
 endforeach
 
@@ -172,6 +187,11 @@ if cuda_dep.found()
       dependencies: [cuda_dep],
       install: true,
     )
+    install_symlink(
+      'upcie-test-' + bin_name.substring(5),
+      pointing_to: get_option('prefix') / get_option('bindir') / bin_name,
+      install_dir: upcie_test_execdir,
+    )
   endforeach
 
   nvme_cuda_kernels_obj = custom_target(
@@ -199,6 +219,11 @@ if cuda_dep.found()
       # link libstdc++ for __cxa_guard_acquire/release in this C target.
       link_args: ['-lstdc++'],
       install: true,
+    )
+    install_symlink(
+      'upcie-test-' + bin_name.substring(5),
+      pointing_to: get_option('prefix') / get_option('bindir') / bin_name,
+      install_dir: upcie_test_execdir,
     )
   endforeach
 endif
@@ -232,6 +257,11 @@ if hip_lib.found() and hip_hdr
       dependencies: hip_deps,
       c_args: hip_cargs,
       install: true,
+    )
+    install_symlink(
+      'upcie-test-' + bin_name.substring(5),
+      pointing_to: get_option('prefix') / get_option('bindir') / bin_name,
+      install_dir: upcie_test_execdir,
     )
   endforeach
 endif

@@ -52,5 +52,6 @@ build-and-test
 
 libraries
 cplane
+upcie-command
 api
 ```

@@ -1,7 +1,7 @@
 project('upcie', 'c',
   version: '0.13.1',
   license: 'BSD-3-Clause',
-  meson_version: '>=0.59',
+  meson_version: '>=0.61',
   default_options: [
     'c_std=c11',
     'warning_level=2',
@@ -119,6 +119,10 @@ if not get_option('skip-install')
     name: 'upcie',
     description: 'User-space PCIe device interaction, header-only',
     url: 'https://github.com/safl/upcie',
+    variables: [
+      'libexecdir=' + ('${prefix}' / get_option('libexecdir') / 'upcie'),
+      'extensiondir=' + ('${prefix}' / get_option('datadir') / 'upcie' / 'extensions'),
+    ],
   )
 endif
 
@@ -127,4 +131,5 @@ endif
 if not meson.is_subproject()
   subdir('example')
   subdir('tests')
+  subdir('tools')
 endif
