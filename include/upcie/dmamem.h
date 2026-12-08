@@ -300,8 +300,9 @@ dmamem_destroy(struct dmamem *dmem)
  * of the caller's.
  *
  * Replaces whatever is mapped at `at` (MAP_FIXED), so the range can sit over
- * an address reserved before, PROT_NONE say. The mapping is shared, and is the
- * caller's to munmap(), or to map over again; dmamem_destroy() leaves it.
+ * an address reserved before, PROT_NONE say, as vfio_map_region_at() places a
+ * BAR. The mapping is shared, and is the caller's to munmap(), or to map over
+ * again; dmamem_destroy() leaves it.
  *
  * @param dmem    A dmamem holding its fd (owned=1).
  * @param at      Page-aligned address to map at.
