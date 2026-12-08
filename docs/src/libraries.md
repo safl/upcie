@@ -26,6 +26,12 @@ The descriptions below follow the bottom-up layering.
 : Volatile 32-bit and 64-bit load and store helpers for MMIO access, suited to
   PCI BARs and device registers.
 
+`upcie_mem.h`
+: `struct upcie_mem_info`, which describes a range of memory to a party that is
+  handed it, such as a GPU given an NVMe queue pair: whether it is host memory,
+  device memory or registers, its address and length, and a dma-buf that holds
+  it. The header compiles on its own, without `upcie.h`.
+
 ## PCI and VFIO
 
 `pci.h`
