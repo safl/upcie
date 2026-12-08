@@ -60,12 +60,6 @@ steps:
   with:
     source: /tmp/upcie_source
 
-- name: hip_built
-  run: |
-    command -v test_hipmem_producer
-    command -v test_hipmem_nvme_readwrite
-    command -v test_dmamem_hip_iommu_map_pa_nvme_readwrite
-
 - name: hugepages
   run: |
     hugepages setup --size 2048 --count 1024

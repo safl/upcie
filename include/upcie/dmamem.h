@@ -65,8 +65,8 @@ enum dmamem_backing {
 	DMAMEM_BACKING_MEMFD = 0x1,
 	DMAMEM_BACKING_DMABUF = 0x2,
 	DMAMEM_BACKING_HOSTMEM = 0x3, ///< wrapping an existing hostmem_hugepage
-	DMAMEM_BACKING_CUDAMEM = 0x4, ///< wrapping an existing cudamem_heap
-	DMAMEM_BACKING_HIPMEM = 0x5,  ///< wrapping an existing hipmem_heap
+	DMAMEM_BACKING_VADDR = 0x6,   ///< wrapping caller memory by its address
+	DMAMEM_BACKING_IOVA = 0x7,    ///< a range someone else mapped, no CPU view
 };
 
 /**

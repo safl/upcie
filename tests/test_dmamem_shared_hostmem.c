@@ -85,12 +85,12 @@ main(void)
 	}
 	printf("# LGTM: both mappings agree on where every probed offset lives\n");
 
-	err = dmamem_from_shared(&device, second, desc, 0, DMAMEM_BACKING_CUDAMEM);
+	err = dmamem_from_shared(&device, second, desc, 0, DMAMEM_BACKING_DMABUF);
 	if (err) {
-		printf("# FAILED: dmamem_from_shared(cudamem); err(%d)\n", err);
+		printf("# FAILED: dmamem_from_shared(dmabuf); err(%d)\n", err);
 		return 1;
 	}
-	if (device.backing != DMAMEM_BACKING_CUDAMEM) {
+	if (device.backing != DMAMEM_BACKING_DMABUF) {
 		printf("# FAILED: backing(%d) is not what was asked for\n", (int)device.backing);
 		return 1;
 	}
