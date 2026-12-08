@@ -1,0 +1,16 @@
+# uPCIe cijoe configuration: this machine, no target
+#
+# With no target, cijoe runs each step on the machine it runs on. For the
+# hardware-free tasks, run from the cijoe directory of the tree to test:
+#
+#   cd cijoe && cijoe tasks/hwfree.yaml --config configs/localhost.toml
+
+[cijoe.task]
+fail_fast = false
+
+[upcie.repository]
+path = "{{ local.env.PWD }}/.."
+
+[upcie.hwfree]
+# The builds go here, one directory each, outside the tree
+builddir = "/tmp/upcie-hwfree"
