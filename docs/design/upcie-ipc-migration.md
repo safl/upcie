@@ -3,8 +3,9 @@
 This plan is kept out of `docs/src`, as `device-servers.md` is. It takes the
 protocol on `wip` as its base, and the inventories made on 2026-12-04 of
 xNVMe at b5bd6b989 and of a GPU device server that serves GPU contexts to its
-clients. On 2026-12-05 xNVMe has steps 1 to 3 of section 2 running on a lab
-host and step 4 built; the GPU device server keeps its own plan.
+clients. On 2026-12-08 xNVMe's wip branch has steps 1 to 8 of section 2,
+except that step 5 still owes its perf-buf results and the `maps_max` xNVMe
+sets; the GPU device server keeps its own plan.
 
 ## 1. What the protocol must settle before 0.1
 
