@@ -50,7 +50,6 @@ build-and-test
 :caption: Reference
 
 libraries
-cplane
 upcie_ipc
 api
 rust
