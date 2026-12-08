@@ -30,6 +30,7 @@ test_sources = files(
   'test_upcie_mem.c',
   'test_dmamem_iommu_map_pa_unwind.c',
   'test_upcie_device.c',
+  'test_upcie_aspace.c',
 )
 
 incdir = include_directories('../include')
@@ -46,6 +47,7 @@ hwfree_tests = [
   'test_upcie_mem',
   'test_dmamem_iommu_map_pa_unwind',
   'test_upcie_device',
+  'test_upcie_aspace',
 ]
 
 foreach src : test_sources

@@ -107,6 +107,7 @@ extern "C" {
 #include <upcie/upcie_ring.h>
 #include <upcie/upcie_ipc_msg.h>
 #include <upcie/upcie_device.h>
+#include <upcie/upcie_aspace.h>
 
 #ifdef __cplusplus
 }
