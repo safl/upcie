@@ -1,0 +1,34 @@
+---
+doc: |
+  NVMe read and write on memory registered by its dma-buf, through a
+  translating IOMMU
+
+  Bind the NVMe controller to vfio-pci and run test_dmamem_dmabuf_registry_nvme
+  with its vfio cdev: the test attaches the controller to an iommufd IOAS, and
+  the iommu_map_pa module maps the udmabuf the test registers into the
+  controller's domain, as it does for the dma-bufs that GPU runtimes export,
+  which IOMMU_IOAS_MAP_FILE rejects.
+
+  Requires an IOMMU that translates for vfio-pci (iommu_enabled.toml) and the
+  udmabuf, dmabuf_import and iommu_map_pa modules; deploy_rocm.yaml loads the
+  latter two from this tree. The test writes LBA 0 of namespace 1 on the
+  controller named by upcie.dut.nvme_bdf.
+
+steps:
+- name: drivers
+  run: |
+    modprobe vfio-pci
+    modprobe udmabuf || true
+    test -e /dev/udmabuf
+    cat /sys/module/dmabuf_import/version
+    cat /sys/module/iommu_map_pa/version
+
+- name: bind_vfio
+  run: |
+    devbind --device {{ config.upcie.dut.nvme_bdf }} --bind vfio-pci
+    ls /sys/bus/pci/devices/{{ config.upcie.dut.nvme_bdf }}/vfio-dev/
+
+- name: readwrite
+  run: |
+    ulimit -l unlimited
+    test_dmamem_dmabuf_registry_nvme {{ config.upcie.dut.nvme_bdf }} /dev/vfio/devices/$(ls /sys/bus/pci/devices/{{ config.upcie.dut.nvme_bdf }}/vfio-dev/ | head -1)
