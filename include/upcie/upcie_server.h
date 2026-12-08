@@ -2766,10 +2766,12 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 		      (srv->devs[cmd.dev_index].status.flags & UPCIE_IPC_DEV_FLAG_FAILED))) {
 			return -EPERM;
 		}
-		// A client reports its own mappings whatever became of the device
+		// A client reports its own mappings and detaches whatever became of
+		// the device
 		if ((srv->devs[cmd.dev_index].status.flags & UPCIE_IPC_DEV_FLAG_FAILED) &&
 		    (cmd.op != UPCIE_IPC_OP_DEVICE_GET_INFO) &&
-		    (cmd.op != UPCIE_IPC_OP_DEVICE_RESET) && (cmd.op != UPCIE_IPC_OP_MAP_REPORT)) {
+		    (cmd.op != UPCIE_IPC_OP_DEVICE_RESET) && (cmd.op != UPCIE_IPC_OP_MAP_REPORT) &&
+		    (cmd.op != UPCIE_IPC_OP_DETACH)) {
 			return -EIO;
 		}
 		// A mediated client reaches the device only through the server

@@ -992,6 +992,41 @@ out:
 	return ret;
 }
 
+/**
+ * A client detaches from a device marked failed, which the server answers EIO
+ * for the commands that use it
+ */
+static int
+test_a_failed_device_is_detached(void)
+{
+	static struct upcie_server srv;
+	struct upcie_ipc_hdr detach = {.op = UPCIE_IPC_OP_DETACH,
+				       .nbytes = sizeof(detach),
+				       .flags = UPCIE_IPC_HDR_TYPE_COMMAND};
+	struct upcie_server_conn *conn = &srv.conns[0];
+	int reply_fds[UPCIE_IPC_FDS_MAX];
+	uint32_t reply_nfds = 0;
+	int n;
+
+	if (upcie_server_init(&srv)) {
+		return -1;
+	}
+	srv.ndevs = 1;
+	srv.devs[0].status.flags = UPCIE_IPC_DEV_FLAG_FAILED;
+	conn->arranged = 1;
+	conn->devs = 1;
+	conn->fds_max = UPCIE_IPC_FDS_MAX;
+	n = upcie_server_dispatch(&srv, conn, &detach, NULL, 0, reply_fds, &reply_nfds);
+	upcie_server_term(&srv);
+	if ((n != (int)sizeof(detach)) || conn->devs) {
+		printf("# FAILED: detach from a failed device; n(%d) devs(0x%" PRIx64 ")\n", n,
+		       (uint64_t)conn->devs);
+		return -1;
+	}
+
+	return 0;
+}
+
 static int
 test_reset_waits_for_the_only_user(void)
 {
@@ -3631,6 +3666,7 @@ main(void)
 		{"dma_maps_go_with_their_client", test_dma_maps_go_with_their_client},
 		{"reported_mappings_are_removed_by_report",
 		 test_reported_mappings_are_removed_by_report},
+		{"a_failed_device_is_detached", test_a_failed_device_is_detached},
 		{"a_stale_report_unmaps_no_later_mapping",
 		 test_a_stale_report_unmaps_no_later_mapping},
 		{"dma_map_reads_what_its_policy_needs", test_dma_map_reads_what_its_policy_needs},
