@@ -74,9 +74,8 @@ The descriptions below follow the bottom-up layering.
   `ENOTSUP` and `UPCIE_HAVE_DMABUF_IMPORT` is 0, so uPCIe still builds without
   it; the module must also be loaded at runtime for the import to succeed.
 
-  The GPU memory helpers (`cudamem_heap.h`, `cudamem_mapping.h`,
-  `hipmem_heap.h`, `hipmem_mapping.h`) all reach their physical addresses
-  through this path, so they carry the same dependency.
+  `dmamem_dmabuf_registry.h` reaches the addresses of registered dma-bufs
+  through this path, so it carries the same dependency.
 
 ## DMA memory
 
@@ -97,7 +96,18 @@ The descriptions below follow the bottom-up layering.
 `dmamem_heap.h`, `dmamem_hostmem.h`, `dmamem_memfd.h`, `dmamem_dmabuf.h`,
 `dmamem_udmabuf.h`, `dmamem_vaddr.h`
 : A suballocating heap over a dmamem, and the constructors for the flavours:
-  hugepages, CUDA and HIP allocations, a memfd, and an existing dma-buf.
+  hugepages, a memfd, mapped in an IOAS or held for a device emulated in
+  software and exported through udmabuf, an existing dma-buf, any memory by
+  its address, and a range of an IOAS that someone else mapped.
+
+`dmamem_dmabuf_registry.h`
+: **Experimental.** A registry whose registrations are dma-bufs that the
+  program exported itself, from host memory or from a device such as a GPU,
+  each described by a `struct upcie_mem_info` and registered with
+  `dmamem_register_dmabuf()`. uPCIe links no GPU runtime: the program
+  allocates with its runtime and exports the dma-buf. The LUT holds the
+  physical addresses that `dmabuf_import` resolves, or, through
+  `dmamem_iommu_map_pa.h`, IOVAs.
 
 `dmamem_iommu_map_pa.h`
 : **Experimental.** Decorates a `dmamem_registry` backend so its allocations are
@@ -107,7 +117,7 @@ The descriptions below follow the bottom-up layering.
   resolves to IOVAs, not to the physical addresses one otherwise holds.
   Translation and the submit path are unchanged, so a backend serves both
   `iommu=pt/off` and an enforcing IOMMU with one implementation; see
-  `dmamem_from_cuda_iommu_map_pa()` and `dmamem_from_hip_iommu_map_pa()`. IOVAs
+  `dmamem_from_iommu_map_pa()` and `dmamem_dmabuf_registry.h`. IOVAs
   come from a caller-reserved window the domain's owner must be kept out of:
   `dmamem_iommu_map_pa_reserve_window()` under iommufd, once the target device
   is attached, or a window above installed RAM by convention under a type1
