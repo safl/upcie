@@ -45,6 +45,7 @@ test_sources = files(
   'test_hostmem_pagemap.c',
   'test_hostmem_hugepage_vaheap.c',
   'test_vfio_open.c',
+  'test_upcie_device.c',
 )
 
 incdir = include_directories('../include')
@@ -69,6 +70,7 @@ hwfree_tests = [
   'test_pci_scan_enomem',
   'test_pci_scan_skip',
   'test_vfio_open',
+  'test_upcie_device',
   'test_dmamem_memfd_unmapped',
   'test_dmamem_udmabuf',
   'test_vfio_map_region_at',
@@ -115,6 +117,7 @@ foreach name : [
   'test_include_dmamem_heap',
   'test_include_dmamem_memfd',
   'test_include_hostmem_hugepage_vaheap',
+  'test_include_pci',
 ]
   test(
     name,
