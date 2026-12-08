@@ -21,7 +21,7 @@ The headers build bottom-up:
 4. Host memory: hugepage allocation, virt-to-phys resolution, a heap allocator,
    and a DMA malloc interface.
 5. dma-buf: share a dma-buf across devices and resolve its physical pages.
-6. NVMe (optional): a minimal user-space NVMe driver built on the above.
+6. Device servers: the upcie_ipc protocol, its client and the server base.
 
 ## Errors and ownership
 
