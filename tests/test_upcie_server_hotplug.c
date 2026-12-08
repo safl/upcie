@@ -211,8 +211,8 @@ out:
 }
 
 /**
- * A removed device answers ENODEV, its attached client is told, and its index
- * names no other device until the client detaches
+ * A removed device answers ENODEV, its attached client is told, its BDF finds
+ * it no more, and its index names no other device until the client detaches
  */
 static int
 test_a_removed_device_keeps_its_index_until_detached(void)
@@ -227,6 +227,11 @@ test_a_removed_device_keeps_its_index_until_detached(void)
 	}
 	if ((upcie_server_dev_add(&hp->srv, &hp->devs[0]) != 0) || hp_attach_dev(&conn, 0)) {
 		printf("# FAILED: add and attach\n");
+		goto out;
+	}
+	if ((upcie_server_dev_find(&hp->srv, "0000:00:00.0") != 0) ||
+	    (upcie_server_dev_find(&hp->srv, "0000:00:09.0") != -ENODEV)) {
+		printf("# FAILED: upcie_server_dev_find() of a served device and of another\n");
 		goto out;
 	}
 	if (upcie_server_dev_remove(&hp->srv, 0) ||
@@ -251,6 +256,11 @@ test_a_removed_device_keeps_its_index_until_detached(void)
 	err = hp_attach_dev(&conn, 0);
 	if (err != -ENODEV) {
 		printf("# FAILED: ATTACH of a removed device; err(%d)\n", err);
+		goto out;
+	}
+
+	if (upcie_server_dev_find(&hp->srv, "0000:00:00.0") != -ENODEV) {
+		printf("# FAILED: upcie_server_dev_find() found a removed device\n");
 		goto out;
 	}
 
