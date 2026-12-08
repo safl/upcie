@@ -170,6 +170,33 @@ jobs:
       run: meson test -C builddir --print-errorlogs
 
   #
+  # The test-suite under AddressSanitizer and UndefinedBehaviorSanitizer, for
+  # out-of-bounds access, use after free, leaks and undefined behaviour
+  #
+  memory-safety:
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Grab source
+      uses: actions/checkout@v7.0.1
+
+    - name: Install build requirements
+      run: |
+        sudo apt-get update -qy
+        sudo apt-get install -qy meson ninja-build gcc git linux-libc-dev
+
+    - name: Build with AddressSanitizer and UndefinedBehaviorSanitizer
+      run: |
+        meson setup builddir --buildtype=debug -Db_sanitize=address,undefined -Db_lundef=false -Dwerror=true
+        meson compile -C builddir
+
+    - name: Test
+      env:
+        ASAN_OPTIONS: detect_leaks=1
+        UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+      run: meson test -C builddir --print-errorlogs
+
+  #
   # Provision a QEMU guest from the nosi image and run the test-suite, once with
   # the IOMMU disabled (uio_pci_generic) and once enabled (vfio-pci + iommufd),
   # on each Ubuntu release uPCIe supports: 26.04 and 26.10.
