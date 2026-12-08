@@ -3,30 +3,22 @@
  * dmabuf_import_owner - two processes, one descriptor number, two buffers
  * ======================================================================
  *
- * DMABUF_IMPORT_ATTACH keys its imports by the dma-buf descriptor number in a
- * table shared by every user of the device. A descriptor number means something
- * only inside the process that holds it, so two processes naming different
- * buffers with the same number collide; the module used to answer the second
- * with the first's buffer, and now refuses it with ESTALE.
- *
- * DMABUF_IMPORT_ATTACH_BDF hands the import to the file it was made on, so the
- * numbers cannot meet. Both are exercised here with the same collision.
+ * An import belongs to the open of the device it was made on. A descriptor
+ * number means something only inside the process that holds it, so two
+ * processes naming different buffers with the same number must each be
+ * answered with their own buffer, and a second open of the device must not
+ * find what was imported on the first. DMABUF_IMPORT_ATTACH must fail with
+ * EOPNOTSUPP and import nothing.
  *
  * What is compared is the byte count rather than the segment count. udmabuf
  * merges pages and the mapping may coalesce further, so how many segments a
  * buffer arrives as depends on where its pages landed; how many bytes it is
  * does not.
  *
- * The two are asserted differently on purpose. The bdf form must answer the
- * second process with its own buffer, and fails this test when it does not.
- * The old form may refuse the collision, which is what it does today, or
- * answer with the caller's own buffer, which a rework might; what fails this
- * test is the one thing it must never do again, answering with the other
- * process's.
- *
  * Target-side (needs the stock /dev/udmabuf for UDMABUF_CREATE and the module
- * at /dev/dmabuf_import). Exit 0 on OK, 1 when either form hands a process
- * another buffer's addresses.
+ * at /dev/dmabuf_import). Exit 0 on OK, 1 when a process is answered with
+ * another buffer, a second open of the device finds an import, or
+ * DMABUF_IMPORT_ATTACH does anything but fail with EOPNOTSUPP.
  */
 #define _GNU_SOURCE
 
@@ -44,8 +36,8 @@
 
 #include "../module/dmabuf_import.h"
 
-/* Both processes put their dma-buf here, so the two differ in nothing the
- * shared table could tell apart. */
+/* Both processes put their dma-buf here, so the two differ in nothing but the
+ * process. */
 #define SHARED_FD 100
 
 #define SMALL_PAGES 4
@@ -167,15 +159,13 @@ static int reused_number_is_refused(int udmabuf_fd)
 
 /* Import `pages` pages on SHARED_FD; returns the size in pages that the module
  * reports back for it, REFUSED when the module answered ESTALE, or -1 on
- * error. `owned` picks the ioctl. The device stays open, which the bdf form
- * requires and the old form does not mind. */
+ * error. The device stays open, as an import requires. */
 #define REFUSED (-2)
 
-static int import_on_shared_fd(int pages, int owned)
+static int import_on_shared_fd(int pages)
 {
 	struct dmabuf_import_describe describe;
-	struct dmabuf_import_attach_bdf bdf_attach;
-	struct dmabuf_import_attach attach;
+	struct dmabuf_import_attach_bdf attach;
 	int udmabuf_fd, import_fd, dmabuf_fd;
 
 	udmabuf_fd = open("/dev/udmabuf", O_RDWR);
@@ -198,22 +188,11 @@ static int import_on_shared_fd(int pages, int owned)
 		return -1;
 	}
 
-	if (owned) {
-		memset(&bdf_attach, 0, sizeof(bdf_attach));
-		bdf_attach.fd = SHARED_FD;
-		if (ioctl(import_fd, DMABUF_IMPORT_ATTACH_BDF, &bdf_attach)) {
-			perror("DMABUF_IMPORT_ATTACH_BDF");
-			return -1;
-		}
-	} else {
-		memset(&attach, 0, sizeof(attach));
-		attach.fd = SHARED_FD;
-		if (ioctl(import_fd, DMABUF_IMPORT_ATTACH, &attach)) {
-			if (errno == ESTALE)
-				return REFUSED;
-			perror("DMABUF_IMPORT_ATTACH");
-			return -1;
-		}
+	memset(&attach, 0, sizeof(attach));
+	attach.fd = SHARED_FD;
+	if (ioctl(import_fd, DMABUF_IMPORT_ATTACH_BDF, &attach)) {
+		perror("DMABUF_IMPORT_ATTACH_BDF");
+		return -1;
 	}
 
 	memset(&describe, 0, sizeof(describe));
@@ -235,7 +214,7 @@ static int import_on_shared_fd(int pages, int owned)
 #define EXIT_REFUSED 254
 #define EXIT_ERROR   255
 
-static int collide(int owned)
+static int collide(void)
 {
 	int sync_pipe[2], parent_count, status;
 	pid_t pid;
@@ -259,7 +238,7 @@ static int collide(int owned)
 		if (read(sync_pipe[0], &tok, 1) != 1)
 			_exit(EXIT_ERROR);
 
-		count = import_on_shared_fd(LARGE_PAGES, owned);
+		count = import_on_shared_fd(LARGE_PAGES);
 		if (count == REFUSED)
 			_exit(EXIT_REFUSED);
 		_exit(count < 0 ? EXIT_ERROR : count);
@@ -267,7 +246,7 @@ static int collide(int owned)
 
 	close(sync_pipe[0]);
 
-	parent_count = import_on_shared_fd(SMALL_PAGES, owned);
+	parent_count = import_on_shared_fd(SMALL_PAGES);
 	if (parent_count != SMALL_PAGES) {
 		fprintf(stderr, "parent: got %d pages, expected %d\n", parent_count,
 			SMALL_PAGES);
@@ -281,28 +260,109 @@ static int collide(int owned)
 	if (WEXITSTATUS(status) == EXIT_ERROR)
 		return -1;
 
-	/* The legacy form keeps its import until told otherwise, and this
-	 * process is about to end without telling it. Left behind, it pins the
-	 * buffer until the module goes, and stales the descriptor number for
-	 * whoever names it next. */
-	if (!owned) {
-		int import_fd = open(DMABUF_IMPORT_DEVPATH, O_RDWR);
-
-		if (import_fd >= 0) {
-			ioctl(import_fd, DMABUF_IMPORT_DETACH, &(int){SHARED_FD});
-			close(import_fd);
-		}
-	}
-
 	if (WEXITSTATUS(status) == EXIT_REFUSED)
 		return REFUSED;
 
 	return WEXITSTATUS(status);
 }
 
+/* Import on one open of the device and look the import up through a second
+ * open. Returns 0 when the second finds nothing, 1 when it finds the import,
+ * -1 on error. */
+static int other_file_finds_nothing(int udmabuf_fd)
+{
+	struct dmabuf_import_attach_bdf attach;
+	struct dmabuf_import_describe describe;
+	int first, second, dmabuf_fd;
+
+	first = open(DMABUF_IMPORT_DEVPATH, O_RDWR);
+	second = open(DMABUF_IMPORT_DEVPATH, O_RDWR);
+	if (first < 0 || second < 0) {
+		perror("open /dev/dmabuf_import");
+		return -1;
+	}
+	dmabuf_fd = create_udmabuf(udmabuf_fd, (size_t)SMALL_PAGES * 4096);
+	if (dmabuf_fd < 0)
+		return -1;
+
+	memset(&attach, 0, sizeof(attach));
+	attach.fd = dmabuf_fd;
+	if (ioctl(first, DMABUF_IMPORT_ATTACH_BDF, &attach)) {
+		perror("attach on the first open");
+		return -1;
+	}
+
+	memset(&describe, 0, sizeof(describe));
+	describe.fd = dmabuf_fd;
+	if (!ioctl(second, DMABUF_IMPORT_DESCRIBE, &describe)) {
+		fprintf(stderr, "FAIL: a second open of the device found the import\n");
+		return 1;
+	}
+	if (!ioctl(second, DMABUF_IMPORT_DETACH, &dmabuf_fd)) {
+		fprintf(stderr, "FAIL: a second open of the device detached the import\n");
+		return 1;
+	}
+
+	memset(&describe, 0, sizeof(describe));
+	describe.fd = dmabuf_fd;
+	if (ioctl(first, DMABUF_IMPORT_DESCRIBE, &describe)) {
+		perror("describe on the first open");
+		return -1;
+	}
+
+	close(second);
+	close(first);
+	close(dmabuf_fd);
+
+	return 0;
+}
+
+/* Returns 0 when DMABUF_IMPORT_ATTACH fails with EOPNOTSUPP and leaves no
+ * import behind, 1 otherwise, -1 on error. */
+static int old_attach_is_unsupported(int udmabuf_fd)
+{
+	struct dmabuf_import_describe describe;
+	struct dmabuf_import_attach attach;
+	int import_fd, dmabuf_fd;
+
+	import_fd = open(DMABUF_IMPORT_DEVPATH, O_RDWR);
+	if (import_fd < 0) {
+		perror("open /dev/dmabuf_import");
+		return -1;
+	}
+	dmabuf_fd = create_udmabuf(udmabuf_fd, (size_t)SMALL_PAGES * 4096);
+	if (dmabuf_fd < 0)
+		return -1;
+
+	memset(&attach, 0, sizeof(attach));
+	attach.fd = dmabuf_fd;
+	if (!ioctl(import_fd, DMABUF_IMPORT_ATTACH, &attach)) {
+		fprintf(stderr, "FAIL: DMABUF_IMPORT_ATTACH succeeded\n");
+		return 1;
+	}
+	if (errno != EOPNOTSUPP) {
+		fprintf(stderr, "FAIL: DMABUF_IMPORT_ATTACH failed with errno %d, expected"
+				" EOPNOTSUPP\n", errno);
+		return 1;
+	}
+
+	memset(&describe, 0, sizeof(describe));
+	describe.fd = dmabuf_fd;
+	if (!ioctl(import_fd, DMABUF_IMPORT_DESCRIBE, &describe)) {
+		fprintf(stderr, "FAIL: DMABUF_IMPORT_ATTACH left an import behind\n");
+		return 1;
+	}
+
+	printf("DMABUF_IMPORT_ATTACH: EOPNOTSUPP, as it should be\n");
+	close(dmabuf_fd);
+	close(import_fd);
+
+	return 0;
+}
+
 int main(void)
 {
-	int owned_count, legacy_count, udmabuf_fd, stale;
+	int count, udmabuf_fd, stale, other, old;
 
 	udmabuf_fd = open("/dev/udmabuf", O_RDWR);
 	if (udmabuf_fd < 0) {
@@ -314,48 +374,31 @@ int main(void)
 	if (stale < 0) {
 		return 2;
 	}
+	other = other_file_finds_nothing(udmabuf_fd);
+	old = old_attach_is_unsupported(udmabuf_fd);
+	if (other < 0 || old < 0) {
+		return 2;
+	}
 	close(udmabuf_fd);
 
-	/* REFUSED falls through: the bdf form has no collision to refuse, so a
-	 * refusal there is the assertion below failing, not a test error. */
-	owned_count = collide(1);
-	if (owned_count == -1)
+	/* REFUSED falls through: there is no collision to refuse, so a refusal is
+	 * the assertion below failing, not a test error. */
+	count = collide();
+	if (count == -1)
 		return 2;
 
-	legacy_count = collide(0);
-	if (legacy_count == -1)
-		return 2;
-
-	if (legacy_count == REFUSED)
-		printf("DMABUF_IMPORT_ATTACH:     second import was refused (ESTALE);"
-		       " its own is %d pages\n",
+	if (count == REFUSED)
+		printf("second import was refused (ESTALE); its own is %d pages\n",
 		       LARGE_PAGES);
 	else
-		printf("DMABUF_IMPORT_ATTACH:     second import was told %d pages, its own is %d%s\n",
-		       legacy_count, LARGE_PAGES,
-		       legacy_count == LARGE_PAGES ? "" : "  <- another buffer's");
-
-	if (owned_count == REFUSED)
-		printf("DMABUF_IMPORT_ATTACH_BDF: second import was refused (ESTALE);"
-		       " its own is %d pages\n",
+		printf("second import was told %d pages, its own is %d\n", count,
 		       LARGE_PAGES);
-	else
-		printf("DMABUF_IMPORT_ATTACH_BDF: second import was told %d pages, its own is %d\n",
-		       owned_count, LARGE_PAGES);
 
-	if (owned_count != LARGE_PAGES) {
-		fprintf(stderr, "FAIL: the bdf form did not give the second process"
-				" its own buffer's pages\n");
+	if (count != LARGE_PAGES) {
+		fprintf(stderr, "FAIL: the second process was not given its own buffer's"
+				" pages\n");
 		return 1;
 	}
 
-	/* Refusal and the right answer both pass; only the old silent handing
-	 * over of the other process's buffer fails. */
-	if (legacy_count != REFUSED && legacy_count != LARGE_PAGES) {
-		fprintf(stderr, "FAIL: the old form gave the second process another"
-				" buffer's pages\n");
-		return 1;
-	}
-
-	return stale;
+	return (stale || other || old) ? 1 : 0;
 }

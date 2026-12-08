@@ -147,7 +147,7 @@ dmabuf_range_holds(const struct dmabuf_range *ranges, int n, uint64_t addr)
  * Classify an already-attached import and print the verdict
  *
  * @param import_fd Open descriptor for the module
- * @param dmabuf_fd The dma-buf, already passed to DMABUF_IMPORT_ATTACH
+ * @param dmabuf_fd The dma-buf, already passed to DMABUF_IMPORT_ATTACH_BDF
  * @param bdf The exporting device, or NULL when it is not a PCI device
  * @param what Label for the printed line
  */
