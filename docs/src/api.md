@@ -151,6 +151,11 @@ Doxygen and Breathe. For a narrative overview of what each header is for, see
 ```{doxygenfile} upcie/dmamem_iommu_map_pa.h
 ```
 
+### upcie_mem.h
+
+```{doxygenfile} upcie/upcie_mem.h
+```
+
 ## GPU memory
 
 ### upcie_cuda.h
