@@ -246,6 +246,11 @@ runtime_init(struct runtime *rt, const char *bdf, enum runtime_mode mode)
 			return err;
 		}
 		rt->dmem_alive = 1;
+		if (rt->dmem.fd != rt->hp.fd) {
+			printf("# FAILED: the dmamem holds fd(%d), not the hugepages' fd(%d)\n",
+			       rt->dmem.fd, rt->hp.fd);
+			return -EINVAL;
+		}
 
 		err = dmamem_heap_init(&rt->heap, &rt->dmem, 4096);
 		if (err) {
