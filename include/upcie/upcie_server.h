@@ -291,6 +291,8 @@ struct upcie_server_conn {
 	struct upcie_server_channel *owed_channel; ///< Freed with the owed answer to its destroy
 	struct upcie_server_map *maps;             ///< nmaps of them
 	uint32_t nmaps; ///< The server's maps_max when the client was admitted; 0 for an observer
+	uint32_t maps_hi; ///< One past the highest slot of maps ever used; the slots from it are
+			  ///< unused
 	struct upcie_server_channel *channels[UPCIE_SERVER_CHANNELS_MAX]; ///< NULL when free
 	int kept; ///< Ended, but its channels and mappings are kept, and the slot with them
 	int stranded; ///< Kept until the server ends: its release failed and no stop took
@@ -1154,6 +1156,7 @@ upcie_server_map_add(struct upcie_server_conn *conn, uint8_t kind, uint64_t iova
 		map->region_state = state;
 		map->desc_offset = UPCIE_IPC_DMA_MAP_NO_DESC;
 		map->used = 1;
+		conn->maps_hi = (i >= conn->maps_hi) ? i + 1 : conn->maps_hi;
 		map->status.client = conn->id;
 		map->status.kind = kind;
 		map->status.iova = iova;
@@ -1194,7 +1197,7 @@ upcie_server_map_overlaps(const struct upcie_server *srv, uint8_t aspace, uint64
 	for (int c = 0; c < UPCIE_SERVER_CONNS_MAX; ++c) {
 		const struct upcie_server_map *maps = srv->conns[c].maps;
 
-		for (uint32_t i = 0; maps && (i < srv->conns[c].nmaps); ++i) {
+		for (uint32_t i = 0; maps && (i < srv->conns[c].maps_hi); ++i) {
 			const struct upcie_server_map *map = &maps[i];
 
 			// A report by physical addresses holds no range of an IOVA
