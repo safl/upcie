@@ -115,7 +115,235 @@ report_pages(struct upcie_ipc_conn *conn, struct paged_report *pr, uint64_t nbyt
 	return upcie_ipc_conn_map_report(conn, &pr->rep);
 }
 
+/**
+ * A mapping reported in an address space with an IOMMU has a region handle,
+ * the domain holds it at the IOVA reported, and a held one is not removed
+ */
+static int
+test_a_reported_mapping_has_a_region_the_domain_holds(void)
+{
+	struct report_test *rt = &g_rt;
+	struct upcie_ipc_map_report rep = {
+		.iova = 0x100000, .nbytes = 0x4000, .kind = UPCIE_IPC_MAP_KIND_HOST};
+	struct upcie_ipc_ring_buf buf;
+	struct upcie_server_conn *sconn;
+	struct upcie_server_map *held;
+	struct upcie_ipc_conn conn;
+	uint64_t iova = 0;
+	int ret = -1, err;
 
+	sconn = rt_open(rt, &conn, UPCIE_IPC_ASPACE_KIND_IOMMUFD);
+	if (!sconn) {
+		return -1;
+	}
+	err = upcie_ipc_conn_map_report(&conn, &rep);
+	if (err || !rep.region) {
+		printf("# FAILED: the report; err(%d) region(0x%" PRIx64 ")\n", err, rep.region);
+		goto out;
+	}
+	buf = (struct upcie_ipc_ring_buf){.region = rep.region, .offset = 0x1000, .nbytes = 0x100};
+	err = upcie_server_region_get(sconn, &buf, UPCIE_IPC_DMA_MAP_FLAG_WRITE, &iova, &held);
+	if (err || (iova != 0x101000)) {
+		printf("# FAILED: upcie_server_region_get(); err(%d) iova(0x%" PRIx64 ")\n", err,
+		       iova);
+		goto out;
+	}
+
+	rep.removed = 1;
+	err = upcie_ipc_conn_map_report(&conn, &rep);
+	if (err != -EBUSY) {
+		printf("# FAILED: the removal of a held mapping; err(%d)\n", err);
+		upcie_server_region_put(held);
+		goto out;
+	}
+	upcie_server_region_put(held);
+	err = upcie_ipc_conn_map_report(&conn, &rep);
+	if (err || (rt->unmaps != 1)) {
+		printf("# FAILED: the removal once let go; err(%d) unmaps(%u)\n", err, rt->unmaps);
+		goto out;
+	}
+	if (!upcie_server_region_get(sconn, &buf, UPCIE_IPC_DMA_MAP_FLAG_WRITE, &iova, &held)) {
+		printf("# FAILED: the handle names a removed mapping\n");
+		upcie_server_region_put(held);
+		goto out;
+	}
+	ret = 0;
+out:
+	rt_close(rt, &conn);
+	return ret;
+}
+
+/**
+ * Without an IOMMU a report gives physical addresses, a range the domain
+ * holds translates by them where they are contiguous, the server unmaps
+ * nothing, and a held one is not removed
+ */
+static int
+test_a_report_by_physical_addresses(void)
+{
+	const uint64_t pages[3] = {0x200000, 0x201000, 0x500000};
+	struct report_test *rt = &g_rt;
+	struct upcie_server_conn *sconn;
+	struct upcie_server_map *held;
+	struct upcie_ipc_ring_buf buf;
+	struct upcie_ipc_conn conn;
+	struct paged_report pr;
+	uint64_t iova = 0, region;
+	int ret = -1, err;
+
+	sconn = rt_open(rt, &conn, UPCIE_IPC_ASPACE_KIND_NONE);
+	if (!sconn) {
+		return -1;
+	}
+	err = report_pages(&conn, &pr, 3 * 4096 - 100, 4096, pages, 3, UPCIE_IPC_MAP_KIND_HOST);
+	region = pr.rep.region;
+	if (err || !region) {
+		printf("# FAILED: the report; err(%d)\n", err);
+		goto out;
+	}
+
+	buf = (struct upcie_ipc_ring_buf){.region = region, .offset = 0x10, .nbytes = 0x100};
+	err = upcie_server_region_get(sconn, &buf, UPCIE_IPC_DMA_MAP_FLAG_READ, &iova, &held);
+	if (err || (iova != 0x200010)) {
+		printf("# FAILED: within a page; err(%d) iova(0x%" PRIx64 ")\n", err, iova);
+		goto out;
+	}
+	upcie_server_region_put(held);
+	buf = (struct upcie_ipc_ring_buf){.region = region, .offset = 0xff0, .nbytes = 0x20};
+	err = upcie_server_region_get(sconn, &buf, UPCIE_IPC_DMA_MAP_FLAG_READ, &iova, &held);
+	if (err || (iova != 0x200ff0)) {
+		printf("# FAILED: across contiguous pages; err(%d) iova(0x%" PRIx64 ")\n", err,
+		       iova);
+		goto out;
+	}
+	upcie_server_region_put(held);
+	buf = (struct upcie_ipc_ring_buf){.region = region, .offset = 0x1ff0, .nbytes = 0x20};
+	err = upcie_server_region_get(sconn, &buf, UPCIE_IPC_DMA_MAP_FLAG_READ, &iova, &held);
+	if (err != -EOPNOTSUPP) {
+		printf("# FAILED: across pages apart; err(%d)\n", err);
+		goto out;
+	}
+
+	buf = (struct upcie_ipc_ring_buf){.region = region, .offset = 0, .nbytes = 0x10};
+	if (upcie_server_region_get(sconn, &buf, UPCIE_IPC_DMA_MAP_FLAG_READ, &iova, &held)) {
+		goto out;
+	}
+	pr.rep.removed = 1;
+	pr.rep.npages = 0;
+	pr.rep.iova = pages[0];
+	err = upcie_ipc_conn_map_report(&conn, &pr.rep);
+	if (err != -EBUSY) {
+		printf("# FAILED: the removal of a held report; err(%d)\n", err);
+		upcie_server_region_put(held);
+		goto out;
+	}
+	upcie_server_region_put(held);
+	err = upcie_ipc_conn_map_report(&conn, &pr.rep);
+	if (err || rt->unmaps) {
+		printf("# FAILED: the removal; err(%d) unmaps(%u)\n", err, rt->unmaps);
+		goto out;
+	}
+
+	// Left for the release, which unmaps nothing either
+	if (report_pages(&conn, &pr, 4096, 4096, pages, 1, UPCIE_IPC_MAP_KIND_HOST)) {
+		goto out;
+	}
+	ret = 0;
+out:
+	rt_close(rt, &conn);
+	if (!ret && rt->unmaps) {
+		printf("# FAILED: the release unmapped %u\n", rt->unmaps);
+		ret = -1;
+	}
+	return ret;
+}
+
+/**
+ * A removal names the mapping reported in the address space of its dev_index:
+ * of a report by IOVA and one by physical addresses at the same first address
+ * and length, each removal takes its own
+ */
+static int
+test_a_removal_takes_the_report_of_its_address_space(void)
+{
+	const uint64_t page = 0x100000;
+	struct report_test *rt = &g_rt;
+	struct upcie_ipc_map_report by_iova = {
+		.iova = page, .nbytes = 4096, .kind = UPCIE_IPC_MAP_KIND_HOST};
+	struct upcie_ipc_attach attach;
+	struct upcie_device none_dev = {.backend = UPCIE_IPC_BACKEND_UIO};
+	struct upcie_ipc_conn conn;
+	struct paged_report pr;
+	int heap_fd, aspace_fd, err, ret = -1;
+	uint8_t none;
+
+	memset(rt, 0, sizeof(*rt));
+	if (upcie_server_init(&rt->srv)) {
+		return -1;
+	}
+	rt->srv.aspaces[0].kind = UPCIE_IPC_ASPACE_KIND_IOMMUFD;
+	rt->srv.aspace_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+	rt->srv.ops = (struct upcie_server_aspace_ops){.dma_unmap = rt_dma_unmap, .arg = rt};
+	rt->srv.domain = (struct upcie_server_domain){.name = "report 1"};
+	rt->dev.backend = UPCIE_IPC_BACKEND_UIO;
+	snprintf(rt->dev.func.bdf, sizeof(rt->dev.func.bdf), "0000:00:00.0");
+	snprintf(none_dev.func.bdf, sizeof(none_dev.func.bdf), "0000:00:01.0");
+	if ((upcie_server_dev_add(&rt->srv, &rt->dev) != 0) ||
+	    (upcie_server_dev_add(&rt->srv, &none_dev) != 1) ||
+	    upcie_server_aspace_add(&rt->srv, UPCIE_IPC_ASPACE_KIND_NONE,
+				    UPCIE_IPC_IOVA_POLICY_PHYS, 0, 0, &none) ||
+	    upcie_server_dev_aspace(&rt->srv, 1, none) ||
+	    upcie_server_connect_local(&rt->srv, &conn, 0)) {
+		printf("# FAILED: the server and its client\n");
+		close(rt->srv.aspace_fd);
+		upcie_server_term(&rt->srv);
+		return -1;
+	}
+	for (uint32_t d = 0; d < 2; ++d) {
+		err = upcie_ipc_conn_attach(&conn, d, &attach, &heap_fd, &aspace_fd);
+		if (err) {
+			printf("# FAILED: attach(%u); err(%d)\n", d, err);
+			goto out;
+		}
+		if (aspace_fd >= 0) {
+			close(aspace_fd);
+		}
+	}
+
+	// The report by physical addresses comes first in the connection's mappings
+	memset(&pr, 0, sizeof(pr));
+	pr.rep.hdr.dev_index = 1;
+	pr.rep.nbytes = 4096;
+	pr.rep.kind = UPCIE_IPC_MAP_KIND_HOST;
+	pr.rep.npages = 1;
+	pr.rep.page_nbytes = 4096;
+	pr.pages[0] = page;
+	if (upcie_ipc_conn_map_report(&conn, &pr.rep) ||
+	    upcie_ipc_conn_map_report(&conn, &by_iova)) {
+		printf("# FAILED: the two reports\n");
+		goto out;
+	}
+
+	by_iova.removed = 1;
+	err = upcie_ipc_conn_map_report(&conn, &by_iova);
+	if (err || (rt->unmaps != 1)) {
+		printf("# FAILED: the removal by IOVA; err(%d) unmaps(%u)\n", err, rt->unmaps);
+		goto out;
+	}
+	pr.rep.removed = 1;
+	pr.rep.npages = 0;
+	pr.rep.iova = page;
+	err = upcie_ipc_conn_map_report(&conn, &pr.rep);
+	if (err || (rt->unmaps != 1)) {
+		printf("# FAILED: the removal by physical address; err(%d) unmaps(%u)\n", err,
+		       rt->unmaps);
+		goto out;
+	}
+	ret = 0;
+out:
+	rt_close(rt, &conn);
+	return ret;
+}
 
 /**
  * A report by physical addresses is checked, and only made where there is no
@@ -233,6 +461,11 @@ main(void)
 		const char *name;
 		int (*fn)(void);
 	} tests[] = {
+		{"a_reported_mapping_has_a_region_the_domain_holds",
+		 test_a_reported_mapping_has_a_region_the_domain_holds},
+		{"a_report_by_physical_addresses", test_a_report_by_physical_addresses},
+		{"a_removal_takes_the_report_of_its_address_space",
+		 test_a_removal_takes_the_report_of_its_address_space},
 		{"reports_are_checked", test_reports_are_checked},
 	};
 	int nfailed = 0;

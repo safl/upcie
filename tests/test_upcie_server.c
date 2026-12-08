@@ -2070,6 +2070,102 @@ heap_op(struct upcie_server *srv, uint16_t op, uint64_t nbytes, uint64_t *offset
 	return n;
 }
 
+/**
+ * A heap without an IOMMU resolves per granule, so the address of a range in a
+ * heap allocation comes from the server's table, and a range across granules
+ * that are not contiguous has no one address
+ */
+static int
+test_a_heap_without_an_iommu_translates_per_granule(void)
+{
+	static struct upcie_server srv;
+	static struct dmamem dmem;
+	static struct dmamem_heap heap;
+	struct hostmem_config config = {.hugepgsz = GRANULE_NBYTES};
+	uint64_t phys_lut[4] = {0x100000000ULL, 0x100200000ULL, 0x500000000ULL, 0x500200000ULL};
+	struct hostmem_hugepage hp = {
+		.size = 4 * GRANULE_NBYTES, .config = &config, .phys_lut = phys_lut, .nphys = 4};
+	struct {
+		uint64_t offset;
+		uint64_t nbytes;
+		int err;
+	} ranges[] = {
+		{0x1000, GRANULE_NBYTES, 0},
+		{GRANULE_NBYTES + 0x10, 0x10, 0},
+		{2 * GRANULE_NBYTES - 0x1000, 0x2000, -EOPNOTSUPP},
+		{2 * GRANULE_NBYTES + 0x10, GRANULE_NBYTES - 0x10, 0},
+	};
+	uint64_t offset = 0, region = 0;
+	uint8_t *reserve;
+	int sv[2] = {-1, -1}, ret = -1, n;
+
+	hp.fd = memfd_create("upcie-test-hostmem", MFD_CLOEXEC);
+	reserve = mmap(NULL, 5 * GRANULE_NBYTES, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if ((hp.fd < 0) || ftruncate(hp.fd, (off_t)hp.size) || (reserve == MAP_FAILED)) {
+		return -1;
+	}
+	hp.virt = mmap((void *)(((uintptr_t)reserve + GRANULE_NBYTES - 1) &
+				~(uintptr_t)(GRANULE_NBYTES - 1)),
+		       hp.size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, hp.fd, 0);
+	if ((hp.virt == MAP_FAILED) || dmamem_from_hostmem_registry(&dmem, &hp, 0) ||
+	    dmamem_heap_init(&heap, &dmem, 4096) || upcie_server_init(&srv) ||
+	    socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) || upcie_server_adopt(&srv, sv[0])) {
+		printf("# FAILED: setup\n");
+		goto out;
+	}
+	srv.heap = &heap;
+	srv.ndevs = 1;
+	srv.conns[0].arranged = 1;
+	srv.conns[0].devs = 1;
+
+	n = heap_op(&srv, UPCIE_IPC_OP_HEAP_ALLOC, 3 * GRANULE_NBYTES, &offset, &region);
+	if ((n < 0) || (offset >= GRANULE_NBYTES)) {
+		printf("# FAILED: HEAP_ALLOC; n(%d) offset(0x%" PRIx64 ")\n", n, offset);
+		goto out;
+	}
+	for (size_t i = 0; i < sizeof(ranges) / sizeof(*ranges); ++i) {
+		const struct upcie_ipc_ring_buf buf = {.region = region,
+						       .offset = ranges[i].offset - offset,
+						       .nbytes = ranges[i].nbytes};
+		uint64_t want = phys_lut[ranges[i].offset / GRANULE_NBYTES] +
+				ranges[i].offset % GRANULE_NBYTES;
+		struct upcie_server_map *held = NULL;
+		uint64_t iova = 0;
+		int err;
+
+		err = upcie_server_region_get(&srv.conns[0], &buf, UPCIE_IPC_DMA_MAP_FLAG_WRITE,
+					      &iova, &held);
+		if (err != ranges[i].err) {
+			printf("# FAILED: range %zu; err(%d) not %d\n", i, err, ranges[i].err);
+			goto out;
+		}
+		if (!err) {
+			upcie_server_region_put(held);
+			if (iova != want) {
+				printf("# FAILED: range %zu at 0x%" PRIx64 ", not 0x%" PRIx64 "\n",
+				       i, iova, want);
+				goto out;
+			}
+		}
+	}
+	if (upcie_server_region_find(&srv.conns[0], region)->region_state &
+	    UPCIE_SERVER_REGION_HELD_MASK) {
+		printf("# FAILED: a refused range left the region held\n");
+		goto out;
+	}
+	ret = 0;
+out:
+	upcie_server_release(&srv, &srv.conns[0]);
+	if (sv[1] >= 0) {
+		close(sv[1]);
+	}
+	upcie_server_term(&srv);
+	dmamem_heap_term(&heap);
+	dmamem_destroy(&dmem);
+	munmap(reserve, 5 * GRANULE_NBYTES);
+	close(hp.fd);
+	return ret;
+}
 
 /**
  * A domain that allocates the heap in granules of its own gets HEAP_ALLOC,
@@ -2732,6 +2828,59 @@ test_a_full_outbox_ends_the_connection(void)
 	return 0;
 }
 
+static int
+test_a_held_connection_is_not_read(void)
+{
+	uint8_t cmd[sizeof(struct upcie_ipc_hdr) + 1] = {0};
+	uint64_t reply[64];
+	struct upcie_ipc_hdr *msg = (void *)cmd;
+	struct upcie_ipc_conn held, other;
+	struct pollfd pfd;
+	uint32_t nfds = 0;
+	int err, fds[UPCIE_IPC_FDS_MAX];
+
+	if (conn_open(&held) || conn_open(&other)) {
+		return -1;
+	}
+	msg->op = UPCIE_IPC_OP_DOMAIN;
+	msg->nbytes = sizeof(cmd);
+	cmd[sizeof(*msg)] = DOMAIN_HOLD;
+	err = upcie_ipc_conn_request(&held, msg, sizeof(cmd), NULL, 0, NULL, NULL);
+	if (err) {
+		printf("# FAILED: hold; err(%d)\n", err);
+		return -1;
+	}
+
+	msg->op = UPCIE_IPC_OP_DOMAIN;
+	msg->nbytes = sizeof(cmd);
+	msg->msg_id = 77;
+	msg->flags = UPCIE_IPC_HDR_TYPE_COMMAND;
+	msg->nfds = 0;
+	cmd[sizeof(*msg)] = 'e';
+	err = upcie_ipc_send(held.sock, msg, NULL, 0);
+	pfd = (struct pollfd){.fd = held.sock, .events = POLLIN};
+	if (err || (poll(&pfd, 1, 200) != 0)) {
+		printf("# FAILED: a held connection was answered; err(%d)\n", err);
+		return -1;
+	}
+
+	msg->nbytes = sizeof(cmd);
+	cmd[sizeof(*msg)] = DOMAIN_UNHOLD;
+	err = upcie_ipc_conn_request(&other, msg, sizeof(cmd), NULL, 0, NULL, NULL);
+	if (err) {
+		printf("# FAILED: unhold; err(%d)\n", err);
+		return -1;
+	}
+	err = upcie_ipc_recv(held.sock, (void *)reply, sizeof(reply), fds, &nfds, 0);
+	if (err || (((struct upcie_ipc_hdr *)reply)->msg_id != 77)) {
+		printf("# FAILED: no answer once let go; err(%d)\n", err);
+		return -1;
+	}
+
+	upcie_ipc_conn_close(&held);
+	upcie_ipc_conn_close(&other);
+	return 0;
+}
 
 /**
  * Messages numbered from 0 go to an outbox over a socketpair until the socket
@@ -3448,6 +3597,7 @@ main(void)
 		{"notices_wait_in_the_outbox", test_notices_wait_in_the_outbox},
 		{"droppable_notices_are_dropped", test_droppable_notices_are_dropped},
 		{"a_full_outbox_ends_the_connection", test_a_full_outbox_ends_the_connection},
+		{"a_held_connection_is_not_read", test_a_held_connection_is_not_read},
 		{"outbox_keeps_the_order", test_outbox_keeps_the_order},
 		{"outbox_limits", test_outbox_limits},
 		{"drained_is_called_once_empty", test_drained_is_called_once_empty},
@@ -3484,6 +3634,8 @@ main(void)
 		{"mediated_needs_a_limit_on_bytes", test_mediated_needs_a_limit_on_bytes},
 		{"refusal_and_reclaim_under_the_lock", test_refusal_and_reclaim_under_the_lock},
 		{"the_domain_allocates_the_heap", test_the_domain_allocates_the_heap},
+		{"a_heap_without_an_iommu_translates_per_granule",
+		 test_a_heap_without_an_iommu_translates_per_granule},
 		{"a_domain_checks_the_device_as_the_base_does",
 		 test_a_domain_checks_the_device_as_the_base_does},
 		{"a_hostmem_heap_keeps_its_descriptor", test_a_hostmem_heap_keeps_its_descriptor},

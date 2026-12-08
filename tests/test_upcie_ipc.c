@@ -40,6 +40,32 @@ enum bad_header {
 	BAD_REPLY_NO_REPLY = 3,     ///< A reply with FLAG_NO_REPLY
 	BAD_NOTICE_TYPE = 4,        ///< A notice of an undefined type, before the reply
 	BAD_NOTICE_ERROR = 5,       ///< A notice with FLAG_ERROR, before the reply
+	BAD_ERROR_WITH_FDS = 6,     ///< A failed reply with two descriptors
+	BAD_OTHER_OP_WITH_FDS = 7,  ///< A reply of another operation, with two descriptors
+	BAD_NOTICE_WITH_FDS = 8,    ///< A notice with two descriptors, before the reply
+	BAD_ERROR_PAST_ERRNO = 9,   ///< A failed reply with error 4096
+};
+
+/** A DOMAIN command whose first byte is this spoils the next reply its second byte selects */
+#define DOMAIN_SPOIL 'S'
+
+enum spoil {
+	SPOIL_NONE = 0,
+	SPOIL_ENTRY_SLOTS_ZERO = 1,    ///< CHANNEL_CREATE: sq_entry_slots_max 0
+	SPOIL_ENTRY_SLOTS_PAST = 2,    ///< CHANNEL_CREATE: sq_entry_slots_max above sq_nslots
+	SPOIL_SLOTS_ZERO = 3,          ///< CHANNEL_CREATE: cq_nslots 0
+	SPOIL_SLOTS_NOT_POW2 = 4,      ///< CHANNEL_CREATE: sq_nslots 6
+	SPOIL_SQ_SLOT_SHORT = 5,       ///< CHANNEL_CREATE: sq_slot_nbytes below the minimum
+	SPOIL_CQ_SLOT_SHORT = 6,       ///< CHANNEL_CREATE: cq_slot_nbytes below the minimum
+	SPOIL_CQ_PAST_PROPOSAL = 7,    ///< CHANNEL_CREATE: twice the completion slots proposed
+	SPOIL_WAKE_STREAM = 8,         ///< CHANNEL_CREATE: a SOCK_STREAM wake socket
+	SPOIL_DESTROY_BUSY = 9,        ///< CHANNEL_DESTROY: EBUSY
+	SPOIL_DESTROY_NOENT = 10,      ///< CHANNEL_DESTROY: ENOENT
+	SPOIL_INFO_ARGSZ_PAST = 11,    ///< DEVICE_GET_INFO: an argsz past what the reply carries
+	SPOIL_REGION_FD = 12,          ///< DEVICE_GET_REGION_INFO: BAR0's memfd, also without caps
+	SPOIL_REGION_TWO_FDS = 13,     ///< DEVICE_GET_REGION_INFO: two descriptors
+	SPOIL_ATTACH_UNANNOUNCED = 14, ///< ATTACH: a descriptor that no field announces
+	SPOIL_ATTACH_BAD_WITH_FD = 15, ///< ATTACH: an unknown aspace_kind, with the heap's memfd
 };
 #define REFUSED_TEXT "admits only the users of group nvme"
 
@@ -54,6 +80,10 @@ enum serve_mode {
 	SERVE_SHORT_VERSION = 7,     ///< A successful VERSION reply of the header alone
 	SERVE_SHORT_REGION_INFO = 8, ///< Region information whose argsz claims more than it sent
 	SERVE_LOW_LIMITS = 9,        ///< A VERSION reply with limits below the base
+	SERVE_OTHER_MAJOR_OK = 10,   ///< A successful VERSION reply of another major version
+	SERVE_LOW_FDS = 11,          ///< A VERSION reply with fds_max below the base
+	SERVE_SHORT_REFUSAL = 12,    ///< A VERSION refusal of the header alone
+	SERVE_HANG_UP = 13,          ///< No VERSION reply; the server closes
 };
 
 static int
@@ -228,14 +258,50 @@ serve_region_info(struct upcie_ipc_region_info *msg)
 }
 
 /**
- * Spoil the reply in msg, or send a spoiled notice ahead of it, as which says
+ * Replace the descriptors in fds with two of /dev/null
+ */
+static void
+serve_two_fds(int *fds, uint32_t *nfds)
+{
+	upcie_ipc_fds_close(fds, nfds);
+	fds[0] = open("/dev/null", O_RDONLY);
+	fds[1] = open("/dev/null", O_RDONLY);
+	*nfds = 2;
+}
+
+/**
+ * Spoil the reply in msg, or send a spoiled notice ahead of it, as which says;
+ * fds are the reply's descriptors
  */
 static int
-serve_bad_header(int sock, struct upcie_ipc_hdr *msg, uint8_t which)
+serve_bad_header(int sock, struct upcie_ipc_hdr *msg, uint8_t which, int *fds, uint32_t *nfds)
 {
 	struct upcie_ipc_hdr notice = {.op = UPCIE_IPC_OP_DOMAIN, .nbytes = sizeof(notice)};
+	int two[2];
+	uint32_t ntwo = 0;
+	int err;
 
 	switch (which) {
+	case BAD_ERROR_WITH_FDS:
+		msg->flags |= UPCIE_IPC_HDR_FLAG_ERROR;
+		msg->error = EIO;
+		serve_two_fds(fds, nfds);
+		return 0;
+	case BAD_OTHER_OP_WITH_FDS:
+		msg->op = UPCIE_IPC_OP_STATUS;
+		serve_two_fds(fds, nfds);
+		return 0;
+	case BAD_NOTICE_WITH_FDS:
+		notice.flags = UPCIE_IPC_HDR_TYPE_COMMAND | UPCIE_IPC_HDR_FLAG_NO_REPLY;
+		notice.nfds = 2;
+		serve_two_fds(two, &ntwo);
+		err = upcie_ipc_send(sock, &notice, two, 0);
+		upcie_ipc_fds_close(two, &ntwo);
+		return err;
+	case BAD_ERROR_PAST_ERRNO:
+		msg->flags |= UPCIE_IPC_HDR_FLAG_ERROR;
+		msg->error = 4096;
+		return 0;
 	case BAD_ERROR_WITHOUT_FLAG:
 		msg->error = EIO;
 		return 0;
@@ -260,12 +326,13 @@ serve_bad_header(int sock, struct upcie_ipc_hdr *msg, uint8_t which)
 
 /**
  * Answer CHANNEL_CREATE with twice the submission slots proposed, and with a
- * memfd and a wake socket that fit that answer
+ * memfd and a wake socket that fit that answer, then spoil it as spoil says
  */
 static int
-serve_channel_create(struct upcie_ipc_channel_info *info, int *fds, uint32_t *nfds)
+serve_channel_create(struct upcie_ipc_channel_info *info, int *fds, uint32_t *nfds,
+		     enum spoil spoil)
 {
-	int pair[2];
+	int pair[2], type = SOCK_SEQPACKET;
 
 	info->sq_nslots = info->sq_nslots ? 2 * info->sq_nslots : 8;
 	info->cq_nslots = info->cq_nslots ? info->cq_nslots : 8;
@@ -275,9 +342,38 @@ serve_channel_create(struct upcie_ipc_channel_info *info, int *fds, uint32_t *nf
 	info->channel_id = 1;
 	info->flags = 0;
 
+	switch (spoil) {
+	case SPOIL_ENTRY_SLOTS_ZERO:
+		info->sq_entry_slots_max = 0;
+		break;
+	case SPOIL_ENTRY_SLOTS_PAST:
+		info->sq_entry_slots_max = info->sq_nslots * 2;
+		break;
+	case SPOIL_SLOTS_ZERO:
+		info->cq_nslots = 0;
+		break;
+	case SPOIL_SLOTS_NOT_POW2:
+		info->sq_nslots = 6;
+		break;
+	case SPOIL_SQ_SLOT_SHORT:
+		info->sq_slot_nbytes = UPCIE_IPC_CHANNEL_SLOT_NBYTES_MIN / 2;
+		break;
+	case SPOIL_CQ_SLOT_SHORT:
+		info->cq_slot_nbytes = UPCIE_IPC_CHANNEL_SLOT_NBYTES_MIN / 2;
+		break;
+	case SPOIL_CQ_PAST_PROPOSAL:
+		info->cq_nslots *= 2;
+		break;
+	case SPOIL_WAKE_STREAM:
+		type = SOCK_STREAM;
+		break;
+	default:
+		break;
+	}
+
 	fds[0] = memfd_create("upcie-test-channel", MFD_CLOEXEC);
 	if ((fds[0] < 0) || ftruncate(fds[0], (off_t)upcie_ipc_channel_nbytes(info)) ||
-	    socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair)) {
+	    socketpair(AF_UNIX, type | SOCK_CLOEXEC, 0, pair)) {
 		return -1;
 	}
 	close(pair[0]);
@@ -308,6 +404,7 @@ serve(int sock, enum serve_mode mode)
 	struct upcie_ipc_dma_map dma[SERVER_MAPS_MAX];
 	uint32_t agreed = UPCIE_IPC_MSG_NBYTES_BASE, agreed_fds = UPCIE_IPC_FDS_BASE;
 	int version_done = 0, nmaps = 0, ndma = 0, nattach = 0;
+	enum spoil spoil = SPOIL_NONE;
 	int bar0;
 
 	bar0 = memfd_create("upcie-test-bar0", MFD_CLOEXEC);
@@ -328,10 +425,16 @@ serve(int sock, enum serve_mode mode)
 		}
 		req = *msg;
 
+		if ((req.op == UPCIE_IPC_OP_VERSION) && (mode == SERVE_HANG_UP)) {
+			_exit(0);
+		}
 		if ((req.op == UPCIE_IPC_OP_VERSION) && (mode == SERVE_REFUSED)) {
 			upcie_server_version_refuse((void *)buf, SERVER_MSG_NBYTES_MAX,
 						    SERVER_FDS_MAX, -EACCES, REFUSED_TEXT,
 						    (void *)buf);
+			close_after = 1;
+		} else if ((req.op == UPCIE_IPC_OP_VERSION) && (mode == SERVE_SHORT_REFUSAL)) {
+			upcie_server_reply_error(msg, &req, -EPROTONOSUPPORT);
 			close_after = 1;
 		} else if (req.op == UPCIE_IPC_OP_VERSION) {
 			struct upcie_ipc_version *version = (void *)buf;
@@ -366,6 +469,12 @@ serve(int sock, enum serve_mode mode)
 			if (mode == SERVE_LOW_LIMITS) {
 				version->msg_nbytes_max = UPCIE_IPC_MSG_NBYTES_BASE - 1;
 			}
+			if (mode == SERVE_OTHER_MAJOR_OK) {
+				version->major = UPCIE_IPC_VERSION_MAJOR + 1;
+			}
+			if (mode == SERVE_LOW_FDS) {
+				version->fds_max = UPCIE_IPC_FDS_BASE - 1;
+			}
 			version_done = !err;
 			close_after = (err == -EPROTONOSUPPORT);
 		} else if (!version_done) {
@@ -388,6 +497,9 @@ serve(int sock, enum serve_mode mode)
 				info->info.flags = VFIO_DEVICE_FLAGS_PCI | VFIO_DEVICE_FLAGS_RESET;
 				info->info.num_regions = VFIO_PCI_NUM_REGIONS;
 				info->info.num_irqs = VFIO_PCI_NUM_IRQS;
+				if (spoil == SPOIL_INFO_ARGSZ_PAST) {
+					info->info.argsz = sizeof(info->info) + 64;
+				}
 				upcie_server_reply_init(msg, &req, sizeof(*info));
 				break;
 			}
@@ -405,7 +517,13 @@ serve(int sock, enum serve_mode mode)
 					n = sizeof(*ri);
 					ri->info.cap_offset = 0;
 				}
-				reply_bar0 = (ri->info.cap_offset != 0);
+				reply_bar0 =
+					(ri->info.cap_offset != 0) || (spoil == SPOIL_REGION_FD);
+				if (spoil == SPOIL_REGION_TWO_FDS) {
+					reply_bar0 = 0;
+					serve_two_fds(fds, &nfds);
+					reply_nfds = nfds;
+				}
 				upcie_server_reply_init(msg, &req, n);
 				break;
 			}
@@ -432,7 +550,22 @@ serve(int sock, enum serve_mode mode)
 					memset(attach->bdf, 'b', sizeof(attach->bdf));
 				} else if (nattach == 4) {
 					attach->arrangement = UPCIE_IPC_ARRANGEMENT_MEDIATED + 1;
+				} else if (nattach == 5) {
+					attach->aspace_kind = UPCIE_IPC_ASPACE_KIND_NONE - 1;
+				} else if (nattach == 6) {
+					attach->iova_policy = UPCIE_IPC_IOVA_POLICY_ALLOC + 1;
+				} else if (nattach == 7) {
+					attach->arrangement = UPCIE_IPC_ARRANGEMENT_DELEGATED - 1;
 				}
+				if (spoil == SPOIL_ATTACH_UNANNOUNCED) {
+					fds[nfds++] = open("/dev/null", O_RDONLY);
+				}
+				if (spoil == SPOIL_ATTACH_BAD_WITH_FD) {
+					attach->aspace_kind = UPCIE_IPC_ASPACE_KIND_DEVICE + 1;
+					attach->heap_nbytes = 4096;
+					fds[nfds++] = open("/dev/null", O_RDONLY);
+				}
+				reply_nfds = nfds;
 				nattach += 1;
 				upcie_server_reply_init(msg, &req, sizeof(*attach));
 				break;
@@ -486,8 +619,11 @@ serve(int sock, enum serve_mode mode)
 					msg->msg_id += 1;
 				}
 				if ((first == DOMAIN_BAD_HEADER) &&
-				    serve_bad_header(sock, msg, second)) {
+				    serve_bad_header(sock, msg, second, fds, &nfds)) {
 					_exit(1);
+				}
+				if (first == DOMAIN_SPOIL) {
+					spoil = (enum spoil)second;
 				}
 				if (first == DOMAIN_TWO_FDS) {
 					upcie_ipc_fds_close(fds, &nfds);
@@ -501,7 +637,7 @@ serve(int sock, enum serve_mode mode)
 
 			case UPCIE_IPC_OP_CHANNEL_CREATE:
 				upcie_ipc_fds_close(fds, &nfds);
-				if (serve_channel_create((void *)buf, fds, &nfds)) {
+				if (serve_channel_create((void *)buf, fds, &nfds, spoil)) {
 					_exit(1);
 				}
 				upcie_server_reply_init(msg, &req,
@@ -510,7 +646,10 @@ serve(int sock, enum serve_mode mode)
 				break;
 
 			case UPCIE_IPC_OP_CHANNEL_DESTROY:
-				upcie_server_reply_init(msg, &req, sizeof(*msg));
+				err = (spoil == SPOIL_DESTROY_BUSY)    ? -EBUSY
+				      : (spoil == SPOIL_DESTROY_NOENT) ? -ENOENT
+								       : 0;
+				serve_reply(msg, &req, sizeof(*msg), err);
 				break;
 
 			// An export at offset 0 comes with two descriptors, any other with none
@@ -529,6 +668,9 @@ serve(int sock, enum serve_mode mode)
 			default:
 				upcie_server_reply_error(msg, &req, -ENOSYS);
 				break;
+			}
+			if (req.op != UPCIE_IPC_OP_DOMAIN) {
+				spoil = SPOIL_NONE;
 			}
 		}
 
@@ -595,6 +737,27 @@ session_end(struct session *s)
 	assert(waitpid(s->pid, &status, 0) == s->pid);
 
 	return (WIFEXITED(status) && !WEXITSTATUS(status)) ? 0 : -1;
+}
+
+/**
+ * Have the server spoil its next reply other than to DOMAIN, as spoil says
+ */
+static int
+spoil_next(struct upcie_ipc_conn *conn, enum spoil spoil)
+{
+	uint8_t buf[sizeof(struct upcie_ipc_hdr) + 2] = {0};
+	struct upcie_ipc_hdr *msg = (void *)buf;
+	int err;
+
+	msg->op = UPCIE_IPC_OP_DOMAIN;
+	msg->nbytes = sizeof(buf);
+	buf[sizeof(*msg)] = DOMAIN_SPOIL;
+	buf[sizeof(*msg) + 1] = (uint8_t)spoil;
+	err = upcie_ipc_conn_request(conn, msg, sizeof(buf), NULL, 0, NULL, NULL);
+	if (err) {
+		printf("# FAILED: spoil(%d); err(%d)\n", spoil, err);
+	}
+	return err;
 }
 
 static int
@@ -999,6 +1162,285 @@ test_malformed_headers_are_refused(void)
 	return 0;
 }
 
+/**
+ * The descriptors of a failed reply, of a reply to another command, and of a
+ * notice are closed, and an errno past 4095 is no errno
+ */
+static int
+test_descriptors_of_refused_messages_are_closed(void)
+{
+	const struct {
+		uint8_t which;
+		int expect;
+	} cases[] = {{BAD_ERROR_WITH_FDS, -EIO},
+		     {BAD_OTHER_OP_WITH_FDS, -EPROTO},
+		     {BAD_NOTICE_WITH_FDS, 0},
+		     {BAD_ERROR_PAST_ERRNO, -EPROTO}};
+
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+		uint8_t buf[sizeof(struct upcie_ipc_hdr) + 8] = {0};
+		struct upcie_ipc_hdr *msg = (void *)buf;
+		struct upcie_ipc_conn conn = {0};
+		int fds[UPCIE_IPC_FDS_MAX];
+		uint32_t nfds = 0;
+		struct session s;
+		int err, before;
+
+		if (session_open(&s, &conn, SERVE_CURRENT)) {
+			return -1;
+		}
+		before = nfds_open();
+		msg->op = UPCIE_IPC_OP_DOMAIN;
+		msg->nbytes = sizeof(buf);
+		buf[sizeof(*msg)] = DOMAIN_BAD_HEADER;
+		buf[sizeof(*msg) + 1] = cases[i].which;
+		err = upcie_ipc_conn_request(&conn, msg, sizeof(buf), NULL, 0, fds, &nfds);
+		if ((err != cases[i].expect) || nfds || (nfds_open() != before)) {
+			printf("# FAILED: bad header(%u); err(%d) nfds(%u) open(%d of %d)\n",
+			       cases[i].which, err, nfds, nfds_open(), before);
+			session_end(&s);
+			return -1;
+		}
+		if (session_end(&s)) {
+			return -1;
+		}
+	}
+
+	return 0;
+}
+
+/**
+ * A request that would receive descriptors without their count is refused
+ * before it is sent
+ */
+static int
+test_descriptors_need_their_count(void)
+{
+	uint8_t buf[sizeof(struct upcie_ipc_hdr) + 8] = {0};
+	struct upcie_ipc_hdr *msg = (void *)buf;
+	struct upcie_ipc_conn conn = {0};
+	int fds[UPCIE_IPC_FDS_MAX];
+	struct session s;
+	int err, before;
+
+	if (session_open(&s, &conn, SERVE_CURRENT)) {
+		return -1;
+	}
+	before = nfds_open();
+	msg->op = UPCIE_IPC_OP_DOMAIN;
+	msg->nbytes = sizeof(buf);
+	buf[sizeof(*msg)] = DOMAIN_TWO_FDS;
+	err = upcie_ipc_conn_request(&conn, msg, sizeof(buf), NULL, 0, fds, NULL);
+	if ((err != -EINVAL) || (nfds_open() != before)) {
+		printf("# FAILED: descriptors without a count; err(%d) open(%d of %d)\n", err,
+		       nfds_open(), before);
+		session_end(&s);
+		return -1;
+	}
+
+	return session_end(&s);
+}
+
+/**
+ * A successful VERSION reply of another major version, or with fewer
+ * descriptors than the base, is refused; a refusal of the header alone, a
+ * reply of the header alone, or no reply tells no version
+ */
+static int
+test_version_replies_outside_the_rules_are_refused(void)
+{
+	const struct {
+		enum serve_mode mode;
+		int expect;
+	} cases[] = {{SERVE_OTHER_MAJOR_OK, -EPROTO},
+		     {SERVE_LOW_FDS, -EPROTO},
+		     {SERVE_SHORT_REFUSAL, -EPROTONOSUPPORT},
+		     {SERVE_SHORT_VERSION, -EPROTO},
+		     {SERVE_HANG_UP, -ENOTCONN}};
+
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+		struct upcie_ipc_conn conn = {0};
+		struct session s;
+		int err;
+
+		session_start(&s, cases[i].mode);
+		err = upcie_ipc_conn_open_sock(&conn, s.sock);
+		if (session_end(&s) || (err != cases[i].expect)) {
+			printf("# FAILED: mode(%d); err(%d)\n", cases[i].mode, err);
+			return -1;
+		}
+		// Only a reply of the other modes carries a version
+		if ((cases[i].mode != SERVE_OTHER_MAJOR_OK) && (cases[i].mode != SERVE_LOW_FDS) &&
+		    (conn.major || conn.minor)) {
+			printf("# FAILED: mode(%d) gave version(%u.%u)\n", cases[i].mode,
+			       conn.major, conn.minor);
+			return -1;
+		}
+	}
+
+	return 0;
+}
+
+/**
+ * A reply to CHANNEL_CREATE with a geometry outside the rules, more
+ * completion slots than proposed, or a wake socket of another type is refused
+ */
+static int
+test_channel_replies_outside_the_rules_are_refused(void)
+{
+	struct upcie_ipc_conn conn = {0};
+	struct session s;
+
+	if (session_open(&s, &conn, SERVE_CURRENT)) {
+		return -1;
+	}
+	for (int spoil = SPOIL_ENTRY_SLOTS_ZERO; spoil <= SPOIL_WAKE_STREAM; ++spoil) {
+		struct upcie_ipc_channel chan = {0};
+		int err;
+
+		if (spoil_next(&conn, (enum spoil)spoil)) {
+			return -1;
+		}
+		err = upcie_ipc_conn_channel_create(&conn, 0, 0, 8, &chan);
+		if ((err != -EPROTO) || chan.mem || (chan.wake_fd != -1)) {
+			printf("# FAILED: spoil(%d); err(%d)\n", spoil, err);
+			if (!err) {
+				upcie_ipc_conn_channel_destroy(&conn, &chan);
+			}
+			session_end(&s);
+			return -1;
+		}
+	}
+
+	return session_end(&s);
+}
+
+/**
+ * A channel the server did not destroy stays mapped; one the server does not
+ * know is unmapped
+ */
+static int
+test_a_channel_the_server_did_not_destroy_stays_mapped(void)
+{
+	struct upcie_ipc_channel chan = {0};
+	struct upcie_ipc_conn conn = {0};
+	struct session s;
+	int err;
+
+	if (session_open(&s, &conn, SERVE_CURRENT)) {
+		return -1;
+	}
+	if (upcie_ipc_conn_channel_create(&conn, 0, 0, 8, &chan) ||
+	    spoil_next(&conn, SPOIL_DESTROY_BUSY)) {
+		session_end(&s);
+		return -1;
+	}
+	err = upcie_ipc_conn_channel_destroy(&conn, &chan);
+	if ((err != -EBUSY) || !chan.mem || (chan.wake_fd < 0)) {
+		printf("# FAILED: a refused destroy; err(%d) mem(%p) wake_fd(%d)\n", err, chan.mem,
+		       chan.wake_fd);
+		upcie_ipc_channel_unmap(&chan);
+		session_end(&s);
+		return -1;
+	}
+	if (spoil_next(&conn, SPOIL_DESTROY_NOENT)) {
+		upcie_ipc_channel_unmap(&chan);
+		session_end(&s);
+		return -1;
+	}
+	err = upcie_ipc_conn_channel_destroy(&conn, &chan);
+	if ((err != -ENOENT) || chan.mem || (chan.wake_fd != -1)) {
+		printf("# FAILED: a destroy of an unknown channel; err(%d)\n", err);
+		upcie_ipc_channel_unmap(&chan);
+		session_end(&s);
+		return -1;
+	}
+
+	return session_end(&s);
+}
+
+/**
+ * Device information whose argsz claims more than arrived, and region
+ * information with two descriptors, are refused; one too long for the room
+ * closes the descriptor that came with it
+ */
+static int
+test_info_replies_outside_the_rules_are_refused(void)
+{
+	uint8_t buf[REGION_INFO_NBYTES + 64] = {0};
+	struct upcie_ipc_conn conn = {0};
+	struct session s;
+	int err, fd = -1;
+
+	if (session_open(&s, &conn, SERVE_CURRENT)) {
+		return -1;
+	}
+	if (spoil_next(&conn, SPOIL_INFO_ARGSZ_PAST)) {
+		goto fail;
+	}
+	err = upcie_ipc_conn_device_info(&conn, 0, (void *)buf,
+					 sizeof(struct vfio_device_info) + 64);
+	if (err != -EPROTO) {
+		printf("# FAILED: device info with argsz past the reply; err(%d)\n", err);
+		goto fail;
+	}
+	if (spoil_next(&conn, SPOIL_REGION_TWO_FDS)) {
+		goto fail;
+	}
+	err = upcie_ipc_conn_region_info(&conn, 0, VFIO_PCI_BAR0_REGION_INDEX, (void *)buf,
+					 REGION_INFO_NBYTES, &fd);
+	if ((err != -EPROTO) || (fd != -1)) {
+		printf("# FAILED: region info with two descriptors; err(%d) fd(%d)\n", err, fd);
+		goto fail;
+	}
+	if (spoil_next(&conn, SPOIL_REGION_FD)) {
+		goto fail;
+	}
+	err = upcie_ipc_conn_region_info(&conn, 0, VFIO_PCI_BAR0_REGION_INDEX, (void *)buf,
+					 sizeof(struct vfio_region_info), &fd);
+	if ((err != -ENOSPC) || (fd != -1)) {
+		printf("# FAILED: region info past the room; err(%d) fd(%d)\n", err, fd);
+		goto fail;
+	}
+
+	return session_end(&s);
+fail:
+	if (fd >= 0) {
+		close(fd);
+	}
+	session_end(&s);
+	return -1;
+}
+
+/**
+ * A reply to CHANNEL_CREATE with more slots than proposed is refused, and
+ * the channel is destroyed
+ */
+static int
+test_more_slots_than_proposed_are_refused(void)
+{
+	struct upcie_ipc_channel chan = {0};
+	struct upcie_ipc_conn conn = {0};
+	struct session s;
+	int err;
+
+	if (session_open(&s, &conn, SERVE_CURRENT)) {
+		return -1;
+	}
+	err = upcie_ipc_conn_channel_create(&conn, 0, 8, 8, &chan);
+	if (err != -EPROTO) {
+		printf("# FAILED: a submission ring of 16 slots for 8 proposed; err(%d)\n", err);
+		return -1;
+	}
+	err = upcie_ipc_conn_channel_create(&conn, 0, 0, 8, &chan);
+	if (err) {
+		printf("# FAILED: the server's choice of slots; err(%d)\n", err);
+		return -1;
+	}
+	upcie_ipc_conn_channel_destroy(&conn, &chan);
+
+	return session_end(&s);
+}
 
 /**
  * A reply with more descriptors than agreed is refused, and none of them
@@ -1201,6 +1643,37 @@ test_device_info_and_unknown_device(void)
 	return session_end(&s);
 }
 
+/**
+ * An export answered with other than one descriptor is malformed, and the
+ * descriptors that came are closed
+ */
+static int
+test_an_export_takes_one_descriptor(void)
+{
+	struct upcie_ipc_conn conn = {0};
+	struct session s;
+	int err, fd = 0;
+
+	if (session_open(&s, &conn, SERVE_CURRENT)) {
+		return -1;
+	}
+	for (uint64_t offset = 0; offset < 2; ++offset) {
+		int before = nfds_open();
+
+		err = upcie_ipc_conn_region_export(&conn, 0, VFIO_PCI_BAR0_REGION_INDEX, offset,
+						   4096, &fd);
+		if ((err != -EPROTO) || (fd != -1)) {
+			printf("# FAILED: offset(%" PRIu64 "); err(%d) fd(%d)\n", offset, err, fd);
+			return -1;
+		}
+		if (nfds_open() != before) {
+			printf("# FAILED: offset(%" PRIu64 "); descriptors left open\n", offset);
+			return -1;
+		}
+	}
+
+	return session_end(&s);
+}
 
 /**
  * Region information that does not fit says how much room it needs; asked
@@ -1379,8 +1852,17 @@ test_unterminated_domain_name_is_refused(void)
 static int
 test_attach_with_unknown_values_is_refused(void)
 {
-	const char *cases[] = {"a good reply", "an unknown aspace_kind", "an unknown iova_policy",
-			       "a bdf with no NUL", "an unknown arrangement"};
+	const char *cases[] = {"a good reply",
+			       "an unknown aspace_kind",
+			       "an unknown iova_policy",
+			       "a bdf with no NUL",
+			       "an unknown arrangement",
+			       "an aspace_kind below the first",
+			       "an iova_policy past the last",
+			       "an arrangement below the first"};
+	const char *spoiled[] = {"a descriptor no field announces",
+				 "an unknown aspace_kind with the heap's descriptor"};
+	const enum spoil spoils[] = {SPOIL_ATTACH_UNANNOUNCED, SPOIL_ATTACH_BAD_WITH_FD};
 	struct upcie_ipc_attach attach;
 	struct upcie_ipc_conn conn = {0};
 	struct session s;
@@ -1389,7 +1871,7 @@ test_attach_with_unknown_values_is_refused(void)
 	if (session_open(&s, &conn, SERVE_CURRENT)) {
 		return -1;
 	}
-	for (int i = 0; i < 5; ++i) {
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
 		int err = upcie_ipc_conn_attach(&conn, 0, &attach, &heap_fd, &aspace_fd);
 
 		if (err != (i ? -EPROTO : 0)) {
@@ -1397,10 +1879,48 @@ test_attach_with_unknown_values_is_refused(void)
 			return -1;
 		}
 	}
+	for (size_t i = 0; i < sizeof(spoils) / sizeof(spoils[0]); ++i) {
+		int err = spoil_next(&conn, spoils[i]);
+
+		err = err ? err : upcie_ipc_conn_attach(&conn, 0, &attach, &heap_fd, &aspace_fd);
+		if ((err != -EPROTO) || (heap_fd != -1)) {
+			printf("# FAILED: %s; err(%d)\n", spoiled[i], err);
+			return -1;
+		}
+	}
 
 	return session_end(&s);
 }
 
+static int
+test_strings_end_within_their_array(void)
+{
+	char str[8];
+
+	memset(str, 'x', sizeof(str));
+	if (upcie_ipc_str_check(str, sizeof(str)) != -EPROTO) {
+		printf("# FAILED: an array with no NUL passed\n");
+		return -1;
+	}
+	upcie_ipc_str_pad(str, sizeof(str));
+	if ((strnlen(str, sizeof(str)) != sizeof(str) - 1) ||
+	    upcie_ipc_str_check(str, sizeof(str))) {
+		printf("# FAILED: padding a full array\n");
+		return -1;
+	}
+
+	memset(str, 'y', sizeof(str));
+	str[2] = '\0';
+	upcie_ipc_str_pad(str, sizeof(str));
+	for (size_t i = 2; i < sizeof(str); ++i) {
+		if (str[i]) {
+			printf("# FAILED: byte %zu after the string is 0x%x\n", i, str[i]);
+			return -1;
+		}
+	}
+
+	return 0;
+}
 
 /**
  * A status of version 0.1 read by a side whose mapping entry has a field
@@ -1637,6 +2157,7 @@ main(void)
 		{"unterminated_domain_name_is_refused", test_unterminated_domain_name_is_refused},
 		{"attach_with_unknown_values_is_refused",
 		 test_attach_with_unknown_values_is_refused},
+		{"strings_end_within_their_array", test_strings_end_within_their_array},
 		{"cut_messages_are_refused", test_cut_messages_are_refused},
 		{"short_status_entries_read_as_zero", test_short_status_entries_read_as_zero},
 		{"command_before_version_is_refused", test_command_before_version_is_refused},
@@ -1646,9 +2167,23 @@ main(void)
 		 test_more_descriptors_than_agreed_are_refused},
 		{"reply_to_another_command_is_refused", test_reply_to_another_command_is_refused},
 		{"malformed_headers_are_refused", test_malformed_headers_are_refused},
+		{"more_slots_than_proposed_are_refused",
+		 test_more_slots_than_proposed_are_refused},
+		{"descriptors_of_refused_messages_are_closed",
+		 test_descriptors_of_refused_messages_are_closed},
+		{"descriptors_need_their_count", test_descriptors_need_their_count},
+		{"version_replies_outside_the_rules_are_refused",
+		 test_version_replies_outside_the_rules_are_refused},
+		{"channel_replies_outside_the_rules_are_refused",
+		 test_channel_replies_outside_the_rules_are_refused},
+		{"a_channel_the_server_did_not_destroy_stays_mapped",
+		 test_a_channel_the_server_did_not_destroy_stays_mapped},
+		{"info_replies_outside_the_rules_are_refused",
+		 test_info_replies_outside_the_rules_are_refused},
 		{"notice_arrives_before_the_reply", test_notice_arrives_before_the_reply},
 		{"observer_reads_and_changes_nothing", test_observer_reads_and_changes_nothing},
 		{"device_info_and_unknown_device", test_device_info_and_unknown_device},
+		{"an_export_takes_one_descriptor", test_an_export_takes_one_descriptor},
 		{"region_info_grows_to_argsz", test_region_info_grows_to_argsz},
 		{"dma_map_overlap_and_unmap_by_region", test_dma_map_overlap_and_unmap_by_region},
 		{"status_of_another_version", test_status_of_another_version},
