@@ -118,6 +118,10 @@ The descriptions below follow the bottom-up layering.
   device emulated in software that accesses the memory through such a
   dma-buf.
 
+`dmamem_vaddr.h`
+: Constructors of a dmamem for memory that the caller allocated, by its
+  address, and for a range of an IOAS that other code mapped.
+
 `dmamem_iommu_map_pa.h`
 : **Experimental.** Decorates a `dmamem_registry` backend so its allocations are
   addressable with an enforcing IOMMU: the inner backend enumerates physical

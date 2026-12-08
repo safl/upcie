@@ -19,6 +19,8 @@ test_sources = files(
   'test_dmamem_dmabuf_unmapped.c',
   'test_dmamem_memfd_unmapped.c',
   'test_dmamem_udmabuf.c',
+  'test_dmamem_vaddr.c',
+  'test_dmamem_vaddr_args.c',
   'test_dmamem_nvme_identify.c',
   'test_dmamem_nvme_cq_iova.c',
   'test_dmamem_nvme_qdepth.c',
@@ -70,6 +72,7 @@ hwfree_tests = [
   'test_dmamem_heap_enomem',
   'test_dmamem_memfd_unmapped',
   'test_dmamem_udmabuf',
+  'test_dmamem_vaddr_args',
   'test_pci_bar_resize_args',
 ]
 
