@@ -1,3 +1,8 @@
+# 'upcie test <name>' runs upcie-test-<name> from the libexec directory of the
+# uPCIe CLI, so meson install also creates a symbolic link upcie-test-<name>
+# there to each installed test
+upcie_test_execdir = get_option('libexecdir') / 'upcie'
+
 test_sources = files(
   'test_vfioctl.c',
   'test_vfio_map_region_at.c',
@@ -114,6 +119,11 @@ foreach src : test_sources
       ),
     )
   endif
+  install_symlink(
+    'upcie-test-' + bin_name.substring(5),
+    pointing_to: get_option('prefix') / get_option('bindir') / bin_name,
+    install_dir: upcie_test_execdir,
+  )
 endforeach
 
 # test_libc_header_first includes a libc header before the uPCIe headers,
@@ -200,6 +210,11 @@ foreach src : thread_test_sources
       c_args: ['-DNDEBUG'],
     ),
   )
+  install_symlink(
+    'upcie-test-' + fs.stem(src).substring(5),
+    pointing_to: get_option('prefix') / get_option('bindir') / fs.stem(src),
+    install_dir: upcie_test_execdir,
+  )
 endforeach
 
 # The _ndebug tests of the two sources above pass without '#undef NDEBUG', so
@@ -255,6 +270,11 @@ if cuda_dep.found()
       dependencies: [cuda_dep],
       install: true,
     )
+    install_symlink(
+      'upcie-test-' + bin_name.substring(5),
+      pointing_to: get_option('prefix') / get_option('bindir') / bin_name,
+      install_dir: upcie_test_execdir,
+    )
   endforeach
 
   nvme_cuda_kernels_obj = custom_target(
@@ -282,6 +302,11 @@ if cuda_dep.found()
       # link libstdc++ for __cxa_guard_acquire/release in this C target.
       link_args: ['-lstdc++'],
       install: true,
+    )
+    install_symlink(
+      'upcie-test-' + bin_name.substring(5),
+      pointing_to: get_option('prefix') / get_option('bindir') / bin_name,
+      install_dir: upcie_test_execdir,
     )
   endforeach
 endif
@@ -315,6 +340,11 @@ if hip_lib.found() and hip_hdr
       dependencies: hip_deps,
       c_args: hip_cargs,
       install: true,
+    )
+    install_symlink(
+      'upcie-test-' + bin_name.substring(5),
+      pointing_to: get_option('prefix') / get_option('bindir') / bin_name,
+      install_dir: upcie_test_execdir,
     )
   endforeach
 endif
