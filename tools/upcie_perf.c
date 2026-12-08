@@ -22,6 +22,7 @@
  * device. Each timing is the median and the minimum over --reps repetitions.
  */
 #define _GNU_SOURCE
+#include <ctype.h>
 #include <stdbool.h>
 #include <time.h>
 #include <upcie/upcie.h>
@@ -144,38 +145,42 @@ perf_err_pr(const char *what, int err)
 	printf("error: '%s: %s'", what, strerror(-err));
 }
 
+/**
+ * Parses a size of decimal, octal or hexadecimal digits, as strtoull() with base 0 reads them,
+ * followed by an optional K, M or G, a power of 1024, and an optional 'iB' or 'B'
+ */
 static int
 perf_parse_size(const char *arg, size_t *size)
 {
-	unsigned long long val;
+	unsigned long long val, unit = 1;
 	char *end;
 
+	if (!isdigit((unsigned char)arg[0])) {
+		return -EINVAL;
+	}
 	errno = 0;
 	val = strtoull(arg, &end, 0);
-	if (errno || end == arg) {
-		return -EINVAL;
+	if (errno) {
+		return -errno;
 	}
 	switch (*end) {
 	case 'K':
 	case 'k':
-		val *= KIB;
-		end += 1;
+		unit = KIB;
 		break;
 	case 'M':
 	case 'm':
-		val *= MIB;
-		end += 1;
+		unit = MIB;
 		break;
 	case 'G':
 	case 'g':
-		val *= GIB;
-		end += 1;
+		unit = GIB;
 		break;
 	default:
 		break;
 	}
-	if (*end == 'i') {
-		end += 1;
+	if (unit > 1) {
+		end += (end[1] == 'i') ? 2 : 1;
 	}
 	if (*end == 'B') {
 		end += 1;
@@ -183,34 +188,93 @@ perf_parse_size(const char *arg, size_t *size)
 	if (*end || !val) {
 		return -EINVAL;
 	}
-	*size = val;
+	if (val > SIZE_MAX / unit) {
+		return -ERANGE;
+	}
+	*size = val * unit;
 
 	return 0;
+}
+
+/**
+ * Parses a decimal integer from 'min' to 'max'
+ */
+static int
+perf_parse_int(const char *arg, long min, long max, int *val)
+{
+	long num;
+	char *end;
+
+	errno = 0;
+	num = strtol(arg, &end, 10);
+	if (errno || end == arg || *end || num < min || num > max) {
+		return -EINVAL;
+	}
+	*val = (int)num;
+
+	return 0;
+}
+
+/**
+ * Whether 'bdf' is the address of a PCI function as sysfs names it, dddd:bb:dd.f in hexadecimal
+ */
+static bool
+perf_bdf_valid(const char *bdf)
+{
+	static const char form[] = "xxxx:xx:xx.x";
+
+	if (strlen(bdf) != sizeof(form) - 1) {
+		return false;
+	}
+	for (size_t i = 0; form[i]; ++i) {
+		if (form[i] == 'x' ? !isxdigit((unsigned char)bdf[i]) : bdf[i] != form[i]) {
+			return false;
+		}
+	}
+
+	return strtoul(bdf + 8, NULL, 16) <= 0x1f && bdf[11] <= '7';
+}
+
+/**
+ * Returns 'size' times 'factor', or 0 when the product is above 'max', so that a loop over sizes
+ * up to 'max' ends before the product wraps
+ */
+static size_t
+perf_size_next(size_t size, size_t factor, size_t max)
+{
+	return size > max / factor ? 0 : size * factor;
 }
 
 static void
 perf_usage(void)
 {
-	printf("Usage: upcie perf [<bdf>] [--max-size <size>] [--reps <n>] [--section "
-	       "<name>]...\n");
+	printf("Usage: upcie perf [--max-size <size>] [--reps <n>] [--section <name>]... [--] "
+	       "[<bdf>]\n");
 	printf("\n");
 	printf("Time uPCIe's primitives and print the timings as YAML. The iommufd, type1 and\n");
-	printf("map-file sections attach the function at <bdf>, which must be on vfio-pci, to "
-	       "the\n");
-	printf("address space they map into; without <bdf> they are skipped.\n");
+	printf("map-file sections attach the function at <bdf>, dddd:bb:dd.f, which must be on\n");
+	printf("vfio-pci, to the address space they map into; without <bdf> they are skipped.\n");
 	printf("\n");
 	printf("Options:\n");
-	printf("  --max-size <size>  Largest mapping and heap, e.g. 64M or 1G (default 256M)\n");
+	printf("  --max-size <size>  Largest mapping and heap, 4K or more, e.g. 64M or 1G; K, "
+	       "M\n");
+	printf("                     and G are powers of 1024 (default 256M)\n");
 	printf("  --reps <n>         Repetitions of each timing, 1 to %d (default 5)\n",
 	       PERF_REPS_MAX);
 	printf("  --section <name>   Run only this section; repeat to run more. The sections "
 	       "are\n");
 	printf("                     iommufd, type1, map-file, heap and lookup\n");
+	printf("  --                 Take every argument after it as <bdf>\n");
 }
 
+/**
+ * @return 0 to run, 1 when the usage was printed, a negative errno on a usage error
+ */
 static int
 perf_parse(int argc, char **argv, struct perf_opts *opts)
 {
+	bool options = true;
+
 	opts->bdf = NULL;
 	opts->max_size = 256 * MIB;
 	opts->reps = 5;
@@ -220,23 +284,34 @@ perf_parse(int argc, char **argv, struct perf_opts *opts)
 		const char *arg = argv[i];
 		const char *val = i + 1 < argc ? argv[i + 1] : NULL;
 
-		if (!strcmp(arg, "--help") || !strcmp(arg, "-h")) {
+		if (options && !strcmp(arg, "--")) {
+			options = false;
+			continue;
+		}
+		if (options && (!strcmp(arg, "--help") || !strcmp(arg, "-h"))) {
 			perf_usage();
 			return 1;
 		}
-		if (!strcmp(arg, "--max-size") && val) {
-			if (perf_parse_size(val, &opts->max_size)) {
-				fprintf(stderr, "upcie perf: not a size: '%s'\n", val);
+		if (options &&
+		    (!strcmp(arg, "--max-size") || !strcmp(arg, "--reps") ||
+		     !strcmp(arg, "--section")) &&
+		    !val) {
+			fprintf(stderr, "upcie perf: %s needs a value\n", arg);
+			return -EINVAL;
+		}
+		if (options && !strcmp(arg, "--max-size")) {
+			if (perf_parse_size(val, &opts->max_size) || opts->max_size < 4 * KIB) {
+				fprintf(stderr,
+					"upcie perf: --max-size takes a size of 4K or more, not "
+					"'%s'\n",
+					val);
 				return -EINVAL;
 			}
 			i += 1;
 			continue;
 		}
-		if (!strcmp(arg, "--reps") && val) {
-			char *end;
-
-			opts->reps = (int)strtol(val, &end, 10);
-			if (*end || opts->reps < 1 || opts->reps > PERF_REPS_MAX) {
+		if (options && !strcmp(arg, "--reps")) {
+			if (perf_parse_int(val, 1, PERF_REPS_MAX, &opts->reps)) {
 				fprintf(stderr, "upcie perf: --reps takes 1 to %d, not '%s'\n",
 					PERF_REPS_MAX, val);
 				return -EINVAL;
@@ -244,7 +319,7 @@ perf_parse(int argc, char **argv, struct perf_opts *opts)
 			i += 1;
 			continue;
 		}
-		if (!strcmp(arg, "--section") && val) {
+		if (options && !strcmp(arg, "--section")) {
 			size_t s;
 
 			for (s = 0; s < sizeof g_perf_sections / sizeof(*g_perf_sections); ++s) {
@@ -260,13 +335,29 @@ perf_parse(int argc, char **argv, struct perf_opts *opts)
 			i += 1;
 			continue;
 		}
-		if (arg[0] == '-' || opts->bdf) {
+		if ((options && arg[0] == '-') || opts->bdf) {
 			fprintf(stderr,
 				"upcie perf: unexpected argument '%s'; see 'upcie perf --help'\n",
 				arg);
 			return -EINVAL;
 		}
+		if (!perf_bdf_valid(arg)) {
+			fprintf(stderr, "upcie perf: '%s' is not a PCI address, dddd:bb:dd.f\n",
+				arg);
+			return -EINVAL;
+		}
 		opts->bdf = arg;
+	}
+	if (opts->sections & PERF_SECTION_HEAP) {
+		int hugepgsz = 0;
+
+		if (!hostmem_config_get_hugepgsz(&hugepgsz) && opts->max_size < (size_t)hugepgsz) {
+			fprintf(stderr,
+				"upcie perf: the heap section needs a --max-size of at least the "
+				"hugepage size, %d\n",
+				hugepgsz);
+			return -EINVAL;
+		}
 	}
 	if (!opts->sections) {
 		opts->sections = ~0U;
@@ -460,7 +551,8 @@ perf_map_rows(const struct perf_opts *opts, void *ctx, perf_map_fn map, perf_unm
 	static struct perf_times times;
 
 	for (int p = 0; p < (int)(sizeof g_perf_pagesizes / sizeof(*g_perf_pagesizes)); ++p) {
-		for (size_t size = g_perf_pagesizes[p].size; size <= opts->max_size; size *= 16) {
+		for (size_t size = g_perf_pagesizes[p].size; size && size <= opts->max_size;
+		     size = perf_size_next(size, 16, opts->max_size)) {
 			for (int fault = 1; fault >= 0; --fault) {
 				const char *what = "";
 				int err = 0;
@@ -653,7 +745,8 @@ perf_map_file(const struct perf_opts *opts)
 	}
 	printf("  map_file:\n");
 
-	for (size_t size = 4 * KIB; size <= opts->max_size; size *= 16) {
+	for (size_t size = 4 * KIB; size && size <= opts->max_size;
+	     size = perf_size_next(size, 16, opts->max_size)) {
 		int fd = perf_memfd(size, false);
 
 		perf_map_file_row(opts, &dev, "memfd", fd, size, "memfd_create()",
@@ -662,7 +755,8 @@ perf_map_file(const struct perf_opts *opts)
 			close(fd);
 		}
 	}
-	for (size_t size = 2 * MIB; size <= opts->max_size; size *= 16) {
+	for (size_t size = 2 * MIB; size && size <= opts->max_size;
+	     size = perf_size_next(size, 16, opts->max_size)) {
 		int fd = perf_memfd(size, true);
 
 		perf_map_file_row(opts, &dev, "memfd-2MiB", fd, size, "memfd_create(MFD_HUGETLB)",
@@ -671,7 +765,8 @@ perf_map_file(const struct perf_opts *opts)
 			close(fd);
 		}
 	}
-	for (size_t size = 4 * KIB; size <= opts->max_size; size *= 16) {
+	for (size_t size = 4 * KIB; size && size <= opts->max_size;
+	     size = perf_size_next(size, 16, opts->max_size)) {
 		struct dmamem dmem = {0};
 		int fd = -1;
 
@@ -727,7 +822,8 @@ perf_heap(const struct perf_opts *opts)
 	}
 	printf("  heap:\n");
 	printf("    init:\n");
-	for (size_t size = (size_t)config.hugepgsz; size <= opts->max_size; size *= 4) {
+	for (size_t size = (size_t)config.hugepgsz; size && size <= opts->max_size;
+	     size = perf_size_next(size, 4, opts->max_size)) {
 		printf("      - {size: %zu, ", size);
 		times.count = 0;
 		err = 0;
@@ -929,7 +1025,7 @@ upcie_perf(int argc, char **argv)
 	int err = perf_parse(argc, argv, &opts);
 
 	if (err) {
-		return err > 0 ? 0 : 1;
+		return err > 0 ? 0 : 2;
 	}
 
 	printf("upcie_perf:\n");

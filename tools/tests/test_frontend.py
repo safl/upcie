@@ -16,10 +16,13 @@ import tempfile
 import threading
 
 
-def run(upcie, args, env):
-    return subprocess.run(
-        [upcie] + args, env=env, capture_output=True, text=True, check=False
-    )
+def run(upcie, args, env, timeout=None):
+    try:
+        return subprocess.run(
+            [upcie] + args, env=env, capture_output=True, text=True, check=False, timeout=timeout
+        )
+    except subprocess.TimeoutExpired as exc:
+        return subprocess.CompletedProcess(exc.cmd, -1, str(exc.stdout), str(exc.stderr))
 
 
 def program(directory, name, text):
@@ -179,9 +182,6 @@ def main():
             (["--nosuch"], "an unknown option fails"),
             (["test", "nosuch"], "an unknown test program fails"),
             (["--list-cmds=nosuch"], "an unknown group fails"),
-            (["perf", "--reps", "0"], "'upcie perf' refuses --reps 0"),
-            (["perf", "--section", "nosuch"], "'upcie perf' refuses an unknown section"),
-            (["perf", "a", "b"], "'upcie perf' takes one device"),
             (["conform"], "'upcie conform' needs a socket"),
             (["conform", "a", "b"], "'upcie conform' takes one socket"),
             (["conform", "a", "--timeout-ms", "0"], "'upcie conform' refuses --timeout-ms 0"),
@@ -193,6 +193,53 @@ def main():
             proc = run(upcie, args, env)
             fails += check(what, proc.returncode == 1, proc)
 
+        for args, what in [
+            (["perf", "--reps", "0"], "'upcie perf' refuses --reps 0"),
+            (["perf", "--reps", "4294967297"], "'upcie perf' refuses a --reps above an int"),
+            (["perf", "--section", "nosuch"], "'upcie perf' refuses an unknown section"),
+            (["perf", "0000:01:00.0", "0000:02:00.0"], "'upcie perf' takes one device"),
+            (["perf", "../../x"], "'upcie perf' refuses a device that is not a PCI address"),
+            (["perf", "0000:00:1f.8"], "'upcie perf' refuses a function above 7"),
+            (["perf", "--max-size", "-1"], "'upcie perf' refuses a negative --max-size"),
+            (
+                ["perf", "--max-size", "17179869185G"],
+                "'upcie perf' refuses a --max-size that wraps",
+            ),
+            (["perf", "--max-size", "1K"], "'upcie perf' refuses a --max-size below 4K"),
+            (
+                ["perf", "--section", "heap", "--max-size", "1M"],
+                "'upcie perf' refuses a --max-size below the hugepage size for the heap section",
+            ),
+        ]:
+            proc = run(upcie, args, env)
+            fails += check(f"{what}, with exit status 2", proc.returncode == 2, proc)
+
+        proc = run(upcie, ["perf", "--reps"], env)
+        fails += check(
+            "'upcie perf' says that an option without a value needs one",
+            proc.returncode == 2 and "--reps needs a value" in proc.stderr,
+            proc,
+        )
+
+        proc = run(upcie, ["perf", "--section", "lookup", "--reps", "1", "--", "0000:01:00.0"], env)
+        fails += check(
+            "'upcie perf' takes the argument after -- as the device",
+            proc.returncode == 0 and "device: '0000:01:00.0'" in proc.stdout,
+            proc,
+        )
+
+        proc = run(
+            upcie,
+            ["perf", "--section", "heap", "--max-size", "17179869183G", "--reps", "1"],
+            env,
+            timeout=120,
+        )
+        fails += check(
+            "'upcie perf' ends the heap sizes below a --max-size near the largest size",
+            proc.returncode in (0, 1) and "upcie_perf:" in proc.stdout,
+            proc,
+        )
+
         proc = run(upcie, ["--exec-path"], env)
         fails += check(
             "--exec-path prints UPCIE_EXEC_PATH",
@@ -203,7 +250,9 @@ def main():
         proc = run(upcie, ["perf", "--help"], env)
         fails += check(
             "'upcie perf --help' prints the usage",
-            proc.returncode == 0 and proc.stdout.startswith("Usage: upcie perf"),
+            proc.returncode == 0
+            and proc.stdout.startswith("Usage: upcie perf")
+            and "powers of 1024" in proc.stdout,
             proc,
         )
 
