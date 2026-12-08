@@ -17,5 +17,7 @@
 #define __UPCIE_VERSIONS_H
 
 #define HOSTMEM_SHARED_DESC_VERSION 1U ///< struct hostmem_shared_desc
+#define UPCIE_IPC_VERSION_MAJOR 0U     ///< The protocol of upcie_ipc.h; a change breaks it
+#define UPCIE_IPC_VERSION_MINOR 1U     ///< Adds to the protocol, or breaks it while the major is 0
 
 #endif /* __UPCIE_VERSIONS_H */
