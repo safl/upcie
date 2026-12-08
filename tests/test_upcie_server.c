@@ -527,8 +527,8 @@ serve(void)
 	}
 
 	while (!g_quit) {
-		struct pollfd pfds[UPCIE_SERVER_CONNS_MAX + 1];
-		int n = upcie_server_pollfds(srv, pfds, UPCIE_SERVER_CONNS_MAX + 1);
+		struct pollfd pfds[UPCIE_SERVER_POLLFDS_MAX];
+		int n = upcie_server_pollfds(srv, pfds, UPCIE_SERVER_POLLFDS_MAX);
 
 		if (poll(pfds, n, -1) < 0) {
 			_exit(errno == EINTR ? 0 : 3);

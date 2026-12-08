@@ -20,7 +20,7 @@ static char g_path[108];
 static volatile sig_atomic_t g_quit;
 static int g_observers;
 static int g_mediated;
-static int g_device; ///< 0: no device; 1: device 0
+static int g_device; ///< 0: no device; 1: device 0, healthy; 2: device 0, failed
 static int g_heap;   ///< 0: no heap; 1: a heap; 2: a heap shorter than the server says
 static int g_wrong_errno = EOPNOTSUPP;
 static uint16_t g_wrong_op;
@@ -111,6 +111,9 @@ serve_base(void)
 		if (upcie_server_dev_add(&srv, &dev)) {
 			_exit(2);
 		}
+		if ((g_device == 2) && upcie_server_dev_fail(&srv, 0)) {
+			_exit(2);
+		}
 	}
 	if (g_heap) {
 		static struct dmamem_heap heap;
@@ -129,8 +132,8 @@ serve_base(void)
 		_exit(2);
 	}
 	while (!g_quit) {
-		struct pollfd pfds[UPCIE_SERVER_CONNS_MAX + 1];
-		int n = upcie_server_pollfds(&srv, pfds, UPCIE_SERVER_CONNS_MAX + 1);
+		struct pollfd pfds[UPCIE_SERVER_POLLFDS_MAX];
+		int n = upcie_server_pollfds(&srv, pfds, UPCIE_SERVER_POLLFDS_MAX);
 
 		if (poll(pfds, n, -1) < 0) {
 			_exit(errno == EINTR ? 0 : 3);
@@ -362,14 +365,15 @@ test_the_server_base_conforms(void)
 
 /**
  * Every check passes the server base when it mediates each peer and so answers STATUS with EPERM,
- * and when it has a device; the checks reset no device, as reset_exits() would end the server
+ * when it has a device, and when that device failed, which an unattached client may reset; the
+ * checks reset no device, as reset_exits() would end the server
  */
 static int
 test_each_configuration_conforms(void)
 {
 	static const struct {
 		int mediated, device;
-	} cases[] = {{1, 0}, {0, 1}, {1, 1}};
+	} cases[] = {{1, 0}, {0, 1}, {1, 1}, {0, 2}, {1, 2}};
 
 	for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
 		struct tally t = {0};

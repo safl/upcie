@@ -262,6 +262,71 @@ vfio_device_pci_command(int device_fd, uint16_t set, uint16_t clear)
 }
 
 /**
+ * Have the kernel signal an eventfd for one of a vfio device's interrupts
+ *
+ * @param device_fd File descriptor of a vfio device, from a group or a cdev
+ * @param index The interrupt, e.g. VFIO_PCI_REQ_IRQ_INDEX or VFIO_PCI_ERR_IRQ_INDEX
+ *
+ * @return The eventfd, which the caller closes, -ENOTSUP for a device without
+ *         the interrupt, or a negative errno
+ */
+static inline int
+vfio_device_irq_eventfd(int device_fd, uint32_t index)
+{
+	struct vfio_irq_info irq = {.argsz = sizeof(irq), .index = index};
+	union {
+		struct vfio_irq_set set;
+		char buf[sizeof(struct vfio_irq_set) + sizeof(int)];
+	} arg;
+	struct vfio_irq_set *set = &arg.set;
+	int efd;
+
+	if (ioctl(device_fd, VFIO_DEVICE_GET_IRQ_INFO, &irq)) {
+		return (errno == EINVAL) ? -ENOTSUP : -errno;
+	}
+	if (!irq.count) {
+		return -ENOTSUP;
+	}
+	efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+	if (efd < 0) {
+		return -errno;
+	}
+	*set = (struct vfio_irq_set){
+		.argsz = sizeof(arg),
+		.flags = VFIO_IRQ_SET_DATA_EVENTFD | VFIO_IRQ_SET_ACTION_TRIGGER,
+		.index = index,
+		.start = 0,
+		.count = 1,
+	};
+	memcpy(set->data, &efd, sizeof(efd));
+	if (ioctl(device_fd, VFIO_DEVICE_SET_IRQS, set)) {
+		int err = -errno;
+
+		close(efd);
+		return err;
+	}
+
+	return efd;
+}
+
+/**
+ * Stop the kernel signalling the eventfd of vfio_device_irq_eventfd()
+ *
+ * @return 0 on success, or a negative errno
+ */
+static inline int
+vfio_device_irq_disable(int device_fd, uint32_t index)
+{
+	struct vfio_irq_set set = {
+		.argsz = sizeof(set),
+		.flags = VFIO_IRQ_SET_DATA_NONE | VFIO_IRQ_SET_ACTION_TRIGGER,
+		.index = index,
+	};
+
+	return ioctl(device_fd, VFIO_DEVICE_SET_IRQS, &set) ? -errno : 0;
+}
+
+/**
  * Enable or disable bus mastering, which a device needs to DMA, for a vfio PCI device
  *
  * vfio-pci may clear bus mastering when the device is opened; MMIO still works without it, but

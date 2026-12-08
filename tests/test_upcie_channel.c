@@ -711,8 +711,8 @@ serve(void)
 		_exit(2);
 	}
 	while (!g_quit) {
-		struct pollfd pfds[UPCIE_SERVER_CONNS_MAX + 2];
-		int n = upcie_server_pollfds(srv, pfds, UPCIE_SERVER_CONNS_MAX + 2);
+		struct pollfd pfds[UPCIE_SERVER_POLLFDS_MAX];
+		int n = upcie_server_pollfds(srv, pfds, UPCIE_SERVER_POLLFDS_MAX);
 
 		if (poll(pfds, n, -1) < 0) {
 			_exit(errno == EINTR ? 0 : 3);
@@ -3655,12 +3655,23 @@ test_a_stopped_device_frees_the_memory(void)
 	if (upcie_server_region_get(conn, &named, UPCIE_IPC_DMA_MAP_FLAG_WRITE, &iova, &held)) {
 		goto out;
 	}
+	other->version_done = 1;
 	upcie_server_release(&srv, conn);
 	if ((g_stops != 1) || (g_failed_unmaps != 1) || map->used || !conn->kept ||
 	    !(srv.devs[0].status.flags & UPCIE_IPC_DEV_FLAG_FAILED)) {
 		printf("# FAILED: release; stops(%u) unmaps(%u) used(%d) kept(%d)\n", g_stops,
 		       g_failed_unmaps, map->used, conn->kept);
 		goto out;
+	}
+	{
+		struct upcie_ipc_device_event ev = {0};
+
+		if ((recv(sv2[1], &ev, sizeof(ev), MSG_DONTWAIT) != sizeof(ev)) ||
+		    (ev.hdr.op != UPCIE_IPC_OP_DEVICE_EVENT) ||
+		    (ev.event != UPCIE_IPC_DEVICE_EVENT_FAILED)) {
+			printf("# FAILED: the other client was not told the device failed\n");
+			goto out;
+		}
 	}
 	attach.hdr.nbytes = sizeof(attach);
 	if (upcie_server_dispatch(&srv, other, &attach.hdr, NULL, 0, reply_fds, &reply_nfds) !=
@@ -4529,7 +4540,7 @@ static int
 test_an_owner_at_its_close_bound_is_not_read(void)
 {
 	static struct upcie_server srv;
-	struct pollfd pfds[UPCIE_SERVER_CONNS_MAX + 2];
+	struct pollfd pfds[UPCIE_SERVER_POLLFDS_MAX];
 	struct upcie_ipc_hdr msg = {.op = UPCIE_IPC_OP_STATUS, .nbytes = sizeof(msg)};
 	struct pollfd left;
 	int sv[2] = {-1, -1}, sv2[2] = {-1, -1}, n, ret = -1;
@@ -4543,7 +4554,7 @@ test_an_owner_at_its_close_bound_is_not_read(void)
 	srv.fd_close_full = full_closes;
 	srv.conns[1].cred.uid = 4243;
 	g_full_owner = 4243;
-	n = upcie_server_pollfds(&srv, pfds, UPCIE_SERVER_CONNS_MAX + 2);
+	n = upcie_server_pollfds(&srv, pfds, UPCIE_SERVER_POLLFDS_MAX);
 	for (int i = 0; i < n; ++i) {
 		events[0] |= (pfds[i].fd == sv[0]) ? pfds[i].events : 0;
 		events[1] |= (pfds[i].fd == sv2[0]) ? pfds[i].events : 0;
@@ -4567,7 +4578,7 @@ test_an_owner_at_its_close_bound_is_not_read(void)
 		srv.parked[i].fd = -1;
 	}
 	events[0] = 0;
-	n = upcie_server_pollfds(&srv, pfds, UPCIE_SERVER_CONNS_MAX + 2);
+	n = upcie_server_pollfds(&srv, pfds, UPCIE_SERVER_POLLFDS_MAX);
 	for (int i = 0; i < n; ++i) {
 		events[0] |= (pfds[i].fd == sv[0]) ? pfds[i].events : 0;
 	}
@@ -4608,7 +4619,7 @@ test_the_base_keeps_what_an_owner_at_its_bound_closes(void)
 {
 	static struct upcie_server srv;
 	char path[108];
-	struct pollfd pfds[UPCIE_SERVER_CONNS_MAX + 2];
+	struct pollfd pfds[UPCIE_SERVER_POLLFDS_MAX];
 	uid_t owner = 4244;
 	int sv[2] = {-1, -1}, n, listening, ret = -1;
 
@@ -4640,7 +4651,7 @@ test_the_base_keeps_what_an_owner_at_its_bound_closes(void)
 		}
 		upcie_server_fd_close(&srv, fd, owner);
 	}
-	n = upcie_server_pollfds(&srv, pfds, UPCIE_SERVER_CONNS_MAX + 2);
+	n = upcie_server_pollfds(&srv, pfds, UPCIE_SERVER_POLLFDS_MAX);
 	listening = 0;
 	for (int i = 0; i < n; ++i) {
 		listening |= (pfds[i].fd == srv.sock);

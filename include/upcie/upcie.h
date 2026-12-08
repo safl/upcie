@@ -48,6 +48,7 @@ extern "C" {
 #include <stdlib.h>
 #include <string.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>

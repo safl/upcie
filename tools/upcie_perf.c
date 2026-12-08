@@ -1266,8 +1266,8 @@ perf_ipc_srv_fork(int maps_max, const char *path)
 		_exit(2);
 	}
 	for (;;) {
-		struct pollfd fds[UPCIE_SERVER_CONNS_MAX + 2];
-		int n = upcie_server_pollfds(&ps.srv, fds, UPCIE_SERVER_CONNS_MAX + 2);
+		struct pollfd fds[UPCIE_SERVER_POLLFDS_MAX];
+		int n = upcie_server_pollfds(&ps.srv, fds, UPCIE_SERVER_POLLFDS_MAX);
 
 		if ((poll(fds, (nfds_t)n, -1) < 0) && (errno != EINTR)) {
 			_exit(3);

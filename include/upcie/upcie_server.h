@@ -229,6 +229,8 @@ upcie_server_notify(int sock, struct upcie_ipc_hdr *msg)
 /** Descriptors the base keeps open for owners whose closes are at the server's bound */
 #define UPCIE_SERVER_PARKED_MAX 1024
 #define UPCIE_SERVER_DEVS_MAX 64   ///< Devices a server serves, a bit each in a client's devs
+/** The most descriptors upcie_server_pollfds() fills */
+#define UPCIE_SERVER_POLLFDS_MAX (2 + 2 * UPCIE_SERVER_DEVS_MAX + UPCIE_SERVER_CONNS_MAX)
 #define UPCIE_SERVER_MAPS_MAX 1024 ///< The default of upcie_server.maps_max
 #define UPCIE_SERVER_OUTBOX_NBYTES (64ULL << 20) ///< Default outbox_max_nbytes
 #define UPCIE_SERVER_OUTBOX_READ_MAX 64          ///< Default outbox_read_max
@@ -429,6 +431,8 @@ struct upcie_server_dev {
 	struct vfio_device_info info;        ///< The reply to UPCIE_IPC_OP_DEVICE_GET_INFO
 	struct upcie_ipc_device_props props; ///< Its first capability; the base fills hdr
 	struct upcie_device *device;         ///< From upcie_server_dev_add(); NULL otherwise
+	int req_fd; ///< With device: signalled by vfio-pci's request interrupt, or -1
+	int err_fd; ///< With device: signalled by vfio-pci's error interrupt, or -1
 };
 
 /**
@@ -567,6 +571,30 @@ struct upcie_server_domain {
 	 * device of upcie_server_dev_add() with upcie_device_reset()
 	 */
 	int (*reset)(void *arg, uint32_t dev_index);
+
+	/**
+	 * The kernel asked for a device of upcie_server_dev_add() back, by
+	 * vfio-pci's request interrupt, as for an unbind or a surprise removal,
+	 * and its unbind waits until the device is closed: stop the device's
+	 * DMA, fail what it held of every client, remove it with
+	 * upcie_server_dev_remove() and close it. It runs on the thread of
+	 * upcie_server_step() and under the base's lock, so it may hand the
+	 * work to a thread of its own. vfio-pci repeats the request every 10
+	 * seconds until the device is closed, and the base calls dev_request
+	 * for each, so it must do nothing new for a device whose removal it
+	 * already started. Set it before upcie_server_dev_add(),
+	 * which arms the request interrupt only when it is set; without it, an
+	 * unbind waits until the server closes the device of its own accord.
+	 */
+	void (*dev_request)(void *arg, uint32_t dev_index, struct upcie_device *device);
+
+	/**
+	 * An error was reported for a device of upcie_server_dev_add(), by
+	 * vfio-pci's error interrupt, as AER and DPC report one, and the base
+	 * marked it failed with upcie_server_dev_fail(); on the thread of
+	 * upcie_server_step() and under the base's lock. May be NULL.
+	 */
+	void (*dev_error)(void *arg, uint32_t dev_index);
 
 	/**
 	 * Make a device reach none of a client's memory, for a client that went
@@ -728,8 +756,11 @@ struct upcie_server_domain {
  * aspaces[0] with upcie_server_use_aspace(), or aspace_fd and ops itself, sets heap,
  * heap_desc_offset, domain and admit, and adds address spaces with
  * upcie_server_aspace_add(), after
- * upcie_server_init() and before the first step. upcie_server_send() and
- * upcie_server_done() may be called from any thread; every other function
+ * upcie_server_init() and before the first step. upcie_server_send(),
+ * upcie_server_done(), upcie_server_notice(), upcie_server_outbox(),
+ * upcie_server_reclaim(), upcie_server_dev_add(), upcie_server_dev_remove(),
+ * upcie_server_dev_fail(), upcie_server_dev_recovered() and
+ * upcie_server_dev_find() may be called from any thread; every other function
  * from the thread that steps.
  */
 struct upcie_server {
@@ -1655,8 +1686,8 @@ upcie_server_dev_held(const struct upcie_server *srv, uint32_t dev_index)
 }
 
 /**
- * Tell every connected client that a device was added or removed; with the
- * base's lock held
+ * Tell every connected client that a device was added, removed or failed;
+ * with the base's lock held
  */
 static inline void
 upcie_server_dev_event(struct upcie_server *srv, uint32_t dev_index, uint32_t event)
@@ -1670,12 +1701,76 @@ upcie_server_dev_event(struct upcie_server *srv, uint32_t dev_index, uint32_t ev
 			.event = event,
 		};
 
-		if ((conn->sock < 0) || conn->closing || !conn->version_done) {
+		// upcie_server_notice() skips a connection that ended or closes
+		if (!conn->version_done) {
 			continue;
 		}
 		snprintf(msg.bdf, sizeof(msg.bdf), "%s", srv->devs[dev_index].status.bdf);
 		upcie_server_notice(srv, conn, &msg.hdr, 0);
 	}
+}
+
+/**
+ * Stop polling a device's request and error interrupts; with the base's lock
+ * held
+ */
+static inline void
+upcie_server_dev_irqs_close(struct upcie_server *srv, uint32_t dev_index)
+{
+	struct upcie_server_dev *d = &srv->devs[dev_index];
+
+	// A domain may fill a device by hand, with neither descriptor set
+	if (!d->device) {
+		return;
+	}
+	if (d->req_fd >= 0) {
+		upcie_device_irq_disable(d->device, VFIO_PCI_REQ_IRQ_INDEX);
+		close(d->req_fd);
+		d->req_fd = -1;
+	}
+	if (d->err_fd >= 0) {
+		upcie_device_irq_disable(d->device, VFIO_PCI_ERR_IRQ_INDEX);
+		close(d->err_fd);
+		d->err_fd = -1;
+	}
+}
+
+/**
+ * Mark a device failed, as when it reported an error or its domain found it
+ * broken, and send every connected client UPCIE_IPC_OP_DEVICE_EVENT with
+ * UPCIE_IPC_DEVICE_EVENT_FAILED; at any time, from any thread and from inside
+ * a callback
+ *
+ * The base answers the operations that name the device with EIO, but
+ * UPCIE_IPC_OP_DEVICE_GET_INFO, UPCIE_IPC_OP_DEVICE_RESET,
+ * UPCIE_IPC_OP_MAP_REPORT and UPCIE_IPC_OP_DETACH, until a
+ * UPCIE_IPC_OP_DEVICE_RESET succeeds or the domain calls
+ * upcie_server_dev_recovered(). A device already failed is not announced
+ * again.
+ *
+ * @return 0, -ENODEV for an index with no device, or a negative errno when
+ *         taking the base's lock failed
+ */
+static inline int
+upcie_server_dev_fail(struct upcie_server *srv, uint32_t dev_index)
+{
+	int locked, err = 0;
+
+	locked = pthread_mutex_lock(&srv->lock);
+	if (locked && (locked != EDEADLK)) {
+		return -locked;
+	}
+	if (!upcie_server_dev_present(srv, dev_index)) {
+		err = -ENODEV;
+	} else if (!(srv->devs[dev_index].status.flags & UPCIE_IPC_DEV_FLAG_FAILED)) {
+		srv->devs[dev_index].status.flags |= UPCIE_IPC_DEV_FLAG_FAILED;
+		upcie_server_dev_event(srv, dev_index, UPCIE_IPC_DEVICE_EVENT_FAILED);
+	}
+	if (!locked) {
+		pthread_mutex_unlock(&srv->lock);
+	}
+
+	return err;
 }
 
 /**
@@ -1688,7 +1783,10 @@ upcie_server_dev_event(struct upcie_server *srv, uint32_t dev_index, uint32_t ev
  * information and the properties are filled from the device, and the base
  * answers UPCIE_IPC_OP_DEVICE_GET_REGION_INFO and UPCIE_IPC_OP_DEVICE_RESET
  * from it where the domain does not, and clears Bus Master Enable through it.
- * Every connected client is sent UPCIE_IPC_OP_DEVICE_EVENT with
+ * For a device open through vfio-pci, the base polls the error interrupt, and
+ * the request interrupt when the domain has dev_request, and handles them in
+ * upcie_server_step() as the domain's dev_error and dev_request say. Every
+ * connected client is sent UPCIE_IPC_OP_DEVICE_EVENT with
  * UPCIE_IPC_DEVICE_EVENT_ADDED. The device stays the caller's, open until the
  * server ends or upcie_server_dev_remove() returns.
  *
@@ -1720,6 +1818,7 @@ upcie_server_dev_add(struct upcie_server *srv, struct upcie_device *device)
 	}
 	d = &srv->devs[index];
 	memset(d, 0, sizeof(*d));
+	d->req_fd = d->err_fd = -1;
 	err = upcie_device_info(device, &d->info);
 	if (err) {
 		d->status.flags = UPCIE_IPC_DEV_FLAG_REMOVED;
@@ -1739,10 +1838,21 @@ upcie_server_dev_add(struct upcie_server *srv, struct upcie_device *device)
 	d->props.device_id = device->func.ident.device_id;
 	d->props.class_code = device->func.ident.classcode & 0xFFFFFF;
 	d->props.numa_node = -1;
+	// Without them the server learns of a removal or an error only by a
+	// failing command, so a device that has neither is served all the same
+	d->req_fd = srv->domain.dev_request
+			    ? upcie_device_irq_eventfd(device, VFIO_PCI_REQ_IRQ_INDEX)
+			    : -1;
+	d->err_fd = upcie_device_irq_eventfd(device, VFIO_PCI_ERR_IRQ_INDEX);
+	d->req_fd = (d->req_fd < 0) ? -1 : d->req_fd;
+	d->err_fd = (d->err_fd < 0) ? -1 : d->err_fd;
 	if (index == srv->ndevs) {
 		srv->ndevs += 1;
 	}
 	upcie_server_dev_event(srv, index, UPCIE_IPC_DEVICE_EVENT_ADDED);
+	// The thread that polls takes the new device's interrupts from the next
+	// upcie_server_pollfds()
+	upcie_server_wake(srv);
 	err = (int)index;
 out:
 	if (!locked) {
@@ -1782,9 +1892,11 @@ upcie_server_dev_remove(struct upcie_server *srv, uint32_t dev_index)
 	if (!upcie_server_dev_present(srv, dev_index)) {
 		err = -ENODEV;
 	} else {
+		upcie_server_dev_irqs_close(srv, dev_index);
 		srv->devs[dev_index].status.flags |= UPCIE_IPC_DEV_FLAG_REMOVED;
 		srv->devs[dev_index].device = NULL;
 		upcie_server_dev_event(srv, dev_index, UPCIE_IPC_DEVICE_EVENT_REMOVED);
+		upcie_server_wake(srv);
 	}
 	if (!locked) {
 		pthread_mutex_unlock(&srv->lock);
@@ -1974,7 +2086,7 @@ upcie_server_devices_stop(struct upcie_server *srv, struct upcie_server_conn *co
 				return err;
 			}
 		}
-		srv->devs[i].status.flags |= UPCIE_IPC_DEV_FLAG_FAILED;
+		upcie_server_dev_fail(srv, i);
 	}
 
 	return 0;
@@ -2371,6 +2483,9 @@ upcie_server_term(struct upcie_server *srv)
 		srv->sock = -1;
 	}
 	upcie_server_parked_close(srv, 1);
+	for (uint32_t i = 0; i < srv->ndevs; ++i) {
+		upcie_server_dev_irqs_close(srv, i);
+	}
 	pthread_mutex_unlock(&srv->lock);
 
 	close(srv->wake[0]);
@@ -2380,13 +2495,14 @@ upcie_server_term(struct upcie_server *srv)
 }
 
 /**
- * Fill the descriptors to poll: the wake pipe, the listening socket, and the
- * connections
+ * Fill the descriptors to poll: the wake pipe, the listening socket, the
+ * request and error interrupts of the devices, and the connections
  *
  * A connection is polled for POLLOUT while its outbox holds messages, and for
  * POLLIN unless it is owed an answer, its outbox holds outbox_read_max
  * messages, or the domain's readable says not to. One owed an answer with an
- * empty outbox is left out.
+ * empty outbox is left out. UPCIE_SERVER_POLLFDS_MAX holds them all; with a
+ * smaller max, the connections are left out first.
  *
  * @return How many were filled, at most max
  */
@@ -2401,6 +2517,17 @@ upcie_server_pollfds(struct upcie_server *srv, struct pollfd *fds, int max)
 	}
 	if ((srv->sock >= 0) && (n < max) && upcie_server_parking_room(srv)) {
 		fds[n++] = (struct pollfd){.fd = srv->sock, .events = POLLIN};
+	}
+	for (uint32_t i = 0; i < srv->ndevs; ++i) {
+		if (!srv->devs[i].device) {
+			continue;
+		}
+		if ((srv->devs[i].req_fd >= 0) && (n < max)) {
+			fds[n++] = (struct pollfd){.fd = srv->devs[i].req_fd, .events = POLLIN};
+		}
+		if ((srv->devs[i].err_fd >= 0) && (n < max)) {
+			fds[n++] = (struct pollfd){.fd = srv->devs[i].err_fd, .events = POLLIN};
+		}
 	}
 	for (int i = 0; (i < UPCIE_SERVER_CONNS_MAX) && (n < max); ++i) {
 		struct upcie_server_conn *conn = &srv->conns[i];
@@ -3481,6 +3608,34 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 	}
 }
 
+/**
+ * Handle a device's request or error interrupt, as the domain's dev_request
+ * and dev_error say; with the base's lock held
+ */
+static inline int
+upcie_server_dev_irq(struct upcie_server *srv, uint32_t dev_index, int fd)
+{
+	struct upcie_server_dev *d = &srv->devs[dev_index];
+	struct upcie_device *device = d->device;
+	uint64_t count;
+
+	if ((read(fd, &count, sizeof(count)) < 0) && (errno != EAGAIN)) {
+		return -errno;
+	}
+	if (fd == d->err_fd) {
+		upcie_server_dev_fail(srv, dev_index);
+		if (srv->domain.dev_error) {
+			srv->domain.dev_error(srv->domain.arg, dev_index);
+		}
+		return 0;
+	}
+	if (srv->domain.dev_request) {
+		srv->domain.dev_request(srv->domain.arg, dev_index, device);
+	}
+
+	return 0;
+}
+
 static inline int
 upcie_server_step_locked(struct upcie_server *srv, int fd, short revents)
 {
@@ -3505,6 +3660,12 @@ upcie_server_step_locked(struct upcie_server *srv, int fd, short revents)
 		return (err == -EPERM) ? 0 : err;
 	}
 
+	for (uint32_t i = 0; i < srv->ndevs; ++i) {
+		if (srv->devs[i].device && (fd >= 0) &&
+		    ((fd == srv->devs[i].req_fd) || (fd == srv->devs[i].err_fd))) {
+			return upcie_server_dev_irq(srv, i, fd);
+		}
+	}
 	for (int i = 0; i < UPCIE_SERVER_CONNS_MAX; ++i) {
 		if (srv->conns[i].sock == fd) {
 			conn = &srv->conns[i];
@@ -4465,10 +4626,10 @@ static inline int
 upcie_server_pump(void *arg, int sock)
 {
 	struct upcie_server *srv = arg;
-	struct pollfd fds[UPCIE_SERVER_CONNS_MAX + 3];
+	struct pollfd fds[UPCIE_SERVER_POLLFDS_MAX + 1];
 	int n, ready;
 
-	n = upcie_server_pollfds(srv, fds, UPCIE_SERVER_CONNS_MAX + 2);
+	n = upcie_server_pollfds(srv, fds, UPCIE_SERVER_POLLFDS_MAX);
 	fds[n++] = (struct pollfd){.fd = sock, .events = POLLIN};
 	ready = poll(fds, (nfds_t)n, -1);
 	if (ready < 0) {
@@ -4541,12 +4702,12 @@ upcie_server_connect_local(struct upcie_server *srv, struct upcie_ipc_conn *conn
 static inline int
 upcie_server_disconnect_local(struct upcie_server *srv, struct upcie_ipc_conn *conn)
 {
-	struct pollfd fds[UPCIE_SERVER_CONNS_MAX + 2];
+	struct pollfd fds[UPCIE_SERVER_POLLFDS_MAX];
 	int n, ready;
 
 	upcie_ipc_conn_close(conn);
 
-	n = upcie_server_pollfds(srv, fds, UPCIE_SERVER_CONNS_MAX + 2);
+	n = upcie_server_pollfds(srv, fds, UPCIE_SERVER_POLLFDS_MAX);
 	ready = poll(fds, (nfds_t)n, 0);
 	if (ready < 0) {
 		return (errno == EINTR) ? 0 : -errno;

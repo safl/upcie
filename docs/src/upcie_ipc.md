@@ -308,6 +308,18 @@ server MUST NOT give the index to another device, so that an index never
 names two devices to one client. A client attached to a removed device
 destroys its channels on it and detaches, or closes the connection.
 
+### Devices that fail
+
+A server marks a device `UPCIE_IPC_DEV_FLAG_FAILED` when the device reports
+an error, as AER reports one, when the server finds the device broken, or
+when it stops the device's DMA in a release, as section 10 says. It then
+answers the operations section 10 lists for the device with `EIO` until a
+reset succeeds, or until it sets the device up again itself and clears the
+flag. When it marks a device that was not failed, it sends every connected
+client an `UPCIE_IPC_OP_DEVICE_EVENT` notice with
+`UPCIE_IPC_DEVICE_EVENT_FAILED`. A client MAY then reset the device, as
+`UPCIE_IPC_OP_DEVICE_RESET` says.
+
 ## 6. Operations
 
 ```{literalinclude} ../../include/upcie/upcie_ipc_msg.h
@@ -1069,7 +1081,7 @@ domain MAY define notices of its own. A client MUST ignore a notice it does
 not know.
 
 A server sends `UPCIE_IPC_OP_DEVICE_EVENT` to every connected client, observers
-included, when it adds or removes a device, as section 5 says. `dev_index`
+included, when it adds, removes or fails a device, as section 5 says. `dev_index`
 names the device, `event` says what happened, and `bdf` names the device as
 the status does. A server MUST NOT drop it.
 
