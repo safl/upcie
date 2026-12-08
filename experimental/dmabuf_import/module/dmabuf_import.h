@@ -15,9 +15,10 @@
  * They are issued on a separate fd, so they never clash with the stock
  * /dev/udmabuf ioctls.
  *
- * Attachments made with DMABUF_IMPORT_ATTACH_BDF are owned by the descriptor
- * that created them: issue GET_MAP and DETACH on that same one, and closing it
- * tears the attachment down. Keep it open while the DMA addresses are in use.
+ * The module stores an attachment on the descriptor that it was made on:
+ * issue GET_MAP and DETACH on that descriptor. Closing the descriptor detaches
+ * the attachment, so keep the descriptor open while the DMA addresses are in
+ * use.
  */
 
 /* Override with -DDMABUF_IMPORT_DEVPATH=... */
@@ -48,10 +49,8 @@ struct dmabuf_import_dma_map {
 /**
  * struct dmabuf_import_get_map - Get DMA mappings from the provided dma-buf fd
  *
- * The dma-buf fd must name an import made with either attach ioctl: one made
- * with DMABUF_IMPORT_ATTACH_BDF is found only on the descriptor it was made
- * on, one made with DMABUF_IMPORT_ATTACH on any descriptor. The dma_arr array
- * is allocated by userspace.
+ * The dma-buf fd must name an import made with DMABUF_IMPORT_ATTACH_BDF on the
+ * same open of the device. The dma_arr array is allocated by userspace.
  */
 struct dmabuf_import_get_map {
 	/** @fd: dma-buf file descriptor (in) */
@@ -80,8 +79,8 @@ struct dmabuf_import_get_map {
  * since peer-to-peer is a question about a path between PCI devices. Naming a
  * device some other way would be a different ioctl, not a wider field here.
  *
- * DMABUF_IMPORT_ATTACH remains the misc-device form, for callers that only
- * want the addresses and do not care which device reaches them.
+ * An empty @bdf attaches the dma-buf to the module's own misc device, for
+ * callers that need the addresses without naming the device that uses them.
  */
 struct dmabuf_import_attach_bdf {
 	/** @fd: dma-buf file descriptor (in) */
@@ -149,31 +148,21 @@ struct dmabuf_import_describe {
 };
 
 /*
- * DMABUF_IMPORT_ATTACH is kept for callers that have not moved, and is the one
- * to move off. It keys its imports by the dma-buf descriptor number in a table
- * shared by every user of the device, and holds them until a DETACH arrives. A
- * descriptor number means something only inside the process that holds it, so
- * two processes naming different buffers with the same number collide. Such a
- * collision used to be answered with whichever buffer got there first; it is
- * now refused with -ESTALE, a change made knowingly: an error can be handled
- * where wrong DMA addresses cannot, and the only attach refused is one whose
- * number no longer names the buffer the standing import holds. A DETACH of
- * that import frees the number. A process that is killed still sends no
- * DETACH, so its import holds the exporter's memory until the module is
- * unloaded. Taking this ioctl says so in the kernel log.
+ * The module stores an import on the open file of the device that the import
+ * was made on. Each open file has its own tree of imports keyed by descriptor
+ * number, so a lookup on one open file does not find an import made on
+ * another. Closing the file, which the kernel does when the process exits,
+ * detaches and unpins its imports, so the caller must keep the device open for
+ * as long as it uses the addresses.
  *
- * DMABUF_IMPORT_ATTACH_BDF hands the import to the file it was made on. Each
- * open of the device has its own, so the numbers cannot meet, and closing the
- * file gives the imports back, which the kernel does on exit however the exit
- * happens. The caller therefore keeps the device open for as long as it uses
- * the addresses. An empty bdf attaches as the misc device, which is what
- * ATTACH does, so it is the whole of what ATTACH offered and none of what it
- * got wrong.
+ * DMABUF_IMPORT_ATTACH fails with -EOPNOTSUPP: uPCIe's dmabuf_import_attach()
+ * through v0.8.1 closed the device after attaching and kept using the
+ * addresses, but closing the device unpins the addresses. Use
+ * DMABUF_IMPORT_ATTACH_BDF with an empty bdf to attach as the misc device.
  *
- * The lookups take an import made either way: they consult the calling file's
- * imports before the shared table. An import whose descriptor number has since
- * come to name a different dma-buf is refused with -ESTALE wherever it is
- * found; only DETACH still takes it, which is how the number is freed.
+ * An ioctl on an import whose descriptor number now refers to a different
+ * dma-buf than at the import fails with -ESTALE. Only DETACH succeeds for that
+ * number, and DETACH removes the import.
  */
 #define DMABUF_IMPORT_ATTACH  _IOWR('u', 0x47, struct dmabuf_import_attach)
 #define DMABUF_IMPORT_DETACH  _IOW('u', 0x48, int)
