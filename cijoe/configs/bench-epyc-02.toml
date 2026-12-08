@@ -1,0 +1,26 @@
+# uPCIe cijoe configuration: epyc-02, for the benchmarks of docs/design/bench
+#
+# An AMD EPYC 7532, whose L3 caches are each shared by two cores. Root logs
+# in over SSH by key; UPCIE_BENCH_HOST gives the address:
+#
+#   UPCIE_BENCH_HOST=<address> cijoe tasks/bench_rings.yaml \
+#     --config configs/bench-epyc-02.toml
+
+[cijoe]
+default_target = "epyc-02"
+
+[cijoe.targets.epyc-02.ssh]
+hostname = "{{ local.env.get('UPCIE_BENCH_HOST', 'CHANGEME') }}"
+port = 22
+username = "root"
+
+[cijoe.task]
+fail_fast = false
+
+[upcie.repository]
+path = "{{ local.env.PWD }}/.."
+
+[upcie.bench]
+workdir = "/tmp/upcie-bench"
+marker = "/run/upcie-bench-busy"
+repeat = 3
