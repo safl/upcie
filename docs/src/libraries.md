@@ -64,6 +64,13 @@ The descriptions below follow the bottom-up layering.
   group must be opened in one address space. An address space can also contain
   more hugepage memory and dma-bufs, such as the BAR of a peer device.
 
+`upcie_hotplug.h`
+: Reads the kernel's PCI hotplug events from the kernel's uevent netlink
+  socket, which the caller polls in its own loop: the event of a function
+  bound to vfio-pci or `uio_pci_generic`, which a device server then serves,
+  and the event of a function that was unbound or removed, which the server
+  then stops serving.
+
 ## Host memory
 
 `hostmem.h`
