@@ -10,7 +10,6 @@
  * that a registered range resolves, an unregistered one does not, and that both
  * survive removal and failure.
  */
-#define _UPCIE_WITH_NVME
 #include <upcie/upcie.h>
 
 #define GRAN (2UL * 1024 * 1024)

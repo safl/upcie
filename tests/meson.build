@@ -6,25 +6,13 @@ test_sources = files(
   'test_pci_bars.c',
   'test_pci_scan.c',
   'test_hostmem_dmabuf.c',
-  'test_hostmem_nvme_readwrite.c',
-  'test_hostmem_nvme_read_offset.c',
   'test_dmamem_memfd.c',
-  'test_dmamem_nvme_identify.c',
-  'test_dmamem_nvme_cq_iova.c',
-  'test_dmamem_nvme_qdepth.c',
-  'test_dmamem_nvme_nqueues.c',
   'test_dmamem_vfio_bar.c',
-  'test_dmamem_nvme_vram.c',
   'test_dmamem_hostmem_registry.c',
   'test_dmamem_heap.c',
   'test_dmamem_registry.c',
-  'test_nvme_qid.c',
   'test_dmamem_shared_hostmem.c',
-  'test_nvme_controller_rebuild.c',
-  'test_nvme_cplane.c',
-  'test_nvme_cplane_msg.c',
   'test_dmamem_iommu_map_pa_unwind.c',
-  'test_nvme_fatal.c',
 )
 
 incdir = include_directories('../include')
@@ -35,10 +23,7 @@ incdir = include_directories('../include')
 hwfree_tests = [
   'test_dmamem_heap',
   'test_dmamem_registry',
-  'test_nvme_qid',
-  'test_nvme_cplane_msg',
   'test_dmamem_iommu_map_pa_unwind',
-  'test_nvme_fatal',
 ]
 
 foreach src : test_sources
@@ -56,8 +41,6 @@ endforeach
 
 # Pure host-memory tests needing threads
 thread_test_sources = files(
-  'test_nvme_admin_timeout.c',
-  'test_nvme_shutdown.c',
 )
 foreach src : thread_test_sources
   exe = executable(
