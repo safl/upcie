@@ -14,14 +14,12 @@ An import belongs to the open ``/dev/dmabuf_import`` it was made on, so keep
 that descriptor open for as long as the addresses are used. Closing it gives the
 import back, which the kernel does however a process exits.
 
-``DMABUF_IMPORT_ATTACH`` is the older form, kept for callers that have not
-moved. It imports for the module's own device rather than a PCI one, which an
-exporter reads as no peer-to-peer path: amdgpu answers by migrating the buffer
-to system memory. It also corrupts and leaks: its imports are keyed by
-descriptor number in one table shared by every user of the device, so two
-processes at the same number are handed each other's addresses, and an import
-outlives the process that made it. An empty ``bdf`` given to
-``DMABUF_IMPORT_ATTACH_BDF`` reaches the same device without any of that.
+``DMABUF_IMPORT_ATTACH`` fails with ``EOPNOTSUPP``. Its callers, uPCIe's
+``dmabuf_import_attach()`` through v0.8.1, closed the device after attaching and
+kept using the addresses, which closing unpins. Use ``DMABUF_IMPORT_ATTACH_BDF``
+with an empty ``bdf`` instead. That imports for the module's own device rather
+than a PCI one, which an exporter reads as no peer-to-peer path, and amdgpu
+answers by migrating the buffer to system memory.
 
 Why DKMS: as a standalone out-of-tree module it iterates fast
 (``rmmod``/``insmod``, or a DKMS rebuild, to try a change), and it works in

@@ -80,7 +80,7 @@ void destroy_nvidia_dmabuf_fd(struct gpu_dmabuf_info *gdi) {
 }
 
 int main(int argc, char *argv[]) {
-  struct dmabuf_import_attach *attach;
+  struct dmabuf_import_attach_bdf *attach;
   struct dmabuf_import_get_map *map;
   struct gpu_dmabuf_info gpu_dmabuf_info;
   int import_fd, dmabuf_fd, err;
@@ -88,8 +88,8 @@ int main(int argc, char *argv[]) {
   long map_size;
 
   /* The GPU dma-buf comes from CUDA, not UDMABUF_CREATE, so stock /dev/udmabuf
-   * is not used here. The out-of-tree module serves the DMABUF_IMPORT_ATTACH /
-   * GET_MAP import ioctls on its own device. */
+   * is not used here. The out-of-tree module serves the
+   * DMABUF_IMPORT_ATTACH_BDF / GET_MAP import ioctls on its own device. */
   import_fd = open(DMABUF_IMPORT_DEVPATH, O_RDWR);
   if (import_fd < 0) {
     err = errno;
@@ -106,7 +106,7 @@ int main(int argc, char *argv[]) {
 
   printf("DMABUF FD: %d\n", dmabuf_fd);
 
-  attach = malloc(sizeof(struct dmabuf_import_attach));
+  attach = malloc(sizeof(struct dmabuf_import_attach_bdf));
   if (!attach) {
     err = errno;
     printf("Failed to alloc attach struct, errno: %d\n", err);
@@ -115,10 +115,10 @@ int main(int argc, char *argv[]) {
   memset(attach, 0, sizeof(*attach));
   attach->fd = dmabuf_fd;
 
-  err = ioctl(import_fd, DMABUF_IMPORT_ATTACH, attach);
+  err = ioctl(import_fd, DMABUF_IMPORT_ATTACH_BDF, attach);
   if (err) {
     err = errno;
-    printf("IOCTL DMABUF_IMPORT_ATTACH failed, errno: %d\n", err);
+    printf("IOCTL DMABUF_IMPORT_ATTACH_BDF failed, errno: %d\n", err);
     return err;
   }
 
