@@ -121,6 +121,10 @@ extern "C" {
 #include <upcie/nvme/nvme_controller_dmamem_type1.h>
 #endif
 #include <upcie/upcie_mem.h>
+/* EXPERIMENTAL: dmamem_dmabuf_registry.h needs the out-of-tree dmabuf-import DKMS module, and
+ * must be included after <upcie/upcie_mem.h>, <upcie/dmamem.h> and
+ * <upcie/experimental/dmabuf_import.h>. */
+#include <upcie/dmamem_dmabuf_registry.h>
 
 #ifdef __cplusplus
 }
