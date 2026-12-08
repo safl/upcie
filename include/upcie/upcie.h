@@ -118,6 +118,7 @@ extern "C" {
 #include <upcie/nvme/nvme_controller_dmamem_uio.h>
 #include <upcie/nvme/nvme_controller_dmamem_type1.h>
 #endif
+#include <upcie/upcie_mem.h>
 
 #ifdef __cplusplus
 }
