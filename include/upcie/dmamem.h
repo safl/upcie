@@ -45,7 +45,8 @@
  *
  *   Owned constructors allocate the backing themselves and hold the
  *   fd / CPU view for the lifetime of the dmamem: dmamem_from_memfd()
- *   creates a hugepage-backed memfd internally; dmamem_from_dmabuf()
+ *   creates a memfd internally, of hugepages or plain pages, and
+ *   dmamem_from_memfd_at() places it at a fixed IOVA; dmamem_from_dmabuf()
  *   takes an existing dma-buf fd from an exporter (VFIO BAR export,
  *   CUDA / HIP / libdrm export). Both set owned=1 so dmamem_destroy()
  *   munmaps and closes on the way out.
@@ -110,7 +111,7 @@ struct vfio_container;
  * was installed and destroy has nothing to undo.
  */
 struct dmamem {
-	int fd;             ///< memfd or dma-buf when owned=1; -1 when wrapping
+	int fd;             ///< memfd or dma-buf; -1 for none; closed if owned=1
 	void *base_va;      ///< Base of the address space offsets are measured from
 	void *cpu_va;       ///< CPU virtual address, NULL when not mappable
 	size_t size;        ///< Size in bytes
@@ -287,6 +288,33 @@ dmamem_destroy(struct dmamem *dmem)
 
 	memset(dmem, 0, sizeof(*dmem));
 	dmem->fd = -1;
+}
+
+/**
+ * Map a range of a dmamem's fd, a memfd or a dma-buf it holds, at an address
+ * of the caller's.
+ *
+ * Replaces whatever is mapped at `at` (MAP_FIXED), so the range can sit over
+ * an address reserved before, PROT_NONE say. The mapping is shared, and is the
+ * caller's to munmap(), or to map over again; dmamem_destroy() leaves it.
+ *
+ * @param dmem    A dmamem holding its fd (owned=1).
+ * @param at      Page-aligned address to map at.
+ * @param offset  Page-aligned offset in the dmamem.
+ * @param size    Size in bytes, within the dmamem.
+ * @return `at` on success, MAP_FAILED with errno set on failure.
+ */
+static inline void *
+dmamem_map_at(const struct dmamem *dmem, void *at, uint64_t offset, size_t size)
+{
+	if (!dmem || dmem->fd < 0 || !dmem->owned || !size || offset > dmem->size ||
+	    size > dmem->size - offset) {
+		errno = EINVAL;
+		return MAP_FAILED;
+	}
+
+	return mmap(at, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, dmem->fd,
+		    (off_t)offset);
 }
 
 /**
