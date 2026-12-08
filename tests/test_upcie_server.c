@@ -1133,6 +1133,109 @@ test_dma_maps_go_with_their_client(void)
 	return 0;
 }
 
+/**
+ * A reported mapping has no region handle, so DMA_UNMAP cannot name it; the
+ * client reports its removal, and the server unmaps it
+ */
+static int
+test_reported_mappings_are_removed_by_report(void)
+{
+	static uint8_t buf[SERVER_MSG_NBYTES_MAX];
+	struct upcie_ipc_map_report rep = {
+		.kind = UPCIE_IPC_MAP_KIND_HOST,
+		.iova = 0x80000000,
+		.nbytes = 0x1000,
+	};
+	struct upcie_ipc_dma_map map = {
+		.flags = UPCIE_IPC_DMA_MAP_FLAG_READ,
+		.address = 0x90000000,
+		.size = 0x1000,
+		.page_size = 4096,
+	};
+	struct upcie_ipc_status *status;
+	struct upcie_ipc_conn conn;
+	struct counts before;
+	int err, memfd;
+
+	if (conn_open_attached(&conn)) {
+		return -1;
+	}
+	// The report then takes the slot of a mapping, whose handle names the
+	// slot's current generation
+	memfd = memfd_create("upcie-test-dma", MFD_CLOEXEC);
+	assert((memfd >= 0) && !ftruncate(memfd, 0x1000));
+	err = upcie_ipc_conn_dma_map(&conn, &map, memfd);
+	close(memfd);
+	if (err || upcie_ipc_conn_dma_unmap(&conn, map.region)) {
+		printf("# FAILED: dma map and unmap; err(%d)\n", err);
+		return -1;
+	}
+	rep.hdr.dev_index = 1;
+	err = upcie_ipc_conn_map_report(&conn, &rep);
+	if (err != -ENODEV) {
+		printf("# FAILED: map report for no device; err(%d)\n", err);
+		return -1;
+	}
+	rep.hdr.dev_index = 0;
+	err = upcie_ipc_conn_map_report(&conn, &rep);
+	if (err) {
+		printf("# FAILED: map report; err(%d)\n", err);
+		return -1;
+	}
+	err = upcie_ipc_conn_dma_unmap(&conn, map.region);
+	if (err != -ENOENT) {
+		printf("# FAILED: DMA_UNMAP of a reported mapping; err(%d)\n", err);
+		return -1;
+	}
+	status = conn_status(&conn, buf, sizeof(buf));
+	if (!status) {
+		return -1;
+	}
+	before = *status_counts(status);
+	if (before.unmaps_without_cookie) {
+		printf("# FAILED: an unmap without the cookie its map set\n");
+		return -1;
+	}
+	rep.removed = 1;
+	err = upcie_ipc_conn_map_report(&conn, &rep);
+	if (err) {
+		printf("# FAILED: report of the removal; err(%d)\n", err);
+		return -1;
+	}
+	status = conn_status(&conn, buf, sizeof(buf));
+	if (!status || (status_counts(status)->unmaps != before.unmaps + 1)) {
+		printf("# FAILED: the server did not unmap the removed mapping\n");
+		return -1;
+	}
+	err = upcie_ipc_conn_map_report(&conn, &rep);
+	if (err != -ENOENT) {
+		printf("# FAILED: report of a removal twice; err(%d)\n", err);
+		return -1;
+	}
+	// A removal names only a reported mapping, not one of the same kind
+	// that the server made
+	map.flags |= UPCIE_IPC_DMA_MAP_FLAG_DMABUF;
+	memfd = memfd_create("upcie-test-dma", MFD_CLOEXEC);
+	assert((memfd >= 0) && !ftruncate(memfd, 0x1000));
+	err = upcie_ipc_conn_dma_map(&conn, &map, memfd);
+	close(memfd);
+	if (err) {
+		printf("# FAILED: dma map of a dma-buf; err(%d)\n", err);
+		return -1;
+	}
+	rep.kind = UPCIE_IPC_MAP_KIND_DMABUF;
+	rep.iova = map.address;
+	err = upcie_ipc_conn_map_report(&conn, &rep);
+	if ((err != -ENOENT) || upcie_ipc_conn_dma_unmap(&conn, map.region)) {
+		printf("# FAILED: report of the removal of a mapping the server made; "
+		       "err(%d)\n",
+		       err);
+		return -1;
+	}
+	upcie_ipc_conn_close(&conn);
+
+	return 0;
+}
 
 static int
 test_observer_reads_only(void)
@@ -3506,6 +3609,8 @@ main(void)
 		{"the_end_waits_behind_notices", test_the_end_waits_behind_notices},
 		{"reset_waits_for_the_only_user", test_reset_waits_for_the_only_user},
 		{"dma_maps_go_with_their_client", test_dma_maps_go_with_their_client},
+		{"reported_mappings_are_removed_by_report",
+		 test_reported_mappings_are_removed_by_report},
 		{"a_stale_report_unmaps_no_later_mapping",
 		 test_a_stale_report_unmaps_no_later_mapping},
 		{"dma_map_reads_what_its_policy_needs", test_dma_map_reads_what_its_policy_needs},

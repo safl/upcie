@@ -1693,6 +1693,45 @@ out:
 	return err;
 }
 
+/**
+ * Stop serving a device, as when it was unplugged; at any time, from any
+ * thread and from inside a callback
+ *
+ * The server first stops the device's DMA, when the device is still there,
+ * and has its domain fail what the device held of every client. The base then
+ * marks the device UPCIE_IPC_DEV_FLAG_REMOVED, answers every operation that
+ * names it with ENODEV, but UPCIE_IPC_OP_DETACH and
+ * UPCIE_IPC_OP_CHANNEL_DESTROY, and sends every connected client
+ * UPCIE_IPC_OP_DEVICE_EVENT with UPCIE_IPC_DEVICE_EVENT_REMOVED. The index
+ * stays the removed device's until no client is attached to it; only then may
+ * upcie_server_dev_add() give it to another device. The device is the
+ * caller's to close once this returns.
+ *
+ * @return 0 on success, -ENODEV for an index with no device, or a negative
+ *         errno when taking the base's lock failed
+ */
+static inline int
+upcie_server_dev_remove(struct upcie_server *srv, uint32_t dev_index)
+{
+	int locked, err = 0;
+
+	locked = pthread_mutex_lock(&srv->lock);
+	if (locked && (locked != EDEADLK)) {
+		return -locked;
+	}
+	if (!upcie_server_dev_present(srv, dev_index)) {
+		err = -ENODEV;
+	} else {
+		srv->devs[dev_index].status.flags |= UPCIE_IPC_DEV_FLAG_REMOVED;
+		srv->devs[dev_index].device = NULL;
+		upcie_server_dev_event(srv, dev_index, UPCIE_IPC_DEVICE_EVENT_REMOVED);
+	}
+	if (!locked) {
+		pthread_mutex_unlock(&srv->lock);
+	}
+
+	return err;
+}
 
 /**
  * Put a device in an address space, as the IOMMU or the device itself puts
@@ -2651,6 +2690,31 @@ upcie_server_dev_check(const struct upcie_server *srv, const struct upcie_server
 	return 0;
 }
 
+/**
+ * Clear UPCIE_IPC_DEV_FLAG_FAILED of a device the domain set up again itself,
+ * as after a reset of its own; from a callback, or from any other thread
+ *
+ * @return 0, -ENODEV for a device the server does not have, or a negative
+ *         errno when taking the base's lock failed
+ */
+static inline int
+upcie_server_dev_recovered(struct upcie_server *srv, uint32_t dev_index)
+{
+	int locked = pthread_mutex_lock(&srv->lock), err;
+
+	if (locked && (locked != EDEADLK)) {
+		return -locked;
+	}
+	err = upcie_server_dev_present(srv, dev_index) ? 0 : -ENODEV;
+	if (!err) {
+		srv->devs[dev_index].status.flags &= ~UPCIE_IPC_DEV_FLAG_FAILED;
+	}
+	if (!locked) {
+		pthread_mutex_unlock(&srv->lock);
+	}
+
+	return err;
+}
 
 static inline struct upcie_server_channel *
 upcie_server_channel_find(struct upcie_server_conn *conn, uint32_t id)
