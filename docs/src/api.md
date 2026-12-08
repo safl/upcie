@@ -141,6 +141,11 @@ Doxygen and Breathe. For a narrative overview of what each header is for, see
 ```{doxygenfile} upcie/dmamem_dmabuf.h
 ```
 
+### dmamem_vaddr.h
+
+```{doxygenfile} upcie/dmamem_vaddr.h
+```
+
 ### dmamem_iommu_map_pa.h
 
 ```{doxygenfile} upcie/dmamem_iommu_map_pa.h
