@@ -125,6 +125,7 @@ extern "C" {
  * must be included after <upcie/upcie_mem.h>, <upcie/dmamem.h> and
  * <upcie/experimental/dmabuf_import.h>. */
 #include <upcie/dmamem_dmabuf_registry.h>
+#include <upcie/upcie_device.h>
 
 #ifdef __cplusplus
 }
