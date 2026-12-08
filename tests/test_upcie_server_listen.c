@@ -8,6 +8,9 @@
  * listen() is replaced by one that waits 100 ms first, and a client process
  * connects every millisecond meanwhile. The client must not get ECONNREFUSED,
  * which it gets when the socket's path exists before the socket listens.
+ *
+ * A second server does not take the path of one that listens there, and a
+ * server that ends removes the path only while it names its own socket.
  */
 #define _GNU_SOURCE
 #include <sys/socket.h>
@@ -76,7 +79,8 @@ main(void)
 	char dir[] = "/tmp/upcie-test-listen-XXXXXX";
 	char path[sizeof(((struct sockaddr_un *)0)->sun_path)];
 	char longpath[sizeof(path)];
-	struct upcie_server srv;
+	struct upcie_server srv, other;
+	struct stat st;
 	int status = 0, nfailed = 0, err;
 	pid_t pid;
 
@@ -112,7 +116,29 @@ main(void)
 	printf("%s - only_the_socket_is_left_in_its_directory\n", err ? "not ok" : "ok");
 	nfailed += err;
 
-	upcie_server_term(&srv);
+	err = upcie_server_init(&other);
+	if (!err) {
+		err = (upcie_server_listen(&other, path) != -EADDRINUSE) || client(path);
+	}
+	printf("%s - a_second_server_does_not_take_the_path_of_one_that_listens\n",
+	       err ? "not ok" : "ok");
+	nfailed += err;
+
+	// Once the first server's socket is removed, a second one takes the path,
+	// and the first one's end leaves it there
+	unlink(path);
+	err = upcie_server_listen(&other, path);
+	if (!err) {
+		upcie_server_term(&srv);
+		err = (stat(path, &st) != 0) || client(path);
+		upcie_server_term(&other);
+		err |= !stat(path, &st);
+	} else {
+		upcie_server_term(&srv);
+		upcie_server_term(&other);
+	}
+	printf("%s - a_server_removes_only_its_own_socket\n", err ? "not ok" : "ok");
+	nfailed += err;
 
 	memset(longpath, 'a', sizeof(longpath) - 1);
 	longpath[0] = '/';

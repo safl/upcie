@@ -763,6 +763,8 @@ struct upcie_server {
 
 	int sock;                   ///< The listening socket, -1 when there is none
 	char path[108];             ///< Where it listens
+	dev_t path_dev;             ///< st_dev of the socket at path, to unlink only its own
+	ino_t path_ino;             ///< st_ino of the socket at path
 	uint32_t msg_nbytes_max;    ///< The longest message the server accepts, at most
 				    ///< UPCIE_IPC_MSG_NBYTES_MAX
 	uint32_t fds_max;           ///< The most descriptors per message it accepts, at most
@@ -2135,18 +2137,41 @@ upcie_server_adopt(struct upcie_server *srv, int sock)
 }
 
 /**
+ * Whether a server listens on the unix socket at path
+ */
+static inline int
+upcie_server_listened(const char *path)
+{
+	struct sockaddr_un addr = {.sun_family = AF_UNIX};
+	int sock, err;
+
+	snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
+	sock = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+	if (sock < 0) {
+		return 0;
+	}
+	// A full backlog answers EAGAIN, and a listener is still there
+	err = connect(sock, (struct sockaddr *)&addr, sizeof(addr)) ? errno : 0;
+	close(sock);
+
+	return !err || (err == EAGAIN);
+}
+
+/**
  * Listen for clients on a unix socket at path, replacing a stale one
  *
  * The socket is bound to path with ".new" appended and renamed to path once it
  * listens, so a client never finds path bound but not yet listening. The name
  * with ".new" must fit in sun_path.
  *
- * @return 0 on success, negative errno on error
+ * @return 0 on success, -EADDRINUSE when a server listens at path, negative
+ *         errno on other errors
  */
 static inline int
 upcie_server_listen(struct upcie_server *srv, const char *path)
 {
 	struct sockaddr_un addr = {.sun_family = AF_UNIX};
+	struct stat st;
 	int sock, err;
 
 	if (!path || (srv->sock >= 0)) {
@@ -2160,6 +2185,10 @@ upcie_server_listen(struct upcie_server *srv, const char *path)
 	sock = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
 	if (sock < 0) {
 		return -errno;
+	}
+	if (upcie_server_listened(path)) {
+		close(sock);
+		return -EADDRINUSE;
 	}
 	unlink(addr.sun_path);
 	if (bind(sock, (struct sockaddr *)&addr, sizeof(addr))) {
@@ -2176,6 +2205,10 @@ upcie_server_listen(struct upcie_server *srv, const char *path)
 
 	srv->sock = sock;
 	snprintf(srv->path, sizeof(srv->path), "%s", path);
+	if (!stat(path, &st)) {
+		srv->path_dev = st.st_dev;
+		srv->path_ino = st.st_ino;
+	}
 
 	return 0;
 }
@@ -2242,8 +2275,14 @@ upcie_server_term(struct upcie_server *srv)
 		conn->domain = NULL;
 	}
 	if (srv->sock >= 0) {
+		struct stat st;
+
 		close(srv->sock);
-		unlink(srv->path);
+		// Another server may have taken the path once this one's was removed
+		if (!stat(srv->path, &st) && (st.st_dev == srv->path_dev) &&
+		    (st.st_ino == srv->path_ino)) {
+			unlink(srv->path);
+		}
 		srv->sock = -1;
 	}
 	upcie_server_parked_close(srv, 1);
