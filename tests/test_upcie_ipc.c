@@ -999,6 +999,35 @@ test_malformed_headers_are_refused(void)
 	return 0;
 }
 
+/**
+ * A reply to CHANNEL_CREATE with more slots than proposed is refused, and
+ * the channel is destroyed
+ */
+static int
+test_more_slots_than_proposed_are_refused(void)
+{
+	struct upcie_ipc_channel chan = {0};
+	struct upcie_ipc_conn conn = {0};
+	struct session s;
+	int err;
+
+	if (session_open(&s, &conn, SERVE_CURRENT)) {
+		return -1;
+	}
+	err = upcie_ipc_conn_channel_create(&conn, 0, 8, 8, &chan);
+	if (err != -EPROTO) {
+		printf("# FAILED: a submission ring of 16 slots for 8 proposed; err(%d)\n", err);
+		return -1;
+	}
+	err = upcie_ipc_conn_channel_create(&conn, 0, 0, 8, &chan);
+	if (err) {
+		printf("# FAILED: the server's choice of slots; err(%d)\n", err);
+		return -1;
+	}
+	upcie_ipc_conn_channel_destroy(&conn, &chan);
+
+	return session_end(&s);
+}
 
 /**
  * A reply with more descriptors than agreed is refused, and none of them
@@ -1201,6 +1230,37 @@ test_device_info_and_unknown_device(void)
 	return session_end(&s);
 }
 
+/**
+ * An export answered with other than one descriptor is malformed, and the
+ * descriptors that came are closed
+ */
+static int
+test_an_export_takes_one_descriptor(void)
+{
+	struct upcie_ipc_conn conn = {0};
+	struct session s;
+	int err, fd = 0;
+
+	if (session_open(&s, &conn, SERVE_CURRENT)) {
+		return -1;
+	}
+	for (uint64_t offset = 0; offset < 2; ++offset) {
+		int before = nfds_open();
+
+		err = upcie_ipc_conn_region_export(&conn, 0, VFIO_PCI_BAR0_REGION_INDEX, offset,
+						   4096, &fd);
+		if ((err != -EPROTO) || (fd != -1)) {
+			printf("# FAILED: offset(%" PRIu64 "); err(%d) fd(%d)\n", offset, err, fd);
+			return -1;
+		}
+		if (nfds_open() != before) {
+			printf("# FAILED: offset(%" PRIu64 "); descriptors left open\n", offset);
+			return -1;
+		}
+	}
+
+	return session_end(&s);
+}
 
 /**
  * Region information that does not fit says how much room it needs; asked
@@ -1401,6 +1461,35 @@ test_attach_with_unknown_values_is_refused(void)
 	return session_end(&s);
 }
 
+static int
+test_strings_end_within_their_array(void)
+{
+	char str[8];
+
+	memset(str, 'x', sizeof(str));
+	if (upcie_ipc_str_check(str, sizeof(str)) != -EPROTO) {
+		printf("# FAILED: an array with no NUL passed\n");
+		return -1;
+	}
+	upcie_ipc_str_pad(str, sizeof(str));
+	if ((strnlen(str, sizeof(str)) != sizeof(str) - 1) ||
+	    upcie_ipc_str_check(str, sizeof(str))) {
+		printf("# FAILED: padding a full array\n");
+		return -1;
+	}
+
+	memset(str, 'y', sizeof(str));
+	str[2] = '\0';
+	upcie_ipc_str_pad(str, sizeof(str));
+	for (size_t i = 2; i < sizeof(str); ++i) {
+		if (str[i]) {
+			printf("# FAILED: byte %zu after the string is 0x%x\n", i, str[i]);
+			return -1;
+		}
+	}
+
+	return 0;
+}
 
 /**
  * A status of version 0.1 read by a side whose mapping entry has a field
@@ -1637,6 +1726,7 @@ main(void)
 		{"unterminated_domain_name_is_refused", test_unterminated_domain_name_is_refused},
 		{"attach_with_unknown_values_is_refused",
 		 test_attach_with_unknown_values_is_refused},
+		{"strings_end_within_their_array", test_strings_end_within_their_array},
 		{"cut_messages_are_refused", test_cut_messages_are_refused},
 		{"short_status_entries_read_as_zero", test_short_status_entries_read_as_zero},
 		{"command_before_version_is_refused", test_command_before_version_is_refused},
@@ -1646,9 +1736,12 @@ main(void)
 		 test_more_descriptors_than_agreed_are_refused},
 		{"reply_to_another_command_is_refused", test_reply_to_another_command_is_refused},
 		{"malformed_headers_are_refused", test_malformed_headers_are_refused},
+		{"more_slots_than_proposed_are_refused",
+		 test_more_slots_than_proposed_are_refused},
 		{"notice_arrives_before_the_reply", test_notice_arrives_before_the_reply},
 		{"observer_reads_and_changes_nothing", test_observer_reads_and_changes_nothing},
 		{"device_info_and_unknown_device", test_device_info_and_unknown_device},
+		{"an_export_takes_one_descriptor", test_an_export_takes_one_descriptor},
 		{"region_info_grows_to_argsz", test_region_info_grows_to_argsz},
 		{"dma_map_overlap_and_unmap_by_region", test_dma_map_overlap_and_unmap_by_region},
 		{"status_of_another_version", test_status_of_another_version},
