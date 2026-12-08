@@ -41,6 +41,12 @@ The descriptions below follow the bottom-up layering.
 : Wraps the Linux VFIO ioctls with helpers and structs for managing containers,
   IOMMU groups, and devices, including DMA mapping into the IOMMU.
 
+`upcie_device.h`
+: The handle of a PCIe function opened through a vfio cdev with iommufd, a
+  vfio type1 group, or `uio_pci_generic`, which a device server embeds in its
+  own: BAR mapping, the configuration space, Bus Master Enable, function reset,
+  and the device and region information as vfio-pci gives it.
+
 ## Host memory
 
 `hostmem.h`

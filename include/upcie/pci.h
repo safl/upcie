@@ -164,6 +164,31 @@ pci_addr_to_text(struct pci_addr *addr, char *text)
 	return 0;
 }
 
+/**
+ * The name of the kernel driver bound to the function at bdf, from sysfs
+ *
+ * @return 0 on success, with name empty when no driver is bound; negative errno otherwise
+ */
+static inline int
+pci_func_driver(const char *bdf, char *name, size_t nbytes)
+{
+	char path[256], target[256];
+	const char *base;
+	ssize_t len;
+
+	name[0] = '\0';
+	snprintf(path, sizeof(path), "/sys/bus/pci/devices/%.*s/driver", PCI_BDF_LEN, bdf);
+	len = readlink(path, target, sizeof(target) - 1);
+	if (len < 0) {
+		return (errno == ENOENT) ? 0 : -errno;
+	}
+	target[len] = '\0';
+	base = strrchr(target, '/');
+	snprintf(name, nbytes, "%.31s", base ? base + 1 : target);
+
+	return 0;
+}
+
 static inline int
 pci_func_open(const char *bdf, struct pci_func *func)
 {
