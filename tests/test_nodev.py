@@ -34,6 +34,12 @@ def test_dmamem_memfd_pages(cijoe):
     run_nodev(cijoe, "test_dmamem_memfd_pages")
 
 
+def test_dmamem_dmabuf_unmapped(cijoe):
+    """A dmamem of a dma-buf without an iommufd, which maps the dma-buf in no IOAS"""
+
+    run_nodev(cijoe, "test_dmamem_dmabuf_unmapped", iommu=False)
+
+
 def test_dmamem_memfd_unmapped(cijoe):
     """A memfd dmamem without an iommufd, and a range of it mapped at a reservation"""
 
