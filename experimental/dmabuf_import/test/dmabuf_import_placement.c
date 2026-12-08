@@ -38,12 +38,12 @@
 static int
 placement(int import_fd, int dmabuf_fd, const char *bdf, const char *what)
 {
-	struct dmabuf_import_attach attach;
+	struct dmabuf_import_attach_bdf attach;
 	int verdict;
 
 	memset(&attach, 0, sizeof(attach));
 	attach.fd = dmabuf_fd;
-	if (ioctl(import_fd, DMABUF_IMPORT_ATTACH, &attach)) {
+	if (ioctl(import_fd, DMABUF_IMPORT_ATTACH_BDF, &attach)) {
 		printf("%-16s attach failed, errno %d (%s)\n", what, errno, strerror(errno));
 		return DMABUF_PLACEMENT_ERROR;
 	}
