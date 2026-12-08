@@ -107,6 +107,30 @@ if zig.found()
   )
 endif
 
+# upcie_conform.c at the optimization levels no build type uses, with warnings as
+# errors; gcc's object-size warnings in a header depend on what it inlines
+cc_cmd = meson.get_compiler('c').cmd_array()
+cc_rest = []
+foreach arg : cc_cmd
+  if arg != cc_cmd[0]
+    cc_rest += arg
+  endif
+endforeach
+foreach opt : ['-O1', '-Os', '-Og']
+  test(
+    'test_upcie_conform_' + opt.substring(1),
+    find_program(cc_cmd[0]),
+    args: cc_rest + [
+      opt, '-std=c11', '-Wall', '-Wextra', '-Werror', '-D_FILE_OFFSET_BITS=64',
+      '-include', 'upcie_config.h',
+      '-I', meson.project_build_root(),
+      '-I', meson.project_source_root() / 'include',
+      '-c', '-o', meson.current_build_dir() / 'test_upcie_conform' + opt + '.o',
+      meson.project_source_root() / 'tools' / 'upcie_conform.c',
+    ],
+  )
+endforeach
+
 # upcie_ring.h as OpenCL C, as a GPU kernel includes it
 clang = find_program('clang', required: false)
 if clang.found()
