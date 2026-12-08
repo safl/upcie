@@ -127,6 +127,7 @@ extern "C" {
  * <upcie/upcie_mem.h> and <upcie/dmamem_iommu_map_pa.h>. */
 #include <upcie/dmamem_dmabuf_registry.h>
 #include <upcie/upcie_device.h>
+#include <upcie/upcie_aspace.h>
 
 #ifdef __cplusplus
 }
