@@ -1794,6 +1794,36 @@ upcie_server_dev_remove(struct upcie_server *srv, uint32_t dev_index)
 }
 
 /**
+ * Find the device the server serves at bdf, as an event of upcie_hotplug.h
+ * names it; at any time, from any thread and from inside a callback
+ *
+ * @return The device index, -ENODEV when no device that is not removed is at
+ *         bdf, or a negative errno when taking the base's lock failed
+ */
+static inline int
+upcie_server_dev_find(struct upcie_server *srv, const char *bdf)
+{
+	int locked, index = -ENODEV;
+
+	locked = pthread_mutex_lock(&srv->lock);
+	if (locked && (locked != EDEADLK)) {
+		return -locked;
+	}
+	for (uint32_t i = 0; i < srv->ndevs; ++i) {
+		if (upcie_server_dev_present(srv, i) &&
+		    !strncmp(srv->devs[i].status.bdf, bdf, sizeof(srv->devs[i].status.bdf))) {
+			index = (int)i;
+			break;
+		}
+	}
+	if (!locked) {
+		pthread_mutex_unlock(&srv->lock);
+	}
+
+	return index;
+}
+
+/**
  * Put a device in an address space, as the IOMMU or the device itself puts
  * it; before the first step
  *
