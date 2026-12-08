@@ -1,5 +1,6 @@
 test_sources = files(
   'test_vfioctl.c',
+  'test_vfio_map_region_at.c',
   'test_hostmem_shared.c',
   'test_hostmem_heap.c',
   'test_hostmem_dma.c',
@@ -61,6 +62,7 @@ hwfree_tests = [
   'test_vfio_open',
   'test_dmamem_memfd_unmapped',
   'test_dmamem_udmabuf',
+  'test_vfio_map_region_at',
   'test_pci_bar_resize_args',
 ]
 
