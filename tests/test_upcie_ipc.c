@@ -1175,6 +1175,59 @@ test_region_info_grows_to_argsz(void)
 	return session_end(&s);
 }
 
+/**
+ * DMA_MAP refuses a range that overlaps a mapping, and DMA_UNMAP removes only
+ * the mapping its region handle names
+ */
+static int
+test_dma_map_overlap_and_unmap_by_region(void)
+{
+	struct upcie_ipc_dma_map map = {
+		.flags = UPCIE_IPC_DMA_MAP_FLAG_READ | UPCIE_IPC_DMA_MAP_FLAG_WRITE,
+		.address = 0x200000,
+		.size = 0x200000,
+		.page_size = 4096,
+	};
+	struct upcie_ipc_conn conn = {0};
+	struct session s;
+	int err, memfd;
+
+	if (session_open(&s, &conn, SERVE_CURRENT)) {
+		return -1;
+	}
+	memfd = memfd_create("upcie-test-dma", MFD_CLOEXEC);
+	assert((memfd >= 0) && !ftruncate(memfd, 0x400000));
+
+	err = upcie_ipc_conn_dma_map(&conn, &map, memfd);
+	if (err) {
+		printf("# FAILED: dma map; err(%d)\n", err);
+		return -1;
+	}
+	map.address = 0x300000;
+	err = upcie_ipc_conn_dma_map(&conn, &map, memfd);
+	if (err != -EEXIST) {
+		printf("# FAILED: an overlapping dma map; err(%d)\n", err);
+		return -1;
+	}
+	err = upcie_ipc_conn_dma_unmap(&conn, map.region + 1);
+	if (err != -ENOENT) {
+		printf("# FAILED: unmap of no mapping; err(%d)\n", err);
+		return -1;
+	}
+	err = upcie_ipc_conn_dma_unmap(&conn, map.region);
+	if (err) {
+		printf("# FAILED: unmap; err(%d)\n", err);
+		return -1;
+	}
+	err = upcie_ipc_conn_dma_map(&conn, &map, memfd);
+	if (err) {
+		printf("# FAILED: dma map after the unmap; err(%d)\n", err);
+		return -1;
+	}
+	close(memfd);
+
+	return session_end(&s);
+}
 
 /**
  * A status from a later version, with every entry and the header 8 bytes
@@ -1518,6 +1571,7 @@ main(void)
 		{"observer_reads_and_changes_nothing", test_observer_reads_and_changes_nothing},
 		{"device_info_and_unknown_device", test_device_info_and_unknown_device},
 		{"region_info_grows_to_argsz", test_region_info_grows_to_argsz},
+		{"dma_map_overlap_and_unmap_by_region", test_dma_map_overlap_and_unmap_by_region},
 		{"status_of_another_version", test_status_of_another_version},
 		{"info_cap_chain_is_checked", test_info_cap_chain_is_checked},
 		{"a_client_trusts_root_and_itself", test_a_client_trusts_root_and_itself},
