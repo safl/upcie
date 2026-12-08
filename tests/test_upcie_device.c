@@ -219,6 +219,49 @@ out:
 	return ret;
 }
 
+/**
+ * A function reading all ones is not there; only vfio-pci has the request and
+ * error interrupts
+ */
+static int
+test_presence_and_interrupts(void)
+{
+	struct upcie_device dev;
+	uint16_t vendor_id = 0x144D;
+	int ret = -1, err;
+
+	if (fake_uio(&dev, 0)) {
+		goto out;
+	}
+	if (upcie_device_config_write(&dev, PCI_VENDOR_ID, &vendor_id, sizeof(vendor_id)) ||
+	    (upcie_device_present(&dev) != 1)) {
+		printf("# FAILED: a function with a vendor ID is present\n");
+		goto out;
+	}
+	vendor_id = 0xFFFF;
+	if (upcie_device_config_write(&dev, PCI_VENDOR_ID, &vendor_id, sizeof(vendor_id)) ||
+	    (upcie_device_present(&dev) != 0)) {
+		printf("# FAILED: a function reading all ones is present\n");
+		goto out;
+	}
+	err = upcie_device_irq_eventfd(&dev, VFIO_PCI_REQ_IRQ_INDEX);
+	if ((err != -ENOTSUP) ||
+	    (upcie_device_irq_disable(&dev, VFIO_PCI_REQ_IRQ_INDEX) != -ENOTSUP)) {
+		printf("# FAILED: a uio device has a request interrupt\n");
+		goto out;
+	}
+	dev.backend = 0;
+	if (upcie_device_irq_eventfd(&dev, VFIO_PCI_ERR_IRQ_INDEX) != -ENOTSUP) {
+		printf("# FAILED: a device not open has an error interrupt\n");
+		goto out;
+	}
+	dev.backend = UPCIE_IPC_BACKEND_UIO;
+	ret = 0;
+out:
+	upcie_device_close(&dev);
+	return ret;
+}
+
 int
 main(void)
 {
@@ -230,6 +273,7 @@ main(void)
 		{"an_absent_function_has_no_driver", test_an_absent_function_has_no_driver},
 		{"config_space", test_config_space},
 		{"uio_is_described_as_vfio", test_uio_is_described_as_vfio},
+		{"presence_and_interrupts", test_presence_and_interrupts},
 	};
 	int failed = 0;
 

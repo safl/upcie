@@ -527,4 +527,97 @@ upcie_device_region_export(const struct upcie_device *dev, uint32_t index, uint6
 	return vfio_device_bar_export_dmabuf(dev->device_fd, index, offset, nbytes);
 }
 
+/**
+ * Whether the function still answers configuration reads: a function that was
+ * removed, or whose link is down, reads all ones, so its vendor ID is 0xFFFF
+ *
+ * @return 1 when it answers, 0 when it reads all ones, or a negative errno
+ */
+static inline int
+upcie_device_present(const struct upcie_device *dev)
+{
+	uint16_t vendor_id;
+	int err;
+
+	err = upcie_device_config_read(dev, PCI_VENDOR_ID, &vendor_id, sizeof(vendor_id));
+	if (err) {
+		return err;
+	}
+
+	return vendor_id != 0xFFFF;
+}
+
+/**
+ * Have the kernel signal an eventfd for one of vfio-pci's interrupts that are
+ * not the function's own: VFIO_PCI_REQ_IRQ_INDEX, when the kernel wants the
+ * device back, as for an unbind or a surprise removal, which waits until the
+ * device is closed; or VFIO_PCI_ERR_IRQ_INDEX, when an error was reported for
+ * the function, as AER and DPC report one
+ *
+ * @return The eventfd, which the caller closes, -ENOTSUP for a device not open
+ *         through vfio-pci or a function without the interrupt, or a negative
+ *         errno
+ */
+static inline int
+upcie_device_irq_eventfd(const struct upcie_device *dev, uint32_t index)
+{
+	struct vfio_irq_info irq = {.argsz = sizeof(irq), .index = index};
+	char buf[sizeof(struct vfio_irq_set) + sizeof(int)];
+	struct vfio_irq_set *set = (void *)buf;
+	int efd;
+
+	if ((dev->backend != UPCIE_IPC_BACKEND_VFIO_CDEV) &&
+	    (dev->backend != UPCIE_IPC_BACKEND_VFIO_TYPE1)) {
+		return -ENOTSUP;
+	}
+	if (ioctl(dev->device_fd, VFIO_DEVICE_GET_IRQ_INFO, &irq)) {
+		return (errno == EINVAL) ? -ENOTSUP : -errno;
+	}
+	if (!irq.count) {
+		return -ENOTSUP;
+	}
+	efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+	if (efd < 0) {
+		return -errno;
+	}
+	*set = (struct vfio_irq_set){
+		.argsz = sizeof(buf),
+		.flags = VFIO_IRQ_SET_DATA_EVENTFD | VFIO_IRQ_SET_ACTION_TRIGGER,
+		.index = index,
+		.start = 0,
+		.count = 1,
+	};
+	memcpy(set->data, &efd, sizeof(efd));
+	if (ioctl(dev->device_fd, VFIO_DEVICE_SET_IRQS, set)) {
+		int err = -errno;
+
+		close(efd);
+		return err;
+	}
+
+	return efd;
+}
+
+/**
+ * Stop the kernel signalling the eventfd of upcie_device_irq_eventfd()
+ *
+ * @return 0 on success, or a negative errno
+ */
+static inline int
+upcie_device_irq_disable(const struct upcie_device *dev, uint32_t index)
+{
+	struct vfio_irq_set set = {
+		.argsz = sizeof(set),
+		.flags = VFIO_IRQ_SET_DATA_NONE | VFIO_IRQ_SET_ACTION_TRIGGER,
+		.index = index,
+	};
+
+	if ((dev->backend != UPCIE_IPC_BACKEND_VFIO_CDEV) &&
+	    (dev->backend != UPCIE_IPC_BACKEND_VFIO_TYPE1)) {
+		return -ENOTSUP;
+	}
+
+	return ioctl(dev->device_fd, VFIO_DEVICE_SET_IRQS, &set) ? -errno : 0;
+}
+
 #endif /* __UPCIE_DEVICE_H */

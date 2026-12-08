@@ -24,6 +24,9 @@ struct hotplug {
 	uint32_t detaches;
 	uint32_t releases;
 	int detach_busy; ///< The domain answers detach with -EBUSY while set
+	uint32_t requests;
+	uint32_t errors;
+	struct upcie_device *requested;
 };
 
 static struct hotplug g_hp;
@@ -81,6 +84,21 @@ static int
 hp_channel_close(void *UPCIE_UNUSED(arg), struct upcie_server_channel *UPCIE_UNUSED(ch))
 {
 	return 0;
+}
+
+static void
+hp_dev_request(void *arg, uint32_t UPCIE_UNUSED(dev_index), struct upcie_device *device)
+{
+	struct hotplug *hp = arg;
+
+	hp->requests += 1;
+	hp->requested = device;
+}
+
+static void
+hp_dev_error(void *arg, uint32_t UPCIE_UNUSED(dev_index))
+{
+	((struct hotplug *)arg)->errors += 1;
 }
 
 /**
@@ -171,6 +189,172 @@ hp_event_is(const struct hotplug *hp, uint32_t i, uint32_t event, uint32_t dev_i
 	}
 
 	return 1;
+}
+
+/**
+ * Stand in for the eventfd vfio-pci signals for one of a device's interrupts,
+ * which a uio device has not, and signal it
+ */
+static int
+hp_irq(int *slot)
+{
+	uint64_t one = 1;
+	int efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+
+	if ((efd < 0) || (write(efd, &one, sizeof(one)) != sizeof(one))) {
+		printf("# FAILED: eventfd\n");
+		return -1;
+	}
+	*slot = efd;
+
+	return efd;
+}
+
+static int
+hp_polled(struct upcie_server *srv, int fd)
+{
+	struct pollfd fds[16];
+	int n = upcie_server_pollfds(srv, fds, 16);
+
+	for (int i = 0; i < n; ++i) {
+		if ((fds[i].fd == fd) && (fds[i].events & POLLIN)) {
+			return 1;
+		}
+	}
+	printf("# FAILED: fd(%d) is not polled\n", fd);
+
+	return 0;
+}
+
+/**
+ * A domain with dev_request is given the request, and the device stays until
+ * the domain removes it
+ */
+static int
+test_a_request_goes_to_the_domain(void)
+{
+	struct hotplug *hp = &g_hp;
+	struct upcie_ipc_conn conn;
+	int ret = -1, efd;
+
+	if (hp_open(hp, &conn)) {
+		return -1;
+	}
+	hp->srv.domain.dev_request = hp_dev_request;
+	if (upcie_server_dev_add(&hp->srv, &hp->devs[0]) != 0) {
+		goto out;
+	}
+	efd = hp_irq(&hp->srv.devs[0].req_fd);
+	if ((efd < 0) || upcie_server_step(&hp->srv, efd, POLLIN)) {
+		goto out;
+	}
+	if ((hp->requests != 1) || (hp->requested != &hp->devs[0]) ||
+	    (hp->srv.devs[0].status.flags & UPCIE_IPC_DEV_FLAG_REMOVED) ||
+	    (hp->devs[0].backend != UPCIE_IPC_BACKEND_UIO)) {
+		printf("# FAILED: requests(%u) flags(0x%x)\n", hp->requests,
+		       hp->srv.devs[0].status.flags);
+		goto out;
+	}
+	if (upcie_server_dev_remove(&hp->srv, 0) || (hp->srv.devs[0].req_fd != -1)) {
+		printf("# FAILED: the domain's removal kept the request's eventfd\n");
+		goto out;
+	}
+	ret = 0;
+out:
+	hp_close(hp, &conn);
+	return ret;
+}
+
+/**
+ * An error reported for a device fails it once, and the domain hears of each;
+ * a device the domain found broken itself fails the same way
+ */
+static int
+test_an_error_fails_the_device(void)
+{
+	struct hotplug *hp = &g_hp;
+	struct upcie_ipc_conn conn;
+	uint64_t one = 1;
+	int ret = -1, efd;
+
+	if (hp_open(hp, &conn)) {
+		return -1;
+	}
+	hp->srv.domain.dev_error = hp_dev_error;
+	if ((upcie_server_dev_add(&hp->srv, &hp->devs[0]) != 0) || hp_attach_dev(&conn, 0)) {
+		goto out;
+	}
+	efd = hp_irq(&hp->srv.devs[0].err_fd);
+	if ((efd < 0) || !hp_polled(&hp->srv, efd) || upcie_server_step(&hp->srv, efd, POLLIN) ||
+	    (write(efd, &one, sizeof(one)) != sizeof(one)) ||
+	    upcie_server_step(&hp->srv, efd, POLLIN)) {
+		printf("# FAILED: upcie_server_step() of the errors\n");
+		goto out;
+	}
+	if (!(hp->srv.devs[0].status.flags & UPCIE_IPC_DEV_FLAG_FAILED) || (hp->errors != 2)) {
+		printf("# FAILED: flags(0x%x) errors(%u)\n", hp->srv.devs[0].status.flags,
+		       hp->errors);
+		goto out;
+	}
+	if (hp_sync(&conn) ||
+	    !hp_event_is(hp, 1, UPCIE_IPC_DEVICE_EVENT_FAILED, 0, "0000:00:00.0") ||
+	    (hp->nevents != 2)) {
+		goto out;
+	}
+	if (upcie_server_dev_recovered(&hp->srv, 0) || upcie_server_dev_fail(&hp->srv, 0) ||
+	    (upcie_server_dev_fail(&hp->srv, 9) != -ENODEV) || hp_sync(&conn) ||
+	    !hp_event_is(hp, 2, UPCIE_IPC_DEVICE_EVENT_FAILED, 0, "0000:00:00.0")) {
+		printf("# FAILED: upcie_server_dev_fail() after recovery\n");
+		goto out;
+	}
+	ret = 0;
+out:
+	hp_close(hp, &conn);
+	return ret;
+}
+
+/**
+ * A device the domain filled by hand has no interrupts the base polls, whatever
+ * its descriptors hold
+ */
+static int
+test_a_device_filled_by_hand_has_no_interrupts(void)
+{
+	struct hotplug *hp = &g_hp;
+	struct upcie_ipc_conn conn;
+	struct pollfd fds[16];
+	int ret = -1, efd, n;
+
+	if (hp_open(hp, &conn)) {
+		return -1;
+	}
+	hp->srv.ndevs = 1;
+	efd = hp_irq(&hp->srv.devs[0].req_fd);
+	hp->srv.devs[0].err_fd = efd;
+	if (efd < 0) {
+		goto out;
+	}
+	n = upcie_server_pollfds(&hp->srv, fds, 16);
+	for (int i = 0; i < n; ++i) {
+		if (fds[i].fd == efd) {
+			printf("# FAILED: a descriptor of a device filled by hand is polled\n");
+			goto out;
+		}
+	}
+	if ((upcie_server_step(&hp->srv, efd, POLLIN) != -ENOENT) ||
+	    hp->srv.devs[0].status.flags) {
+		printf("# FAILED: a step of it; flags(0x%x)\n", hp->srv.devs[0].status.flags);
+		goto out;
+	}
+	ret = 0;
+out:
+	if (efd >= 0) {
+		close(efd);
+	}
+	hp->srv.devs[0].req_fd = hp->srv.devs[0].err_fd = -1;
+	hp->srv.ndevs = 0;
+	hp_close(hp, &conn);
+	return ret;
 }
 
 /**
@@ -484,6 +668,10 @@ main(void)
 		 test_disconnect_local_releases_the_client},
 		{"a_client_in_the_servers_process_maps_the_heap",
 		 test_a_client_in_the_servers_process_maps_the_heap},
+		{"a_request_goes_to_the_domain", test_a_request_goes_to_the_domain},
+		{"an_error_fails_the_device", test_an_error_fails_the_device},
+		{"a_device_filled_by_hand_has_no_interrupts",
+		 test_a_device_filled_by_hand_has_no_interrupts},
 	};
 	int nfailed = 0;
 
