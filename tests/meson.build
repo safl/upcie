@@ -17,6 +17,7 @@ test_sources = files(
   'test_dmamem_udmabuf.c',
   'test_dmamem_vaddr.c',
   'test_dmamem_nvme_identify.c',
+  'test_dmamem_dmabuf_registry_nvme.c',
   'test_dmamem_dmabuf_registry.c',
   'test_dmamem_vfio_bar.c',
   'test_dmamem_nvme_vram.c',
