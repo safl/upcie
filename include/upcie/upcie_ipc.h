@@ -147,7 +147,57 @@ upcie_ipc_str_check(const char *str, size_t nbytes)
 	return memchr(str, '\0', nbytes) ? 0 : -EPROTO;
 }
 
+/**
+ * Make a string field fit for sending: cut it to nbytes - 1 bytes and fill
+ * the rest of the array with NUL
+ */
+static inline void
+upcie_ipc_str_pad(char *str, size_t nbytes)
+{
+	size_t len = strnlen(str, nbytes - 1);
 
+	memset(str + len, 0, nbytes - len);
+}
+
+/**
+ * Lay out a status of the given counts, with zeroed entries
+ *
+ * @param status Where the status goes, after the reply's header
+ * @param nbytes Bytes available at status, for the entries and the domain's blob
+ * @param ndevs Device entries
+ * @param naspaces Address-space entries
+ * @param nmaps Mapping entries
+ * @param nclients Client entries
+ *
+ * @return 0 on success, -EMSGSIZE when the entries do not fit
+ */
+static inline int
+upcie_ipc_status_init(struct upcie_ipc_status *status, size_t nbytes, uint16_t ndevs,
+		      uint16_t naspaces, uint16_t nmaps, uint16_t nclients)
+{
+	size_t need = sizeof(*status) + ndevs * sizeof(struct upcie_ipc_status_dev) +
+		      naspaces * sizeof(struct upcie_ipc_status_aspace) +
+		      nmaps * sizeof(struct upcie_ipc_status_map) +
+		      nclients * sizeof(struct upcie_ipc_status_client);
+
+	if (need > nbytes) {
+		return -EMSGSIZE;
+	}
+
+	memset(status, 0, need);
+	status->nbytes = need;
+	status->hdr_nbytes = sizeof(*status);
+	status->dev_nbytes = sizeof(struct upcie_ipc_status_dev);
+	status->aspace_nbytes = sizeof(struct upcie_ipc_status_aspace);
+	status->map_nbytes = sizeof(struct upcie_ipc_status_map);
+	status->client_nbytes = sizeof(struct upcie_ipc_status_client);
+	status->ndevs = ndevs;
+	status->naspaces = naspaces;
+	status->nmaps = nmaps;
+	status->nclients = nclients;
+
+	return 0;
+}
 
 /**
  * Check that a received status is complete and readable by this side
@@ -1050,6 +1100,17 @@ upcie_ipc_conn_alive(struct upcie_ipc_conn *conn)
 	}
 }
 
+/**
+ * Close the connection; the server releases what the client held
+ */
+static inline void
+upcie_ipc_conn_close(struct upcie_ipc_conn *conn)
+{
+	if (conn && (conn->sock >= 0)) {
+		close(conn->sock);
+		conn->sock = -1;
+	}
+}
 
 /**
  * Get a device's information and capabilities, as VFIO_DEVICE_GET_INFO

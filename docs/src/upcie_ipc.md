@@ -33,6 +33,8 @@ the server holds physical devices and the IOMMU, and serves several clients.
 The structures, enumerations and constants in this document are included
 from `include/upcie/upcie_ipc_msg.h` in the uPCIe repository, which asserts
 the size of every structure and the offset of every field.
+`include/upcie/upcie_ipc.h` implements the client, and
+`include/upcie/upcie_server.h` the server.
 
 ## 2. Conventions and terminology
 

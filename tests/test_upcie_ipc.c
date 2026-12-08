@@ -75,6 +75,67 @@ nfds_open(void)
 	return count;
 }
 
+static int
+serve_status(uint8_t *buf, size_t buf_nbytes, const struct upcie_ipc_map_report *maps, int nmaps)
+{
+	struct upcie_ipc_status *status = (void *)(buf + sizeof(struct upcie_ipc_hdr));
+	struct upcie_ipc_status_dev *dev;
+	struct upcie_ipc_status_aspace *aspace;
+	struct upcie_ipc_status_map *heap;
+	struct upcie_ipc_status_client *client;
+	size_t avail = buf_nbytes - sizeof(struct upcie_ipc_hdr);
+	int err;
+
+	err = upcie_ipc_status_init(status, avail, 1, 1, 1 + nmaps, 1);
+	if (err) {
+		return err;
+	}
+	status->pid = getpid();
+
+	dev = upcie_ipc_status_entry(status, UPCIE_IPC_STATUS_PART_DEV, 0);
+	aspace = upcie_ipc_status_entry(status, UPCIE_IPC_STATUS_PART_ASPACE, 0);
+	heap = upcie_ipc_status_entry(status, UPCIE_IPC_STATUS_PART_MAP, 0);
+	client = upcie_ipc_status_entry(status, UPCIE_IPC_STATUS_PART_CLIENT, 0);
+	if (!dev || !aspace || !heap || !client) {
+		return -EPROTO;
+	}
+
+	snprintf(dev->bdf, sizeof(dev->bdf), "0000:00:00.0");
+	dev->vendor_id = 0x1234;
+	dev->device_id = 0x11e8;
+	dev->backend = UPCIE_IPC_BACKEND_VFIO_CDEV;
+	dev->iommu_group = -1;
+	dev->bars[0].nbytes = 1024 * 1024;
+	dev->bars[0].mapped = 1;
+
+	aspace->kind = UPCIE_IPC_ASPACE_KIND_IOMMUFD;
+	aspace->iova_policy = UPCIE_IPC_IOVA_POLICY_VA;
+	aspace->ndevs = 1;
+	aspace->heap_nbytes = 2 * 1024 * 1024;
+
+	heap->kind = UPCIE_IPC_MAP_KIND_HEAP;
+
+	client->id = 1;
+	for (int i = 0; i < nmaps; ++i) {
+		struct upcie_ipc_status_map *map =
+			upcie_ipc_status_entry(status, UPCIE_IPC_STATUS_PART_MAP, 1 + i);
+
+		map->iova = maps[i].iova;
+		map->nbytes = maps[i].nbytes;
+		map->kind = maps[i].kind;
+		map->client = client->id;
+		client->nmaps[maps[i].kind] += 1;
+		client->map_nbytes[maps[i].kind] += maps[i].nbytes;
+	}
+
+	if (status->nbytes + sizeof(SERVER_BLOB) > avail) {
+		return -EMSGSIZE;
+	}
+	memcpy((uint8_t *)status + status->nbytes, SERVER_BLOB, sizeof(SERVER_BLOB));
+	status->domain_nbytes = sizeof(SERVER_BLOB);
+
+	return sizeof(struct upcie_ipc_hdr) + status->nbytes + status->domain_nbytes;
+}
 
 static int
 serve_map_report(struct upcie_ipc_map_report *maps, int *nmaps,
@@ -394,6 +455,13 @@ serve(int sock, enum serve_mode mode)
 				err = serve_map_report(maps, &nmaps, (void *)buf);
 				serve_reply(msg, &req, sizeof(struct upcie_ipc_map_report), err);
 				break;
+
+			case UPCIE_IPC_OP_STATUS: {
+				int n = serve_status(buf, agreed, maps, nmaps);
+
+				serve_reply(msg, &req, (uint32_t)n, (n < 0) ? n : 0);
+				break;
+			}
 
 			case UPCIE_IPC_OP_DOMAIN: {
 				uint8_t first =
@@ -941,6 +1009,41 @@ test_notice_arrives_before_the_reply(void)
 	return session_end(&s);
 }
 
+static int
+test_observer_reads_and_changes_nothing(void)
+{
+	static uint8_t buf[UPCIE_IPC_MSG_NBYTES_MAX];
+	struct upcie_ipc_heap_alloc alloc = {
+		.hdr = {.op = UPCIE_IPC_OP_HEAP_ALLOC, .nbytes = sizeof(alloc)},
+		.nbytes = 4096,
+	};
+	struct upcie_ipc_status *status = NULL;
+	struct upcie_ipc_conn conn = {0};
+	size_t status_nbytes = 0;
+	struct session s;
+	int err;
+
+	if (session_open(&s, &conn, SERVE_OBSERVER)) {
+		return -1;
+	}
+	if (!(conn.flags & UPCIE_IPC_VERSION_FLAG_OBSERVER)) {
+		printf("# FAILED: version did not say observer; flags(0x%x)\n", conn.flags);
+		return -1;
+	}
+
+	err = upcie_ipc_conn_request(&conn, &alloc.hdr, sizeof(alloc), NULL, 0, NULL, NULL);
+	if (err != -EPERM) {
+		printf("# FAILED: an observer allocated; err(%d)\n", err);
+		return -1;
+	}
+	err = upcie_ipc_conn_status(&conn, buf, sizeof(buf), &status, &status_nbytes);
+	if (err) {
+		printf("# FAILED: an observer read no status; err(%d)\n", err);
+		return -1;
+	}
+
+	return session_end(&s);
+}
 
 
 
@@ -1017,6 +1120,51 @@ test_unterminated_domain_name_is_refused(void)
 
 
 
+/**
+ * A status of version 0.1 read by a side whose mapping entry has a field
+ * appended: the field reads as zero, and the next entry is not read into it
+ */
+static int
+test_short_status_entries_read_as_zero(void)
+{
+	struct map_later {
+		struct upcie_ipc_status_map map;
+		uint64_t appended;
+	} out;
+	static uint8_t buf[4096];
+	struct upcie_ipc_status *status = (void *)buf;
+	struct upcie_ipc_status_map *map;
+
+	memset(buf, 0, sizeof(buf));
+	if (upcie_ipc_status_init(status, sizeof(buf), 0, 1, 2, 0)) {
+		return -1;
+	}
+	map = upcie_ipc_status_entry(status, UPCIE_IPC_STATUS_PART_MAP, 0);
+	map->iova = 0xa000;
+	map = upcie_ipc_status_entry(status, UPCIE_IPC_STATUS_PART_MAP, 1);
+	map->iova = 0xb000;
+
+	memset(&out, 0xff, sizeof(out));
+	if (upcie_ipc_status_check(status, status->nbytes) ||
+	    upcie_ipc_status_entry_copy(status, UPCIE_IPC_STATUS_PART_MAP, 0, &out, sizeof(out)) ||
+	    (out.map.iova != 0xa000) || out.appended) {
+		printf("# FAILED: iova(0x%" PRIx64 ") appended(0x%" PRIx64 ")\n", out.map.iova,
+		       out.appended);
+		return -1;
+	}
+	if (upcie_ipc_status_entry_copy(status, UPCIE_IPC_STATUS_PART_MAP, 2, &out, sizeof(out)) !=
+	    -ENOENT) {
+		printf("# FAILED: an entry past the last\n");
+		return -1;
+	}
+	status->map_nbytes = UPCIE_IPC_STATUS_MAP_NBYTES_MIN - 8;
+	if (!upcie_ipc_status_check(status, status->nbytes)) {
+		printf("# FAILED: an entry shorter than in 0.1 was accepted\n");
+		return -1;
+	}
+
+	return 0;
+}
 
 /**
  * Send a message of nbytes whose header says hdr_nfds, with nfds copies of fd
@@ -1205,6 +1353,7 @@ main(void)
 		{"an_observer_must_be_made_one", test_an_observer_must_be_made_one},
 		{"unterminated_domain_name_is_refused", test_unterminated_domain_name_is_refused},
 		{"cut_messages_are_refused", test_cut_messages_are_refused},
+		{"short_status_entries_read_as_zero", test_short_status_entries_read_as_zero},
 		{"command_before_version_is_refused", test_command_before_version_is_refused},
 		{"domain_echoes_long_messages_and_fds", test_domain_echoes_long_messages_and_fds},
 		{"more_descriptors_than_agreed_are_refused",
@@ -1212,6 +1361,7 @@ main(void)
 		{"reply_to_another_command_is_refused", test_reply_to_another_command_is_refused},
 		{"malformed_headers_are_refused", test_malformed_headers_are_refused},
 		{"notice_arrives_before_the_reply", test_notice_arrives_before_the_reply},
+		{"observer_reads_and_changes_nothing", test_observer_reads_and_changes_nothing},
 		{"status_of_another_version", test_status_of_another_version},
 		{"info_cap_chain_is_checked", test_info_cap_chain_is_checked},
 		{"a_client_trusts_root_and_itself", test_a_client_trusts_root_and_itself},
