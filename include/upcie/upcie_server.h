@@ -3190,7 +3190,10 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 		if (conn->mediated || unsupported) {
 			return -EOPNOTSUPP;
 		}
-		if (!rep->nbytes || (rep->nbytes > UINT64_MAX - rep->iova) ||
+		// A report by physical addresses is listed at its first address, and
+		// its iova is not read
+		if (!rep->nbytes ||
+		    ((!rep->npages || rep->removed) && (rep->nbytes > UINT64_MAX - rep->iova)) ||
 		    (rep->flags & ~access) ||
 		    ((rep->kind != UPCIE_IPC_MAP_KIND_HOST) &&
 		     (rep->kind != UPCIE_IPC_MAP_KIND_DMABUF))) {
@@ -3247,6 +3250,9 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 				if (!pages[i] || (pages[i] & (page_nbytes - 1))) {
 					return -EINVAL;
 				}
+			}
+			if (rep->nbytes > UINT64_MAX - pages[0]) {
+				return -EINVAL;
 			}
 			while ((1ULL << page_shift) < page_nbytes) {
 				page_shift += 1;

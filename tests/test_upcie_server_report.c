@@ -268,6 +268,7 @@ test_reports_are_checked(void)
 	const uint64_t good[2] = {0x200000, 0x300000};
 	const uint64_t unaligned[2] = {0x200000, 0x300800};
 	const uint64_t zero[2] = {0x200000, 0};
+	const uint64_t wraps[2] = {UINT64_MAX & ~0xfffULL, 0x200000};
 	struct report_test *rt = &g_rt;
 	struct upcie_ipc_map_report rep;
 	struct upcie_ipc_conn conn;
@@ -280,6 +281,8 @@ test_reports_are_checked(void)
 	} bad[] = {
 		{"an unaligned address", 8192, 4096, unaligned, 2, UPCIE_IPC_MAP_KIND_HOST},
 		{"a zero address", 8192, 4096, zero, 2, UPCIE_IPC_MAP_KIND_HOST},
+		{"a range past the end of addresses", 8192, 4096, wraps, 2,
+		 UPCIE_IPC_MAP_KIND_HOST},
 		{"too few addresses", 8193, 4096, good, 2, UPCIE_IPC_MAP_KIND_HOST},
 		{"too many addresses", 4096, 4096, good, 2, UPCIE_IPC_MAP_KIND_HOST},
 		{"a page that is no power of two", 2 * 6144, 6144, good, 2,
@@ -312,6 +315,26 @@ test_reports_are_checked(void)
 	err = upcie_ipc_conn_request(&conn, &pr.rep.hdr, sizeof(pr), NULL, 0, NULL, NULL);
 	if (err != -EINVAL) {
 		printf("# FAILED: a command short of its addresses; err(%d)\n", err);
+		goto out;
+	}
+	// The report's iova is not read, and its removal names the first address
+	memset(&pr, 0, sizeof(pr));
+	pr.rep.iova = UINT64_MAX;
+	pr.rep.nbytes = 8192;
+	pr.rep.kind = UPCIE_IPC_MAP_KIND_HOST;
+	pr.rep.npages = 2;
+	pr.rep.page_nbytes = 4096;
+	memcpy(pr.pages, good, sizeof(good));
+	err = upcie_ipc_conn_map_report(&conn, &pr.rep);
+	if (err) {
+		printf("# FAILED: a report by physical addresses with an iova; err(%d)\n", err);
+		goto out;
+	}
+	rep = (struct upcie_ipc_map_report){
+		.iova = good[0], .nbytes = 8192, .kind = UPCIE_IPC_MAP_KIND_HOST, .removed = 1};
+	err = upcie_ipc_conn_map_report(&conn, &rep);
+	if (err) {
+		printf("# FAILED: the removal of a report by physical addresses; err(%d)\n", err);
 		goto out;
 	}
 	rep = (struct upcie_ipc_map_report){
