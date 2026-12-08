@@ -1547,16 +1547,431 @@ upcie_ipc_conn_map_report(struct upcie_ipc_conn *conn, struct upcie_ipc_map_repo
 	return upcie_ipc_conn_request(conn, &report->hdr, (size_t)nbytes, NULL, 0, NULL, NULL);
 }
 
+/**
+ * A client's channel: the reply that created it, its rings mapped, and its
+ * wake socket
+ *
+ * It does not use the connection after its creation, so one thread may use
+ * the channel while another sends commands on the connection.
+ */
+struct upcie_ipc_channel {
+	struct upcie_ipc_channel_info info; ///< The reply to UPCIE_IPC_OP_CHANNEL_CREATE
+	int fd;                        ///< The channel's memfd, -1 when closed
+	int wake_fd;                   ///< The client's end of the wake socket, -1 when closed
+	void *mem;                     ///< The channel's memory, mem_nbytes of it mapped
+	uint64_t mem_nbytes;           ///< upcie_ipc_channel_nbytes() of info
+	struct upcie_ring *sq;         ///< The submission ring, the client its producer
+	struct upcie_ring *cq;         ///< The completion ring, the server its producer
+	uint8_t *sq_slots;
+	uint8_t *cq_slots;
+	uint64_t sq_tail; ///< Slots placed
+	uint64_t cq_head; ///< Completions taken
+};
 
+static inline int
+upcie_ipc_channel_geometry_ok(const struct upcie_ipc_channel_info *info, uint64_t fd_nbytes)
+{
+	uint32_t vals[] = {info->sq_nslots, info->cq_nslots, info->sq_slot_nbytes,
+			   info->cq_slot_nbytes};
 
+	if (!info->sq_entry_slots_max || (info->sq_entry_slots_max > info->sq_nslots)) {
+		return 0;
+	}
 
+	for (size_t i = 0; i < sizeof(vals) / sizeof(*vals); ++i) {
+		if (!vals[i] || (vals[i] & (vals[i] - 1))) {
+			return 0;
+		}
+	}
 
+	// Each product is below 2^63, so the sum cannot wrap
+	return (info->sq_slot_nbytes >= UPCIE_IPC_CHANNEL_SLOT_NBYTES_MIN) &&
+	       (info->cq_slot_nbytes >= UPCIE_IPC_CHANNEL_SLOT_NBYTES_MIN) &&
+	       (upcie_ipc_channel_nbytes(info) <= fd_nbytes);
+}
 
+/**
+ * Destroy a channel and leave its rings mapped
+ *
+ * When the server answers, the completion ring holds the completion of every
+ * request the server took, with error ECANCELED for a request the server
+ * aborted. upcie_ipc_channel_reap() takes them, until upcie_ipc_channel_unmap().
+ *
+ * @return 0 on success, negative errno as upcie_ipc_conn_request()
+ */
+static inline int
+upcie_ipc_conn_channel_destroy_mapped(struct upcie_ipc_conn *conn, struct upcie_ipc_channel *chan)
+{
+	struct upcie_ipc_channel_info cmd = {
+		.hdr = {.op = UPCIE_IPC_OP_CHANNEL_DESTROY,
+			.nbytes = sizeof(cmd),
+			.dev_index = chan->info.hdr.dev_index},
+		.channel_id = chan->info.channel_id,
+	};
 
+	return upcie_ipc_conn_request(conn, &cmd.hdr, sizeof(cmd), NULL, 0, NULL, NULL);
+}
 
+/**
+ * Create a channel for a device the client is attached to, with the domain's
+ * payloads, and map its rings
+ *
+ * @param conn The connection
+ * @param dev_index The device
+ * @param sq_nslots Slots wanted in the submission ring, a power of two, or
+ *                    0 for the server's choice
+ * @param cq_nslots Likewise for the completion ring
+ * @param payload The domain's payload of the command, or NULL
+ * @param payload_nbytes Its length
+ * @param reply Set to the domain's payload of the reply, or NULL to drop it
+ * @param reply_nbytes The room at reply; set to the payload's length
+ * @param chan Filled from the reply
+ *
+ * @return 0 on success, -EMSGSIZE when the payload exceeds the agreed message
+ *         length or the reply's exceeds the room, -EPROTO when the reply
+ *         describes rings that do not fit the memory passed, negative errno
+ *         as upcie_ipc_conn_request(); on error no channel is left
+ */
+static inline int
+upcie_ipc_conn_channel_create_with(struct upcie_ipc_conn *conn, uint32_t dev_index,
+				   uint32_t sq_nslots, uint32_t cq_nslots, const void *payload,
+				   uint32_t payload_nbytes, void *reply, uint32_t *reply_nbytes,
+				   struct upcie_ipc_channel *chan)
+{
+	struct upcie_ipc_channel_info *info = &chan->info;
+	struct upcie_ipc_channel_info *msg;
+	int fds[UPCIE_IPC_FDS_MAX];
+	uint32_t nfds = 0, got;
+	socklen_t type_nbytes = sizeof(int);
+	struct stat st;
+	int err, type = 0;
 
+	memset(chan, 0, sizeof(*chan));
+	chan->fd = -1;
+	chan->wake_fd = -1;
+	if (payload_nbytes > conn->msg_nbytes_max - sizeof(*msg)) {
+		return -EMSGSIZE;
+	}
+	msg = calloc(1, conn->msg_nbytes_max);
+	if (!msg) {
+		return -ENOMEM;
+	}
+	msg->hdr.op = UPCIE_IPC_OP_CHANNEL_CREATE;
+	msg->hdr.nbytes = (uint32_t)sizeof(*msg) + payload_nbytes;
+	msg->hdr.dev_index = dev_index;
+	msg->sq_nslots = sq_nslots;
+	msg->cq_nslots = cq_nslots;
+	if (payload_nbytes) {
+		memcpy(msg + 1, payload, payload_nbytes);
+	}
 
+	err = upcie_ipc_conn_request(conn, &msg->hdr, conn->msg_nbytes_max, NULL, 0, fds, &nfds);
+	if (err) {
+		free(msg);
+		return err;
+	}
+	*info = *msg;
+	got = (msg->hdr.nbytes > sizeof(*msg)) ? msg->hdr.nbytes - (uint32_t)sizeof(*msg) : 0;
+	if (reply && reply_nbytes) {
+		err = (got > *reply_nbytes) ? -EMSGSIZE : 0;
+		if (!err) {
+			memcpy(reply, msg + 1, got);
+			*reply_nbytes = got;
+		}
+	}
+	free(msg);
+	if (err || (info->hdr.nbytes < sizeof(*info)) || (nfds != 2) || fstat(fds[0], &st) ||
+	    !upcie_ipc_channel_geometry_ok(info, (uint64_t)st.st_size) ||
+	    (sq_nslots && (info->sq_nslots > sq_nslots)) ||
+	    (cq_nslots && (info->cq_nslots > cq_nslots)) ||
+	    getsockopt(fds[1], SOL_SOCKET, SO_TYPE, &type, &type_nbytes) ||
+	    (type != SOCK_SEQPACKET)) {
+		// Destroyed before the wake socket closes, which would end the connection
+		upcie_ipc_conn_channel_destroy_mapped(conn, chan);
+		upcie_ipc_fds_close(fds, &nfds);
+		return err ? err : -EPROTO;
+	}
+	chan->mem_nbytes = upcie_ipc_channel_nbytes(info);
+	chan->mem = mmap(NULL, chan->mem_nbytes, PROT_READ | PROT_WRITE, MAP_SHARED, fds[0], 0);
+	if (chan->mem == MAP_FAILED) {
+		err = -errno;
+		chan->mem = NULL;
+		upcie_ipc_conn_channel_destroy_mapped(conn, chan);
+		upcie_ipc_fds_close(fds, &nfds);
+		return err;
+	}
+	chan->fd = fds[0];
+	chan->wake_fd = fds[1];
+	chan->sq = chan->mem;
+	chan->cq = (void *)((uint8_t *)chan->mem + upcie_ipc_channel_cq_offset(info));
+	chan->sq_slots = (uint8_t *)chan->sq + sizeof(struct upcie_ring);
+	chan->cq_slots = (uint8_t *)chan->cq + sizeof(struct upcie_ring);
 
+	return 0;
+}
 
+/**
+ * Create a channel for a device the client is attached to, and map its rings
+ *
+ * @return As upcie_ipc_conn_channel_create_with(), without payloads
+ */
+static inline int
+upcie_ipc_conn_channel_create(struct upcie_ipc_conn *conn, uint32_t dev_index, uint32_t sq_nslots,
+			      uint32_t cq_nslots, struct upcie_ipc_channel *chan)
+{
+	return upcie_ipc_conn_channel_create_with(conn, dev_index, sq_nslots, cq_nslots, NULL,
+						  0, NULL, NULL, chan);
+}
+
+/**
+ * Unmap a channel's rings, and close its memfd and its wake socket
+ */
+static inline void
+upcie_ipc_channel_unmap(struct upcie_ipc_channel *chan)
+{
+	if (chan->mem) {
+		munmap(chan->mem, chan->mem_nbytes);
+		chan->mem = NULL;
+	}
+	if (chan->fd >= 0) {
+		close(chan->fd);
+		chan->fd = -1;
+	}
+	if (chan->wake_fd >= 0) {
+		close(chan->wake_fd);
+		chan->wake_fd = -1;
+	}
+}
+
+/**
+ * Destroy a channel, once the device has completed what the server took from
+ * it or the server has aborted it, and unmap its rings
+ *
+ * @return 0 on success, negative errno as upcie_ipc_conn_request(); the rings
+ *         are unmapped on success and on -ENOENT, where the server has no
+ *         such channel. On another error the channel stays mapped, for
+ *         another destroy, or for upcie_ipc_channel_unmap()
+ */
+static inline int
+upcie_ipc_conn_channel_destroy(struct upcie_ipc_conn *conn, struct upcie_ipc_channel *chan)
+{
+	int err = upcie_ipc_conn_channel_destroy_mapped(conn, chan);
+
+	// A server that failed to destroy the channel may still complete its requests
+	if (!err || (err == -ENOENT)) {
+		upcie_ipc_channel_unmap(chan);
+	}
+
+	return err;
+}
+
+/**
+ * Wake the server when the server's flags, the submission ring's consumer
+ * line or the completion ring's producer line, ask for a wake-up
+ *
+ * @return 0, also when a wake-up waits on the socket already, or a negative
+ *         errno of send()
+ */
+static inline int
+upcie_ipc_channel_wake_server(struct upcie_ipc_channel *chan, uint32_t *flags)
+{
+	if (!(__atomic_load_n(flags, __ATOMIC_SEQ_CST) & UPCIE_RING_FLAG_NEED_WAKEUP)) {
+		return 0;
+	}
+	if ((send(chan->wake_fd, "", 1, MSG_DONTWAIT | MSG_NOSIGNAL) < 0) && (errno != EAGAIN)) {
+		return -errno;
+	}
+
+	return 0;
+}
+
+/**
+ * Place requests in a channel's submission ring
+ *
+ * @param chan The channel
+ * @param reqs Requests back to back, each starting with struct
+ *             upcie_ring_req and taking its nslots slots of
+ *             info.sq_slot_nbytes
+ * @param n How many
+ *
+ * @return The requests placed, as many whole ones as the ring has room for,
+ *         or -EINVAL when the first one's nslots is 0 or above
+ *         info.sq_entry_slots_max; placing stops before a later such one. A
+ *         failure to wake the server means the server is gone, which the
+ *         connection shows
+ */
+static inline int
+upcie_ipc_channel_place(struct upcie_ipc_channel *chan, const void *reqs, uint32_t n)
+{
+	const uint32_t nslots = chan->info.sq_nslots, ssz = chan->info.sq_slot_nbytes;
+	uint64_t head = __atomic_load_n(&chan->sq->cons.head, __ATOMIC_ACQUIRE);
+	uint32_t room = upcie_ring_room(chan->sq_tail, head, nslots), used = 0, placed;
+	const uint8_t *src = reqs;
+
+	for (placed = 0; placed < n; ++placed) {
+		struct upcie_ring_req req;
+
+		memcpy(&req, src, sizeof(req));
+		if (!req.nslots || (req.nslots > chan->info.sq_entry_slots_max)) {
+			if (!placed) {
+				return -EINVAL;
+			}
+			break;
+		}
+		if (req.nslots > room - used) {
+			break;
+		}
+		for (uint32_t j = 0; j < req.nslots; ++j) {
+			memcpy(upcie_ring_slot(chan->sq_slots, nslots, ssz,
+					       chan->sq_tail + used + j),
+			       src + (size_t)j * ssz, ssz);
+		}
+		used += req.nslots;
+		src += (size_t)req.nslots * ssz;
+	}
+	if (!used) {
+		return 0;
+	}
+	chan->sq_tail += used;
+	__atomic_store_n(&chan->sq->prod.tail, chan->sq_tail, __ATOMIC_SEQ_CST);
+	upcie_ipc_channel_wake_server(chan, &chan->sq->cons.flags);
+
+	return (int)placed;
+}
+
+/**
+ * Take completions from a channel's completion ring
+ *
+ * Taking completions frees credits, so the server is woken when it waits for
+ * them.
+ *
+ * @param chan The channel
+ * @param cpls Room for max completions, each info.cq_slot_nbytes long
+ * @param max How many
+ *
+ * @return The completions taken, or -EPROTO when the server's tail lies behind
+ *         the completions taken or more than the ring's slots ahead of them
+ */
+static inline int
+upcie_ipc_channel_reap(struct upcie_ipc_channel *chan, void *cpls, uint32_t max)
+{
+	const uint32_t nslots = chan->info.cq_nslots, esz = chan->info.cq_slot_nbytes;
+	uint64_t tail = __atomic_load_n(&chan->cq->prod.tail, __ATOMIC_ACQUIRE);
+	uint64_t avail = tail - chan->cq_head;
+	uint32_t n = (avail < max) ? (uint32_t)avail : max;
+
+	// The server writes the tail, in memory it shares with the client
+	if (avail > nslots) {
+		return -EPROTO;
+	}
+	if (!n) {
+		return 0;
+	}
+	for (uint32_t i = 0; i < n; ++i) {
+		memcpy((uint8_t *)cpls + (size_t)i * esz,
+		       upcie_ring_slot(chan->cq_slots, nslots, esz, chan->cq_head + i), esz);
+	}
+	chan->cq_head += n;
+	__atomic_store_n(&chan->cq->cons.head, chan->cq_head, __ATOMIC_SEQ_CST);
+	upcie_ipc_channel_wake_server(chan, &chan->cq->prod.flags);
+
+	return (int)n;
+}
+
+/**
+ * Wait until the server has placed count completions in a channel, counted
+ * as the completion ring's tail, from 0
+ *
+ * Asks the server to wake the client once the tail reaches count, and waits
+ * on the channel's wake socket. A client with requests in flight waits so for
+ * the last one it needs and is woken once, not at every completion.
+ *
+ * @return 0 when the tail reached count, as for a count at or behind the
+ *         completions taken, -EINVAL when count lies more than the ring's
+ *         slots past the completions taken, -ETIMEDOUT after
+ *         timeout_ms in all, -ENOTCONN when the server closed its end,
+ *         negative errno of poll()
+ */
+static inline int
+upcie_ipc_channel_wait_for(struct upcie_ipc_channel *chan, uint64_t count, int timeout_ms)
+{
+	const uint32_t want = UPCIE_RING_FLAG_NEED_WAKEUP | UPCIE_RING_FLAG_WAKE_AT;
+	int64_t deadline_ms = 0;
+	struct timespec now;
+	int err = 0;
+
+	if (count <= chan->cq_head) {
+		return 0;
+	}
+	if ((count - chan->cq_head) > chan->info.cq_nslots) {
+		return -EINVAL;
+	}
+	if (timeout_ms >= 0) {
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		deadline_ms = (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000 + timeout_ms;
+	}
+	__atomic_store_n(&chan->cq->cons.wake_at, count, __ATOMIC_RELEASE);
+	__atomic_fetch_or(&chan->cq->cons.flags, want, __ATOMIC_SEQ_CST);
+	for (;;) {
+		struct pollfd pfd = {.fd = chan->wake_fd, .events = POLLIN};
+		int left = timeout_ms;
+		char drain[64];
+		ssize_t got;
+		int rc;
+
+		if (__atomic_load_n(&chan->cq->prod.tail, __ATOMIC_SEQ_CST) >= count) {
+			break;
+		}
+		if (timeout_ms >= 0) {
+			int64_t now_ms;
+
+			clock_gettime(CLOCK_MONOTONIC, &now);
+			now_ms = (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+			left = (now_ms >= deadline_ms) ? 0 : (int)(deadline_ms - now_ms);
+		}
+		rc = poll(&pfd, 1, left);
+		if (rc < 0) {
+			if (errno == EINTR) {
+				continue;
+			}
+			err = -errno;
+			break;
+		}
+		if (!rc) {
+			err = -ETIMEDOUT;
+			break;
+		}
+		if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) {
+			err = -ENOTCONN;
+		} else {
+			// Every wake-up is one byte, so an empty receive is the server's close
+			do {
+				got = recv(chan->wake_fd, drain, sizeof(drain), MSG_DONTWAIT);
+			} while (got > 0);
+			err = got ? 0 : -ENOTCONN;
+		}
+		// A server may publish, wake the client and close before the client looks
+		if (err) {
+			if (__atomic_load_n(&chan->cq->prod.tail, __ATOMIC_SEQ_CST) >= count) {
+				err = 0;
+			}
+			break;
+		}
+	}
+	__atomic_fetch_and(&chan->cq->cons.flags, ~want, __ATOMIC_RELAXED);
+
+	return err;
+}
+
+/**
+ * Wait until a channel's completion ring holds a completion
+ *
+ * @return As upcie_ipc_channel_wait_for()
+ */
+static inline int
+upcie_ipc_channel_wait(struct upcie_ipc_channel *chan, int timeout_ms)
+{
+	return upcie_ipc_channel_wait_for(chan, chan->cq_head + 1, timeout_ms);
+}
 
 #endif /* __UPCIE_IPC_H */
