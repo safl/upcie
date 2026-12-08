@@ -1137,6 +1137,38 @@ upcie_server_out_send(struct upcie_server *srv, struct upcie_server_conn *conn,
 	return 0;
 }
 
+static inline int
+upcie_server_heap_alloc(struct upcie_server *srv, struct upcie_server_conn *conn, uint64_t nbytes,
+			uint64_t align, uint64_t *offset, uint64_t *alloc_nbytes)
+{
+	size_t at = 0;
+	int err;
+
+	if (srv->domain.heap_alloc && !srv->domain.heap_free) {
+		return -ENOSYS;
+	}
+	if (srv->domain.heap_alloc) {
+		err = srv->domain.heap_alloc(srv->domain.arg, conn, nbytes, align, offset,
+					     alloc_nbytes);
+		if (!err && ((*offset >= srv->heap->dmem->size) ||
+			     (align && (*offset & (align - 1))) || (*alloc_nbytes < nbytes) ||
+			     (*alloc_nbytes > srv->heap->dmem->size - *offset))) {
+			srv->domain.heap_free(srv->domain.arg, conn, *offset);
+			return -EIO;
+		}
+		return err;
+	}
+	err = dmamem_heap_alloc_aligned(srv->heap, nbytes, align ? align : srv->heap->alignment,
+					&at);
+	if (err) {
+		return err;
+	}
+	*offset = at;
+	*alloc_nbytes = ((nbytes + srv->heap->alignment - 1) / srv->heap->alignment) *
+			srv->heap->alignment;
+
+	return 0;
+}
 
 static inline void
 upcie_server_heap_free(struct upcie_server *srv, struct upcie_server_conn *conn, uint64_t offset)
@@ -1148,6 +1180,32 @@ upcie_server_heap_free(struct upcie_server *srv, struct upcie_server_conn *conn,
 	dmamem_heap_free(srv->heap, offset);
 }
 
+static inline struct upcie_server_map *
+upcie_server_map_add(struct upcie_server_conn *conn, uint8_t kind, uint64_t iova,
+		     uint64_t nbytes)
+{
+	for (uint32_t i = 0; i < conn->nmaps; ++i) {
+		struct upcie_server_map *map = &conn->maps[i];
+		uint64_t state = __atomic_load_n(&map->region_state, __ATOMIC_ACQUIRE);
+
+		if (map->used || ((state >> 32) == UINT32_MAX)) {
+			continue;
+		}
+		memset(map, 0, sizeof(*map));
+		map->region_state = state;
+		map->desc_offset = UPCIE_IPC_DMA_MAP_NO_DESC;
+		map->used = 1;
+		conn->maps_hi = (i >= conn->maps_hi) ? i + 1 : conn->maps_hi;
+		map->status.client = conn->id;
+		map->status.kind = kind;
+		map->status.iova = iova;
+		map->status.nbytes = nbytes;
+
+		return map;
+	}
+
+	return NULL;
+}
 
 /**
  * Forget a mapping's slot, and the physical addresses a report gave
@@ -1193,9 +1251,49 @@ upcie_server_map_overlaps(const struct upcie_server *srv, uint8_t aspace, uint64
 	return 0;
 }
 
+/**
+ * Let requests and the domain name a mapping, whose status is complete, and
+ * return its handle
+ */
+static inline uint64_t
+upcie_server_region_set(struct upcie_server_conn *conn, struct upcie_server_map *map,
+			uint32_t flags)
+{
+	uint64_t gen = (__atomic_load_n(&map->region_state, __ATOMIC_ACQUIRE) >> 32) + 1;
+
+	map->region_access = flags & (UPCIE_IPC_DMA_MAP_FLAG_READ | UPCIE_IPC_DMA_MAP_FLAG_WRITE);
+	__atomic_store_n(&map->region_state, (gen << 32) | UPCIE_SERVER_REGION_VALID,
+			 __ATOMIC_RELEASE);
+
+	return (gen << 32) | (uint64_t)(map - conn->maps);
+}
 
 
 
+/**
+ * Stop requests and the domain naming a mapping, unless it is held
+ *
+ * @return 0 on success, also for a mapping that is no region, -EBUSY when it
+ *         is held
+ */
+static inline int
+upcie_server_region_retire(struct upcie_server_map *map)
+{
+	uint64_t state = __atomic_load_n(&map->region_state, __ATOMIC_ACQUIRE);
+
+	do {
+		if (!(state & UPCIE_SERVER_REGION_VALID)) {
+			return 0;
+		}
+		if (state & UPCIE_SERVER_REGION_HELD_MASK) {
+			return -EBUSY;
+		}
+	} while (!__atomic_compare_exchange_n(&map->region_state, &state,
+					      state & ~UPCIE_SERVER_REGION_VALID, 0,
+					      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
+
+	return 0;
+}
 
 
 
@@ -2427,6 +2525,70 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 		conn->devs &= ~(1ULL << cmd.dev_index);
 		conn->aspaces[cmd.dev_index] = 0;
 		return sizeof(*msg);
+
+	case UPCIE_IPC_OP_HEAP_ALLOC:
+	case UPCIE_IPC_OP_HEAP_FREE: {
+		struct upcie_ipc_heap_alloc *alloc = (void *)msg;
+		struct upcie_server_map *map;
+
+		if (!srv->heap || conn->mediated) {
+			return -EOPNOTSUPP;
+		}
+		if (cmd.op == UPCIE_IPC_OP_HEAP_FREE) {
+			for (uint32_t i = 0; i < conn->nmaps; ++i) {
+				map = &conn->maps[i];
+				if (map->used && (map->status.kind == UPCIE_IPC_MAP_KIND_HEAP) &&
+				    (map->heap_offset == alloc->offset)) {
+					if (upcie_server_region_retire(map)) {
+						return -EBUSY;
+					}
+					upcie_server_heap_free(srv, conn, map->heap_offset);
+					map->used = 0;
+					return sizeof(*msg);
+				}
+			}
+			return -ENOENT;
+		}
+		{
+			uint64_t offset = 0, nbytes = 0;
+			int err, heaped = 0;
+
+			// Only a client the heap was passed to can use it
+			for (uint32_t d = 0; d < srv->ndevs; ++d) {
+				heaped |= (conn->devs & (1ULL << d)) &&
+					  (srv->aspace_flags[conn->aspaces[d]] &
+					   UPCIE_SERVER_ASPACE_HEAP);
+			}
+			if (!heaped) {
+				return -EOPNOTSUPP;
+			}
+			if (!alloc->nbytes || (alloc->align & (alloc->align - 1))) {
+				return -EINVAL;
+			}
+			if (alloc->nbytes > srv->heap->dmem->size) {
+				return -ENOMEM;
+			}
+			err = upcie_server_heap_alloc(srv, conn, alloc->nbytes, alloc->align,
+						      &offset, &nbytes);
+			if (err) {
+				return err;
+			}
+			map = upcie_server_map_add(conn, UPCIE_IPC_MAP_KIND_HEAP,
+						   dmamem_heap_at_iova(srv->heap, offset), nbytes);
+			if (!map) {
+				upcie_server_heap_free(srv, conn, offset);
+				return -ENOSPC;
+			}
+			map->heap_offset = offset;
+			if (srv->heap->dmem->translator == DMAMEM_XLATE_LUT) {
+				map->lut = srv->heap->dmem;
+			}
+			alloc->offset = offset;
+			alloc->region = upcie_server_region_set(
+				conn, map, UPCIE_IPC_DMA_MAP_FLAG_READ | UPCIE_IPC_DMA_MAP_FLAG_WRITE);
+			return sizeof(*alloc);
+		}
+	}
 
 	case UPCIE_IPC_OP_STATUS:
 		if (conn->mediated) {

@@ -489,6 +489,28 @@ conn_open(struct upcie_ipc_conn *conn)
 	return err;
 }
 
+/**
+ * Open a connection attached to device 0, which mapping memory needs
+ */
+static int
+conn_open_attached(struct upcie_ipc_conn *conn)
+{
+	struct upcie_ipc_attach attach;
+	int err, heap_fd, aspace_fd;
+
+	if (conn_open(conn)) {
+		return -1;
+	}
+	err = upcie_ipc_conn_attach(conn, 0, &attach, &heap_fd, &aspace_fd);
+	if (err) {
+		printf("# FAILED: upcie_ipc_conn_attach(); err(%d)\n", err);
+		return err;
+	}
+	close(heap_fd);
+	close(aspace_fd);
+
+	return 0;
+}
 
 /**
  * Read the status into buf; return it, or NULL on failure
@@ -554,7 +576,96 @@ test_version_names_the_domain(void)
 	return 0;
 }
 
+static int
+test_attach_passes_heap_and_aspace(void)
+{
+	struct upcie_ipc_attach attach;
+	const struct hostmem_shared_desc *desc;
+	struct upcie_ipc_conn conn;
+	int err, heap_fd, aspace_fd;
+	uint8_t *heap;
 
+	if (conn_open(&conn)) {
+		return -1;
+	}
+
+	err = upcie_ipc_conn_attach(&conn, 1, &attach, &heap_fd, &aspace_fd);
+	if (err != -ENODEV) {
+		printf("# FAILED: attach to a device the server lacks; err(%d)\n", err);
+		return -1;
+	}
+	err = upcie_ipc_conn_attach(&conn, 0, &attach, &heap_fd, &aspace_fd);
+	if (err || (heap_fd < 0) || (aspace_fd < 0) ||
+	    (attach.heap_nbytes != SERVER_HEAP_NBYTES) || (attach.ioas_id != SERVER_IOAS_ID) ||
+	    strcmp(attach.bdf, "0000:00:00.0") ||
+	    (attach.iova_policy != UPCIE_IPC_IOVA_POLICY_VA)) {
+		printf("# FAILED: attach; err(%d) heap_fd(%d) aspace_fd(%d) heap(%" PRIu64
+		       ") ioas(%u)\n",
+		       err, heap_fd, aspace_fd, attach.heap_nbytes, attach.ioas_id);
+		return -1;
+	}
+
+	heap = mmap(NULL, attach.heap_nbytes, PROT_READ, MAP_SHARED, heap_fd, 0);
+	if (heap == MAP_FAILED) {
+		printf("# FAILED: mmap() of the heap; errno(%d)\n", errno);
+		return -1;
+	}
+	desc = (const void *)(heap + attach.heap_desc_offset);
+	if ((desc->version != HOSTMEM_SHARED_DESC_VERSION) ||
+	    (desc->kind != HOSTMEM_SHARED_ARITHMETIC) || (desc->nbytes != SERVER_HEAP_NBYTES)) {
+		printf("# FAILED: the heap's description is not the server's\n");
+		return -1;
+	}
+	munmap(heap, attach.heap_nbytes);
+	close(heap_fd);
+	close(aspace_fd);
+	upcie_ipc_conn_close(&conn);
+
+	return 0;
+}
+
+static int
+test_heap_memory_belongs_to_its_client(void)
+{
+	struct upcie_ipc_conn a, b;
+	uint64_t offset = 0, other = 0;
+	int err;
+
+	if (conn_open_attached(&a) || conn_open_attached(&b)) {
+		return -1;
+	}
+
+	err = upcie_ipc_conn_heap_alloc(&a, 4096, 0, &offset, NULL);
+	if (err || !offset) {
+		printf("# FAILED: heap alloc; err(%d) offset(%" PRIu64 ")\n", err, offset);
+		return -1;
+	}
+	err = upcie_ipc_conn_heap_alloc(&b, 4096, 0, &other, NULL);
+	if (err || (other == offset)) {
+		printf("# FAILED: a second allocation; err(%d) offset(%" PRIu64 ")\n", err, other);
+		return -1;
+	}
+	err = upcie_ipc_conn_heap_free(&b, offset);
+	if (err != -ENOENT) {
+		printf("# FAILED: freeing another client's memory; err(%d)\n", err);
+		return -1;
+	}
+	err = upcie_ipc_conn_heap_free(&a, offset);
+	if (err) {
+		printf("# FAILED: heap free; err(%d)\n", err);
+		return -1;
+	}
+	err = upcie_ipc_conn_heap_free(&a, offset);
+	if (err != -ENOENT) {
+		printf("# FAILED: freeing twice; err(%d)\n", err);
+		return -1;
+	}
+
+	upcie_ipc_conn_close(&a);
+	upcie_ipc_conn_close(&b);
+
+	return 0;
+}
 
 
 
@@ -725,6 +836,31 @@ struct deferred_echo {
 
 
 
+static int
+test_heap_alignment_must_be_a_power_of_two(void)
+{
+	uint64_t offset = 0;
+	struct upcie_ipc_conn a;
+	int err;
+
+	if (conn_open_attached(&a)) {
+		return -1;
+	}
+	err = upcie_ipc_conn_heap_alloc(&a, 8192, 3, &offset, NULL);
+	if (err != -EINVAL) {
+		printf("# FAILED: alignment 3; err(%d) offset(%" PRIu64 ")\n", err, offset);
+		return -1;
+	}
+	err = upcie_ipc_conn_heap_alloc(&a, 8192, UINT64_MAX, &offset, NULL);
+	if (err != -EINVAL) {
+		printf("# FAILED: alignment UINT64_MAX; err(%d) offset(%" PRIu64 ")\n", err,
+		       offset);
+		return -1;
+	}
+	upcie_ipc_conn_close(&a);
+
+	return 0;
+}
 
 
 
@@ -858,6 +994,57 @@ test_malformed_commands_end_the_connection(void)
 	return 0;
 }
 
+/**
+ * A heap on hugepages without an IOMMU keeps the hugepages' descriptor, which
+ * ATTACH passes, and leaves it open, as the hugepages own it
+ */
+static int
+test_a_hostmem_heap_keeps_its_descriptor(void)
+{
+	const size_t pgsz = 2 * 1024 * 1024;
+	struct hostmem_config config = {.hugepgsz = 2 * 1024 * 1024};
+	uint64_t phys_lut[1] = {0x100000000ULL};
+	struct hostmem_hugepage hp = {.size = pgsz, .config = &config, .phys_lut = phys_lut,
+				      .nphys = 1};
+	struct dmamem dmem;
+	uint8_t *reserve;
+	int ret = -1;
+
+	hp.fd = memfd_create("upcie-test-hostmem", MFD_CLOEXEC);
+	if ((hp.fd < 0) || ftruncate(hp.fd, (off_t)pgsz)) {
+		return -1;
+	}
+	reserve = mmap(NULL, 2 * pgsz, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (reserve == MAP_FAILED) {
+		close(hp.fd);
+		return -1;
+	}
+	hp.virt = mmap((void *)(((uintptr_t)reserve + pgsz - 1) & ~(uintptr_t)(pgsz - 1)), pgsz,
+		       PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, hp.fd, 0);
+	if ((hp.virt == MAP_FAILED) || dmamem_from_hostmem_registry(&dmem, &hp, 0)) {
+		printf("# FAILED: dmamem_from_hostmem_registry()\n");
+		goto out;
+	}
+	if (dmem.fd != hp.fd) {
+		printf("# FAILED: the heap's descriptor is %d, not the hugepages' %d\n", dmem.fd,
+		       hp.fd);
+		dmamem_destroy(&dmem);
+		goto out;
+	}
+	dmamem_destroy(&dmem);
+	if (fcntl(hp.fd, F_GETFD) < 0) {
+		printf("# FAILED: dmamem_destroy() closed the hugepages' descriptor\n");
+		hp.fd = -1;
+		goto out;
+	}
+	ret = 0;
+out:
+	munmap(reserve, 2 * pgsz);
+	if (hp.fd >= 0) {
+		close(hp.fd);
+	}
+	return ret;
+}
 
 #define GRANULE_NBYTES (2ULL * 1024 * 1024)
 
@@ -926,6 +1113,49 @@ test_a_domain_checks_the_device_as_the_base_does(void)
 	return 0;
 }
 
+/**
+ * The server's maps_max bounds a client's regions, from the next client on
+ */
+static int
+test_the_server_sets_the_region_limit(void)
+{
+	static struct upcie_server srv;
+	int sv[2][2], ret = -1;
+
+	if (upcie_server_init(&srv)) {
+		return -1;
+	}
+	srv.maps_max = 2;
+	if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv[0]) || upcie_server_adopt(&srv, sv[0][0])) {
+		upcie_server_term(&srv);
+		return -1;
+	}
+	srv.maps_max = 3;
+	if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv[1]) || upcie_server_adopt(&srv, sv[1][0])) {
+		goto out;
+	}
+	for (int c = 0; c < 2; ++c) {
+		uint32_t n = 0;
+
+		while (upcie_server_map_add(&srv.conns[c], UPCIE_IPC_MAP_KIND_HOST,
+					    0x1000000ULL * (uint64_t)(c + 1) + n * 4096ULL, 4096)) {
+			n += 1;
+			if (n > 3) {
+				break;
+			}
+		}
+		if (n != (uint32_t)(2 + c)) {
+			printf("# FAILED: client %d took %u regions; expected %d\n", c, n, 2 + c);
+			goto out;
+		}
+	}
+	ret = 0;
+out:
+	upcie_server_term(&srv);
+	close(sv[0][1]);
+	close(sv[1][1]);
+	return ret;
+}
 
 /**
  * A failed VERSION, and a VERSION after the version is settled, end the
@@ -1507,6 +1737,55 @@ notices_tally(void *arg, const struct upcie_ipc_hdr *msg)
 	*n += (msg->nbytes == NOTICE_NBYTES);
 }
 
+/**
+ * Each post makes the domain send two notices. The server stops reading
+ * once its outbox for the client is full, and the client's socket then fills
+ * with posts; the client goes on only by reading notices while it waits to
+ * send
+ */
+/**
+ * A connection that asks to be an observer is one, as a status query that must
+ * not become a client, and sends only what an observer may, the domain's
+ * subscription included
+ */
+static int
+test_an_observer_by_its_own_asking(void)
+{
+	static uint8_t buf[SERVER_MSG_NBYTES_MAX];
+	struct upcie_ipc_attach attach;
+	struct upcie_ipc_status *status;
+	struct upcie_ipc_conn obs;
+	int err, heap_fd, aspace_fd, found = 0;
+
+	err = upcie_ipc_conn_open_as(&obs, g_path, UPCIE_IPC_VERSION_FLAG_OBSERVER);
+	if (err || !(obs.flags & UPCIE_IPC_VERSION_FLAG_OBSERVER)) {
+		printf("# FAILED: open as an observer; err(%d) flags(0x%x)\n", err, obs.flags);
+		return -1;
+	}
+	err = upcie_ipc_conn_attach(&obs, 0, &attach, &heap_fd, &aspace_fd);
+	if (err != -EPERM) {
+		printf("# FAILED: the observer attached; err(%d)\n", err);
+		return -1;
+	}
+	if ((domain_send(&obs, DOMAIN_FAIL) != -EPERM) || domain_send(&obs, DOMAIN_SUBSCRIBE)) {
+		printf("# FAILED: the domain's commands of an observer\n");
+		return -1;
+	}
+	status = conn_status(&obs, buf, sizeof(buf));
+	for (uint16_t i = 0; status && (i < status->nclients); ++i) {
+		struct upcie_ipc_status_client *c =
+			upcie_ipc_status_entry(status, UPCIE_IPC_STATUS_PART_CLIENT, i);
+
+		found += (c->flags & UPCIE_IPC_CLIENT_FLAG_OBSERVER) ? 1 : 0;
+	}
+	if (found != 1) {
+		printf("# FAILED: the status lists %d observers\n", found);
+		return -1;
+	}
+	upcie_ipc_conn_close(&obs);
+
+	return 0;
+}
 
 /**
  * Notices that wait on the socket come before the end of the connection, so
@@ -1737,6 +2016,8 @@ main(void)
 		int (*fn)(void);
 	} tests[] = {
 		{"version_names_the_domain", test_version_names_the_domain},
+		{"attach_passes_heap_and_aspace", test_attach_passes_heap_and_aspace},
+		{"heap_memory_belongs_to_its_client", test_heap_memory_belongs_to_its_client},
 		{"notices_wait_in_the_outbox", test_notices_wait_in_the_outbox},
 		{"droppable_notices_are_dropped", test_droppable_notices_are_dropped},
 		{"a_full_outbox_ends_the_connection", test_a_full_outbox_ends_the_connection},
@@ -1748,15 +2029,20 @@ main(void)
 		{"posts_are_handled_in_order", test_posts_are_handled_in_order},
 		{"a_failed_post_ends_the_connection", test_a_failed_post_ends_the_connection},
 		{"posting_reads_notices_meanwhile", test_posting_reads_notices_meanwhile},
+		{"an_observer_by_its_own_asking", test_an_observer_by_its_own_asking},
 		{"the_end_waits_behind_notices", test_the_end_waits_behind_notices},
 		{"reset_needs_an_attachment", test_reset_needs_an_attachment},
 		{"reset_waits_for_the_only_user", test_reset_waits_for_the_only_user},
 		{"a_failed_device_is_detached", test_a_failed_device_is_detached},
 		{"observer_reads_only", test_observer_reads_only},
 		{"another_user_is_refused_by_default", test_another_user_is_refused_by_default},
+		{"heap_alignment_must_be_a_power_of_two",
+		 test_heap_alignment_must_be_a_power_of_two},
 		{"failed_version_closes", test_failed_version_closes},
+		{"the_server_sets_the_region_limit", test_the_server_sets_the_region_limit},
 		{"a_domain_checks_the_device_as_the_base_does",
 		 test_a_domain_checks_the_device_as_the_base_does},
+		{"a_hostmem_heap_keeps_its_descriptor", test_a_hostmem_heap_keeps_its_descriptor},
 		{"short_commands_are_refused", test_short_commands_are_refused},
 		{"malformed_commands_end_the_connection",
 		 test_malformed_commands_end_the_connection},

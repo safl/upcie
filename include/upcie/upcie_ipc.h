@@ -1345,7 +1345,57 @@ upcie_ipc_conn_detach(struct upcie_ipc_conn *conn, uint32_t dev_index)
 	return upcie_ipc_conn_request(conn, &hdr, sizeof(hdr), NULL, 0, NULL, NULL);
 }
 
+/**
+ * Allocate memory from the server's heap
+ *
+ * @param conn The connection
+ * @param nbytes How much
+ * @param align Alignment of the start, 0 for the heap's default
+ * @param offset Set to the allocation's offset in the heap
+ * @param region Set to the allocation's region handle, unless NULL
+ *
+ * @return 0 on success, -EOPNOTSUPP when the server has no heap, negative
+ *         errno as upcie_ipc_conn_request()
+ */
+static inline int
+upcie_ipc_conn_heap_alloc(struct upcie_ipc_conn *conn, uint64_t nbytes, uint64_t align,
+			  uint64_t *offset, uint64_t *region)
+{
+	struct upcie_ipc_heap_alloc alloc = {
+		.hdr = {.op = UPCIE_IPC_OP_HEAP_ALLOC, .nbytes = sizeof(alloc)},
+		.nbytes = nbytes,
+		.align = align,
+	};
+	int err;
 
+	err = upcie_ipc_conn_request(conn, &alloc.hdr, sizeof(alloc), NULL, 0, NULL, NULL);
+	if (!err) {
+		*offset = alloc.offset;
+		if (region) {
+			*region = alloc.region;
+		}
+	}
+
+	return err;
+}
+
+/**
+ * Hand memory from upcie_ipc_conn_heap_alloc() back
+ *
+ * @return 0 on success, -ENOENT when the client holds no allocation at
+ *         offset, -EBUSY when a request or the server's domain holds it,
+ *         negative errno as upcie_ipc_conn_request()
+ */
+static inline int
+upcie_ipc_conn_heap_free(struct upcie_ipc_conn *conn, uint64_t offset)
+{
+	struct upcie_ipc_heap_alloc alloc = {
+		.hdr = {.op = UPCIE_IPC_OP_HEAP_FREE, .nbytes = sizeof(alloc)},
+		.offset = offset,
+	};
+
+	return upcie_ipc_conn_request(conn, &alloc.hdr, sizeof(alloc), NULL, 0, NULL, NULL);
+}
 
 /**
  * Read what the server holds
