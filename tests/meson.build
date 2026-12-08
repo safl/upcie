@@ -10,6 +10,7 @@ test_sources = files(
   'test_hostmem_dmabuf.c',
   'test_dmamem_memfd.c',
   'test_dmamem_memfd_pages.c',
+  'test_dmamem_dmabuf_unmapped.c',
   'test_dmamem_memfd_unmapped.c',
   'test_dmamem_udmabuf.c',
   'test_dmamem_vfio_bar.c',
