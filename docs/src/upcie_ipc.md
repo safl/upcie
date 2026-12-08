@@ -35,6 +35,14 @@ from `include/upcie/upcie_ipc_msg.h` in the uPCIe repository, which asserts
 the size of every structure and the offset of every field.
 `include/upcie/upcie_ipc.h` implements the client, and
 `include/upcie/upcie_server.h` the server.
+`include/upcie/upcie_ipc_conform.h` checks a server against the requirements
+of sections 3 to 7 that a client can observe without a device or a domain:
+how the server settles the version, the states of a connection, malformed
+and posted messages, and the statuses of commands that are short, of an
+unknown operation, or about a device that is not there or not attached. It
+does not check an operation on a device the client is attached to, the
+notices of section 7, or a domain's commands. `upcie conform <socket>` runs
+those checks against the server listening at the socket.
 
 ## 2. Conventions and terminology
 
