@@ -67,24 +67,24 @@ Doxygen and Breathe. For a narrative overview of what each header is for, see
 ```{doxygenfile} upcie/dmabuf.h
 ```
 
-## NVMe
+## Device servers
 
-### nvme_controller.h
+### upcie_ipc.h
 
-```{doxygenfile} upcie/nvme/nvme_controller.h
+```{doxygenfile} upcie/upcie_ipc.h
 ```
 
-### nvme_qpair.h
+### upcie_ipc_mem.h
 
-```{doxygenfile} upcie/nvme/nvme_qpair.h
+```{doxygenfile} upcie/upcie_ipc_mem.h
 ```
 
-### nvme_command.h
+### upcie_server.h
 
-```{doxygenfile} upcie/nvme/nvme_command.h
+```{doxygenfile} upcie/upcie_server.h
 ```
 
-### nvme_request.h
+### upcie_ipc_conform.h
 
-```{doxygenfile} upcie/nvme/nvme_request.h
+```{doxygenfile} upcie/upcie_ipc_conform.h
 ```
