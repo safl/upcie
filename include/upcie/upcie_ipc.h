@@ -1476,6 +1476,34 @@ upcie_ipc_conn_status(struct upcie_ipc_conn *conn, void *buf, size_t buf_nbytes,
 	return upcie_ipc_status_check(*status, *status_nbytes);
 }
 
+/**
+ * Report a mapping the client made itself, or ask the server to remove one
+ * it reported
+ *
+ * @param conn The connection
+ * @param report What was mapped, or is to be removed; its header is filled
+ *               here. With npages, the physical addresses follow it in the
+ *               same buffer. On success, region holds the mapping's handle
+ *
+ * @return 0 on success, -EEXIST when a mapping overlaps the range, -ENOENT
+ *         when a removal names no reported mapping, -EBUSY when a removal
+ *         names a mapping whose region is held, -EMSGSIZE when the addresses
+ *         do not fit in a message, or another negative errno as
+ *         upcie_ipc_conn_request()
+ */
+static inline int
+upcie_ipc_conn_map_report(struct upcie_ipc_conn *conn, struct upcie_ipc_map_report *report)
+{
+	const uint64_t nbytes = sizeof(*report) + (uint64_t)report->npages * sizeof(uint64_t);
+
+	if (nbytes > conn->msg_nbytes_max) {
+		return -EMSGSIZE;
+	}
+	report->hdr.op = UPCIE_IPC_OP_MAP_REPORT;
+	report->hdr.nbytes = (uint32_t)nbytes;
+
+	return upcie_ipc_conn_request(conn, &report->hdr, (size_t)nbytes, NULL, 0, NULL, NULL);
+}
 
 
 

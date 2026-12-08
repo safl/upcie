@@ -2758,6 +2758,119 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 		return sizeof(*msg);
 	}
 
+	case UPCIE_IPC_OP_MAP_REPORT: {
+		struct upcie_ipc_map_report *rep = (void *)msg;
+		const uint32_t access = UPCIE_IPC_DMA_MAP_FLAG_READ | UPCIE_IPC_DMA_MAP_FLAG_WRITE;
+		const uint8_t aspace = conn->aspaces[rep->hdr.dev_index];
+		const uint64_t *pages = (const uint64_t *)(rep + 1);
+		struct upcie_server_map *map;
+		int page_shift = 0, unsupported;
+
+		// Without an IOMMU the client reports physical addresses; with one it
+		// maps through the descriptor of aspaces[0], which only clients of its
+		// devices get
+		if (srv->aspaces[aspace].kind == UPCIE_IPC_ASPACE_KIND_NONE) {
+			unsupported = !rep->npages && !rep->removed;
+		} else {
+			unsupported = rep->npages || (srv->aspace_fd < 0) || aspace;
+		}
+		if (conn->mediated || unsupported) {
+			return -EOPNOTSUPP;
+		}
+		// A report by physical addresses is listed at its first address, and
+		// its iova is not read
+		if (!rep->nbytes ||
+		    ((!rep->npages || rep->removed) && (rep->nbytes > UINT64_MAX - rep->iova)) ||
+		    (rep->flags & ~access) ||
+		    ((rep->kind != UPCIE_IPC_MAP_KIND_HOST) &&
+		     (rep->kind != UPCIE_IPC_MAP_KIND_DMABUF))) {
+			return -EINVAL;
+		}
+		if (rep->removed) {
+			for (uint32_t i = 0; i < conn->nmaps; ++i) {
+				int overlaps = 0, err;
+
+				map = &conn->maps[i];
+				if (!map->used || (map->status.kind != rep->kind) ||
+				    (map->status.iova != rep->iova) ||
+				    (map->status.nbytes != rep->nbytes) || !map->reported) {
+					continue;
+				}
+				if (upcie_server_region_retire(map)) {
+					return -EBUSY;
+				}
+				if (!map->pages) {
+					// The client unmapped it itself, against the rules,
+					// and the range went to another mapping
+					map->used = 0;
+					overlaps = upcie_server_map_overlaps(srv, 0, rep->iova,
+									     rep->nbytes);
+					map->used = 1;
+				}
+				err = overlaps ? -EBUSY : 0;
+				if (!err && !map->pages && srv->ops.dma_unmap) {
+					err = srv->ops.dma_unmap(srv->ops.arg, map);
+				}
+				if (err) {
+					__atomic_fetch_or(&map->region_state,
+							  UPCIE_SERVER_REGION_VALID,
+							  __ATOMIC_RELEASE);
+					return err;
+				}
+				upcie_server_map_clear(map);
+				rep->region = 0;
+				return sizeof(*rep);
+			}
+			return -ENOENT;
+		}
+		if (rep->npages) {
+			const uint64_t page_nbytes = rep->page_nbytes;
+
+			if ((rep->kind != UPCIE_IPC_MAP_KIND_HOST) || (page_nbytes < 4096) ||
+			    (page_nbytes & (page_nbytes - 1)) ||
+			    (rep->npages != (rep->nbytes + page_nbytes - 1) / page_nbytes) ||
+			    (rep->hdr.nbytes <
+			     sizeof(*rep) + (uint64_t)rep->npages * sizeof(*pages))) {
+				return -EINVAL;
+			}
+			for (uint32_t i = 0; i < rep->npages; ++i) {
+				if (!pages[i] || (pages[i] & (page_nbytes - 1))) {
+					return -EINVAL;
+				}
+			}
+			if (rep->nbytes > UINT64_MAX - pages[0]) {
+				return -EINVAL;
+			}
+			while ((1ULL << page_shift) < page_nbytes) {
+				page_shift += 1;
+			}
+		} else if (upcie_server_map_overlaps(srv, 0, rep->iova, rep->nbytes)) {
+			// The release unmaps it, which must not reach another mapping
+			return -EEXIST;
+		}
+		map = upcie_server_map_add(conn, (uint8_t)rep->kind,
+					   rep->npages ? pages[0] : rep->iova, rep->nbytes);
+		if (!map) {
+			return -ENOSPC;
+		}
+		if (rep->npages) {
+			map->pages = malloc(rep->npages * sizeof(*pages));
+			if (!map->pages) {
+				map->used = 0;
+				return -ENOMEM;
+			}
+			memcpy(map->pages, pages, rep->npages * sizeof(*pages));
+			map->page_shift = (uint32_t)page_shift;
+		}
+		map->dev_index = rep->hdr.dev_index;
+		map->status.aspace = aspace;
+		map->status.st_dev = rep->st_dev;
+		map->status.st_ino = rep->st_ino;
+		map->reported = 1;
+		rep->region = upcie_server_region_set(conn, map, rep->flags ? rep->flags : access);
+		return sizeof(*rep);
+	}
+
 	case UPCIE_IPC_OP_STATUS:
 		if (conn->mediated) {
 			return -EPERM;
