@@ -44,9 +44,8 @@ static int
 cli_test(int argc, char **argv);
 
 /**
- * A program on the exec path is never run under one of these names; tools/meson.build stops the
- * configuration when a program it installs has one, and a test checks that 'upcie --list-cmds'
- * prints these in this order
+ * A program on the exec path is never run under one of these names; a test checks that 'upcie
+ * --list-cmds' prints these in the order of frontend_builtins in tools/meson.build
  */
 static const struct cli_builtin g_cli_builtins[] = {
 	{"conform", "Check a device server against the protocol", upcie_conform},
