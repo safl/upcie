@@ -509,10 +509,12 @@ UPCIE_STATIC_ASSERT(offsetof(struct upcie_ipc_attach, bdf) == 56, "upcie_ipc_att
 #define UPCIE_IPC_DEVICE_EVENT_ADDED 1U
 /** In a UPCIE_IPC_OP_DEVICE_EVENT: the device at hdr.dev_index was removed */
 #define UPCIE_IPC_DEVICE_EVENT_REMOVED 2U
+/** In a UPCIE_IPC_OP_DEVICE_EVENT: the device at hdr.dev_index failed */
+#define UPCIE_IPC_DEVICE_EVENT_FAILED 3U
 
 /**
  * UPCIE_IPC_OP_DEVICE_EVENT: a notice that the device hdr.dev_index names was
- * added or removed
+ * added, removed or failed
  */
 struct upcie_ipc_device_event {
 	/** The header */
