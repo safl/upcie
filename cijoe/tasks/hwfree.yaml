@@ -6,8 +6,11 @@ doc: |
   UndefinedBehaviorSanitizer, and ThreadSanitizer with tests/tsan.supp. The
   tests that fork servers of their own then run upcie.hwfree.repeat times
   more under AddressSanitizer, where the address layout differs from run to
-  run, and a run that fails prints its output. The report keeps each step's
-  output, passing or not:
+  run, and a run that fails prints its output. The benchmarks that
+  docs/design/device-servers.md cites are compiled with -Werror, and the
+  mediation benchmark that needs no controller runs briefly, failing if any request it mediates
+  completes with an error. The report keeps each step's output, passing or
+  not:
 
     cd cijoe && cijoe tasks/hwfree.yaml --config configs/localhost.toml
 
@@ -45,3 +48,9 @@ steps:
 - name: repeat_asan
   run: |
     bash -c 'fail=0; for t in test_upcie_ipc test_upcie_ipc_mem test_upcie_server; do n=0; for i in $(seq 1 {{ config.upcie.hwfree.repeat }}); do out=$(timeout 60 {{ config.upcie.hwfree.builddir }}/asan/tests/$t 2>&1) || { n=$((n+1)); echo "== $t run $i"; echo "$out"; }; done; echo "$t: $n of {{ config.upcie.hwfree.repeat }} failed"; [ $n -eq 0 ] || fail=1; done; exit $fail'
+
+- name: bench_design
+  run: |
+    gcc -O2 -Wall -Wextra -Werror -o {{ config.upcie.hwfree.builddir }}/mediate_bench {{ config.upcie.repository.path }}/docs/design/bench/mediate_bench.c
+    gcc -O2 -Wall -Wextra -Werror -I{{ config.upcie.repository.path }}/include -o {{ config.upcie.hwfree.builddir }}/ipc_bench {{ config.upcie.repository.path }}/docs/design/bench/ipc_bench.c
+    {{ config.upcie.hwfree.builddir }}/mediate_bench 100000
