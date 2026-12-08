@@ -16,6 +16,13 @@
  * with CAP_NET_ADMIN can send a message to the socket, so upcie_hotplug_read()
  * returns 0 for a message whose sender is not the kernel, port ID 0.
  *
+ * While a server has a function open through vfio-pci, the kernel's unbind
+ * or removal of the function waits until the server closes it, and the kernel
+ * sends the UPCIE_HOTPLUG_REMOVED event only after that close. Such a server
+ * polls the eventfd of upcie_device_irq_eventfd() with VFIO_PCI_REQ_IRQ_INDEX,
+ * which vfio-pci signals when the kernel is about to unbind or remove the
+ * function, and closes the function when the eventfd is signalled.
+ *
  * @file upcie_hotplug.h
  * @version 0.13.1
  */

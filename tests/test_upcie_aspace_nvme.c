@@ -33,6 +33,14 @@
  * udmabuf.
  * upcie_aspace_dmabuf_map() of twice the size of the udmabuf must return
  * -EINVAL after the import succeeds, and leave the udmabuf open.
+ * Through vfio-pci, upcie_device_irq_eventfd() returns an eventfd for the
+ * request interrupt, and -ENOTSUP for VFIO_PCI_NUM_IRQS, and
+ * upcie_device_irq_disable() returns 0, and -EINVAL when called again, since
+ * vfio-pci then has no eventfd for the interrupt. When a child process unbinds
+ * the open function from vfio-pci, vfio-pci must signal the eventfd within 10
+ * seconds, and the unbind must complete once the test closes the function. The
+ * function is unbound when the test exits.
+ * upcie_device_present() must return 1 for the open function.
  *
  * Usage: test_upcie_aspace_nvme <iommufd|type1|none> <bdf> [udmabuf]
  *
@@ -40,6 +48,9 @@
  * prints "OK" and exits with 0.
  */
 #include "nvme_min.h"
+#include <poll.h>
+#include <signal.h>
+#include <sys/wait.h>
 
 #define NVME_MIN_CNS_CTRL 0x01
 
@@ -308,6 +319,47 @@ check_cmb_dmabuf_map(struct upcie_aspace *aspace, struct upcie_device *dev)
 }
 
 static int
+check_req_irq_eventfd(struct upcie_device *dev)
+{
+	int efd, err;
+
+	efd = upcie_device_irq_eventfd(dev, VFIO_PCI_REQ_IRQ_INDEX);
+	if (efd < 0) {
+		fprintf(stderr, "FAIL: upcie_device_irq_eventfd(REQ) err(%d)\n", efd);
+		return efd;
+	}
+	err = upcie_device_irq_disable(dev, VFIO_PCI_REQ_IRQ_INDEX);
+	if (err) {
+		fprintf(stderr, "FAIL: upcie_device_irq_disable(REQ) err(%d)\n", err);
+	} else if (!(fcntl(efd, F_GETFD) & FD_CLOEXEC)) {
+		fprintf(stderr,
+			"FAIL: the eventfd of the REQ interrupt is open without FD_CLOEXEC\n");
+		err = -EINVAL;
+	}
+	close(efd);
+	if (err) {
+		return err;
+	}
+	err = upcie_device_irq_disable(dev, VFIO_PCI_REQ_IRQ_INDEX);
+	if (err != -EINVAL) {
+		fprintf(stderr, "FAIL: a second upcie_device_irq_disable(REQ) returned %d\n", err);
+		return -EINVAL;
+	}
+
+	efd = upcie_device_irq_eventfd(dev, VFIO_PCI_NUM_IRQS);
+	if (efd != -ENOTSUP) {
+		fprintf(stderr, "FAIL: upcie_device_irq_eventfd(VFIO_PCI_NUM_IRQS) returned %d\n",
+			efd);
+		if (efd >= 0) {
+			close(efd);
+		}
+		return -EINVAL;
+	}
+
+	return 0;
+}
+
+static int
 check_hostmem_iommufd(struct upcie_aspace *aspace, struct hostmem_config *config)
 {
 	struct hostmem_hugepage hp;
@@ -482,9 +534,21 @@ run(struct upcie_aspace *aspace, struct upcie_device *dev, struct hostmem_config
 		fprintf(stderr, "FAIL: the configuration space is open without FD_CLOEXEC\n");
 		return -EINVAL;
 	}
+	err = upcie_device_present(dev);
+	if (err != 1) {
+		fprintf(stderr, "FAIL: upcie_device_present() returned %d for the open function\n",
+			err);
+		return (err < 0) ? err : -EINVAL;
+	}
 	err = check_info_and_reset(dev);
 	if (err) {
 		return err;
+	}
+	if (aspace->kind != UPCIE_ASPACE_KIND_NONE) {
+		err = check_req_irq_eventfd(dev);
+		if (err) {
+			return err;
+		}
 	}
 
 	err = dmamem_heap_init(&heap, &aspace->mem.dmem, 4096);
@@ -513,6 +577,109 @@ run(struct upcie_aspace *aspace, struct upcie_device *dev, struct hostmem_config
 	nvme_min_close(&ctrlr);
 out_heap:
 	dmamem_heap_term(&heap);
+
+	return err;
+}
+
+/**
+ * Fork a child that waits on a pipe before the parent opens the device, so that the child has no
+ * descriptor or mapping of the device open; vfio-pci completes the unbind only when no process
+ * has one open.
+ * The child unbinds the function from vfio-pci once the parent has registered an eventfd for the
+ * request interrupt; vfio-pci must signal the eventfd, and the unbind must complete once the
+ * parent closes the function.
+ */
+static int
+check_req_irq_on_unbind(uint8_t kind, const char *bdf, const struct hostmem_config *config)
+{
+	struct pollfd pfd = {.fd = -1, .events = POLLIN};
+	struct upcie_aspace aspace;
+	struct upcie_device dev;
+	int err, status, go[2];
+	pid_t child, waited = 0;
+	char path[128];
+
+	snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/driver/unbind", bdf);
+	if (pipe(go)) {
+		err = -errno;
+		fprintf(stderr, "FAIL: pipe() err(%d)\n", err);
+		return err;
+	}
+	child = fork();
+	if (child < 0) {
+		err = -errno;
+		fprintf(stderr, "FAIL: fork() err(%d)\n", err);
+		close(go[0]);
+		close(go[1]);
+		return err;
+	}
+	if (!child) {
+		FILE *fp;
+		char c;
+
+		close(go[1]);
+		if (read(go[0], &c, 1) != 1) {
+			_exit(2);
+		}
+		fp = fopen(path, "w");
+		_exit((fp && (fputs(bdf, fp) >= 0) && !fclose(fp)) ? 0 : 1);
+	}
+	close(go[0]);
+
+	err = upcie_aspace_open(&aspace, &(struct upcie_aspace_opts){
+						 .kind = kind,
+						 .nbytes = (size_t)config->hugepgsz,
+					 });
+	if (err) {
+		fprintf(stderr, "FAIL: upcie_aspace_open(unbind) err(%d)\n", err);
+		goto out_child;
+	}
+	err = upcie_aspace_device_open(&aspace, &dev, bdf);
+	if (err) {
+		fprintf(stderr, "FAIL: upcie_aspace_device_open(unbind) err(%d)\n", err);
+		goto out_aspace;
+	}
+	pfd.fd = upcie_device_irq_eventfd(&dev, VFIO_PCI_REQ_IRQ_INDEX);
+	if (pfd.fd < 0) {
+		err = pfd.fd;
+		fprintf(stderr, "FAIL: upcie_device_irq_eventfd(REQ, unbind) err(%d)\n", err);
+		goto out_dev;
+	}
+	if (write(go[1], "u", 1) != 1) {
+		err = -errno;
+		fprintf(stderr, "FAIL: write() to the child err(%d)\n", err);
+		goto out_efd;
+	}
+	err = poll(&pfd, 1, 10000);
+	if ((err != 1) || !(pfd.revents & POLLIN)) {
+		fprintf(stderr, "FAIL: the eventfd of the REQ interrupt is not signalled: poll() %d\n",
+			err);
+		err = -ETIMEDOUT;
+	} else {
+		err = 0;
+	}
+out_efd:
+	close(pfd.fd);
+out_dev:
+	upcie_aspace_device_close(&aspace, &dev);
+out_aspace:
+	upcie_aspace_close(&aspace);
+out_child:
+	close(go[1]);
+
+	for (int i = 0; (i < 100) && !(waited = waitpid(child, &status, WNOHANG)); ++i) {
+		usleep(100 * 1000);
+	}
+	if (waited != child) {
+		fprintf(stderr, "FAIL: the write of '%s' to %s did not return within 10 seconds\n",
+			bdf, path);
+		kill(child, SIGKILL);
+		return err ? err : -ETIMEDOUT;
+	}
+	if (!err && (!WIFEXITED(status) || WEXITSTATUS(status))) {
+		fprintf(stderr, "FAIL: the write of '%s' to %s failed\n", bdf, path);
+		err = -EIO;
+	}
 
 	return err;
 }
@@ -629,6 +796,9 @@ out_aspace:
 	upcie_aspace_close(&aspace);
 	if (!err && (kind != UPCIE_ASPACE_KIND_NONE)) {
 		err = check_iova_base(kind, argv[2], &config);
+	}
+	if (!err && (kind != UPCIE_ASPACE_KIND_NONE)) {
+		err = check_req_irq_on_unbind(kind, argv[2], &config);
 	}
 	if (err) {
 		return 1;

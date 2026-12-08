@@ -586,4 +586,75 @@ upcie_device_region_export(const struct upcie_device *dev, uint32_t index, uint6
 	return vfio_device_bar_export_dmabuf(dev->device_fd, index, offset, nbytes);
 }
 
+/**
+ * Check whether the function is present by reading its class code and revision
+ * ID, which read as all ones for a function that was removed or whose link is
+ * down
+ *
+ * upcie_device_present() does not read the vendor ID, since vfio-pci returns
+ * the vendor and device IDs from a copy that vfio-pci made when the device was
+ * opened. The read fails with -ENODEV through uio once the kernel has removed
+ * the function and its sysfs config file, and through vfio-pci when the host
+ * bridge driver returns an error for a configuration read of the function.
+ *
+ * @return 1 when the read returns a value other than all ones, 0 when it
+ *         returns all ones, -ENODEV when the read fails as it does for a
+ *         removed function, or another negative errno
+ */
+static inline int
+upcie_device_present(const struct upcie_device *dev)
+{
+	uint32_t class_rev;
+	int err;
+
+	err = upcie_device_config_read(dev, PCI_CLASS_REVISION, &class_rev, sizeof(class_rev));
+	if (err) {
+		return err;
+	}
+
+	return class_rev != 0xFFFFFFFF;
+}
+
+/**
+ * Create an eventfd and register it with vfio-pci for one of the two interrupts
+ * that vfio-pci provides in addition to the function's own
+ *
+ * vfio-pci signals VFIO_PCI_REQ_IRQ_INDEX when the kernel is about to unbind or
+ * remove the device; the unbind or removal waits until the device is closed.
+ * vfio-pci signals VFIO_PCI_ERR_IRQ_INDEX when AER or DPC reported an error for
+ * the function.
+ *
+ * @return The eventfd, which the caller closes, -ENOTSUP for a device not open
+ *         through vfio-pci or a function without the interrupt, or a negative
+ *         errno
+ */
+static inline int
+upcie_device_irq_eventfd(const struct upcie_device *dev, uint32_t index)
+{
+	if ((dev->backend != UPCIE_BACKEND_VFIO_CDEV) &&
+	    (dev->backend != UPCIE_BACKEND_VFIO_TYPE1)) {
+		return -ENOTSUP;
+	}
+
+	return vfio_device_irq_eventfd(dev->device_fd, index);
+}
+
+/**
+ * Disable the signalling of the eventfd of upcie_device_irq_eventfd() for the
+ * interrupt 'index'; the caller still closes the eventfd
+ *
+ * @return 0 on success, -ENOTSUP for a device not open through vfio-pci, or
+ *         another negative errno
+ */
+static inline int
+upcie_device_irq_disable(const struct upcie_device *dev, uint32_t index)
+{
+	if ((dev->backend != UPCIE_BACKEND_VFIO_CDEV) &&
+	    (dev->backend != UPCIE_BACKEND_VFIO_TYPE1)) {
+		return -ENOTSUP;
+	}
+
+	return vfio_device_irq_disable(dev->device_fd, index);
+}
+
 #endif /* __UPCIE_DEVICE_H */

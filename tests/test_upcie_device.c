@@ -527,6 +527,69 @@ out:
 	return ret;
 }
 
+/**
+ * upcie_device_present() returns 0 for a function whose class code and revision
+ * ID read as all ones, and upcie_device_irq_eventfd() returns -ENOTSUP for a
+ * device that is not open through vfio-pci
+ */
+static int
+test_presence_and_interrupts(void)
+{
+	struct upcie_device dev;
+	uint32_t class_rev = 0x01080200;
+	uint16_t vendor_id = 0xFFFF;
+	int ret = -1, err;
+
+	if (fake_uio(&dev, 0)) {
+		goto out;
+	}
+	// upcie_device_present() does not read the vendor ID, which vfio-pci
+	// returns from a copy
+	if (upcie_device_config_write(&dev, PCI_CLASS_REVISION, &class_rev, sizeof(class_rev)) ||
+	    upcie_device_config_write(&dev, PCI_VENDOR_ID, &vendor_id, sizeof(vendor_id)) ||
+	    (upcie_device_present(&dev) != 1)) {
+		printf("# FAILED: upcie_device_present() of a function with a class code\n");
+		goto out;
+	}
+	class_rev = 0xFFFFFFFF;
+	if (upcie_device_config_write(&dev, PCI_CLASS_REVISION, &class_rev, sizeof(class_rev)) ||
+	    (upcie_device_present(&dev) != 0)) {
+		printf("# FAILED: upcie_device_present() of a function reading all ones\n");
+		goto out;
+	}
+	if (ftruncate(dev.config_fd, 1) || (upcie_device_present(&dev) != -EIO)) {
+		printf("# FAILED: upcie_device_present() with a short configuration read\n");
+		goto out;
+	}
+	err = upcie_device_irq_eventfd(&dev, VFIO_PCI_REQ_IRQ_INDEX);
+	if ((err != -ENOTSUP) ||
+	    (upcie_device_irq_disable(&dev, VFIO_PCI_REQ_IRQ_INDEX) != -ENOTSUP)) {
+		printf("# FAILED: the request interrupt of a uio device\n");
+		goto out;
+	}
+	dev.backend = 0;
+	if (upcie_device_irq_eventfd(&dev, VFIO_PCI_ERR_IRQ_INDEX) != -ENOTSUP) {
+		printf("# FAILED: the error interrupt of a device that is not open\n");
+		goto out;
+	}
+	// The ioctls fail with ENOTTY on the memfd that fake_uio() created
+	dev.backend = UPCIE_BACKEND_VFIO_CDEV;
+	dev.device_fd = dev.config_fd;
+	err = upcie_device_irq_eventfd(&dev, VFIO_PCI_REQ_IRQ_INDEX);
+	if ((err != -ENOTTY) ||
+	    (upcie_device_irq_disable(&dev, VFIO_PCI_REQ_IRQ_INDEX) != -ENOTTY)) {
+		printf("# FAILED: a descriptor that is not of a vfio device; err(%d)\n", err);
+		dev.device_fd = -1;
+		goto out;
+	}
+	dev.device_fd = -1;
+	dev.backend = UPCIE_BACKEND_UIO;
+	ret = 0;
+out:
+	upcie_device_close(&dev);
+	return ret;
+}
+
 int
 main(void)
 {
@@ -545,6 +608,7 @@ main(void)
 		{"vfio_close_unmaps_and_closes", test_vfio_close_unmaps_and_closes},
 		{"vfio_region_info_reports_what_was_written",
 		 test_vfio_region_info_reports_what_was_written},
+		{"presence_and_interrupts", test_presence_and_interrupts},
 	};
 	int failed = 0;
 

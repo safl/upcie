@@ -13,9 +13,12 @@ def run_aspace_nvme(cijoe, bdf, kind, driver):
     assert not err
 
     err, state = cijoe.run(f"ulimit -l unlimited; {binary} {kind} {bdf}")
+    # The vfio-pci kinds end by unbinding the function
+    rebind, _ = cijoe.run(f"devbind --device {bdf} --bind {driver}")
     if err == 77:
         pytest.skip(state.output().strip())
     assert not err
+    assert not rebind
 
 
 @pytest.mark.skipif(
