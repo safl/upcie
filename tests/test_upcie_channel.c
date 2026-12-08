@@ -976,7 +976,74 @@ domain_say(uint8_t what)
 	return err;
 }
 
+static int
+test_mediated_attach_gives_nothing_of_the_device(void)
+{
+	struct upcie_ipc_region_info ri = {
+		.hdr = {.op = UPCIE_IPC_OP_DEVICE_GET_REGION_INFO, .nbytes = sizeof(ri)},
+		.info = {.argsz = sizeof(ri.info), .index = VFIO_PCI_BAR0_REGION_INDEX},
+	};
+	struct upcie_ipc_hdr status = {.op = UPCIE_IPC_OP_STATUS, .nbytes = sizeof(status)};
+	struct client c;
+	uint64_t offset = 0;
+	int err, ret = -1;
 
+	if (client_open(&c, 0)) {
+		return -1;
+	}
+	if ((c.attach.arrangement != UPCIE_IPC_ARRANGEMENT_MEDIATED) || c.attach.heap_nbytes ||
+	    c.attach.aspace_fd || (c.attach.iova_policy != UPCIE_IPC_IOVA_POLICY_ALLOC)) {
+		printf("# FAILED: arrangement(%u) heap_nbytes(%" PRIu64 ") aspace_fd(%u) "
+		       "iova_policy(%u)\n",
+		       c.attach.arrangement, c.attach.heap_nbytes, c.attach.aspace_fd,
+		       c.attach.iova_policy);
+		goto out;
+	}
+	err = upcie_ipc_conn_request(&c.conn, &ri.hdr, sizeof(ri), NULL, 0, NULL, NULL);
+	if (err != -EPERM) {
+		printf("# FAILED: region info; err(%d)\n", err);
+		goto out;
+	}
+	err = upcie_ipc_conn_device_reset(&c.conn, 0);
+	if (err != -EPERM) {
+		printf("# FAILED: reset; err(%d)\n", err);
+		goto out;
+	}
+	err = upcie_ipc_conn_heap_alloc(&c.conn, 4096, 0, &offset, NULL);
+	if (err != -EOPNOTSUPP) {
+		printf("# FAILED: heap alloc; err(%d)\n", err);
+		goto out;
+	}
+	err = upcie_ipc_conn_request(&c.conn, &status, sizeof(status), NULL, 0, NULL, NULL);
+	if (err != -EPERM) {
+		printf("# FAILED: status; err(%d)\n", err);
+		goto out;
+	}
+	ret = 0;
+out:
+	client_close(&c);
+	return ret;
+}
+
+static int
+test_a_delegated_client_is_told_so(void)
+{
+	struct client c;
+	int ret = 0;
+
+	if (domain_say(DOMAIN_ADMIT_DIRECT) || client_open(&c, 0)) {
+		return -1;
+	}
+	if ((c.attach.arrangement != UPCIE_IPC_ARRANGEMENT_DELEGATED) || !c.attach.heap_nbytes ||
+	    !c.attach.aspace_fd) {
+		printf("# FAILED: arrangement(%u) heap_nbytes(%" PRIu64 ") aspace_fd(%u)\n",
+		       c.attach.arrangement, c.attach.heap_nbytes, c.attach.aspace_fd);
+		ret = -1;
+	}
+	client_close(&c);
+
+	return ret;
+}
 
 /**
  * The domain takes a payload with CHANNEL_CREATE, answers with one, and its
@@ -1137,7 +1204,98 @@ out:
 	return ret;
 }
 
+/**
+ * Fill the status as asker reads it; return whether conns[1]'s entry and its
+ * mapping are withheld, or -1 when they are missing
+ */
+static int
+status_hidden(struct upcie_server *srv, const struct upcie_server_conn *asker)
+{
+	static uint64_t buf[UPCIE_IPC_MSG_NBYTES_MAX / 8];
+	struct upcie_ipc_hdr *msg = (void *)buf;
+	struct upcie_ipc_status *status = (void *)((uint8_t *)buf + sizeof(*msg));
+	struct upcie_ipc_status_client *client = NULL;
+	struct upcie_ipc_status_map *map = NULL;
+	int n = upcie_server_status_fill(srv, asker, msg, sizeof(buf));
 
+	for (uint16_t i = 0; (n > 0) && (i < status->nclients); ++i) {
+		struct upcie_ipc_status_client *c =
+			upcie_ipc_status_entry(status, UPCIE_IPC_STATUS_PART_CLIENT, i);
+
+		client = (c->id == srv->conns[1].id) ? c : client;
+	}
+	for (uint16_t i = 0; (n > 0) && (i < status->nmaps); ++i) {
+		struct upcie_ipc_status_map *m =
+			upcie_ipc_status_entry(status, UPCIE_IPC_STATUS_PART_MAP, i);
+
+		map = (m->client == srv->conns[1].id) ? m : map;
+	}
+	if (!client || !map) {
+		return -1;
+	}
+	if ((client->flags & UPCIE_IPC_CLIENT_FLAG_REDACTED) && !client->pid &&
+	    (client->uid == UPCIE_IPC_STATUS_UID_REDACTED) && !client->comm[0] && !map->iova) {
+		return 1;
+	}
+	if (!(client->flags & UPCIE_IPC_CLIENT_FLAG_REDACTED) && (client->pid == 77) &&
+	    (client->uid == 4243) && !strcmp(client->comm, "other") && (map->iova == 0x100000)) {
+		return 0;
+	}
+	return -1;
+}
+
+/**
+ * The status withholds a client's identity and addresses from an asker of
+ * another user, but not from root, nor from an observer the server admitted,
+ * nor from the client itself
+ */
+static int
+test_the_status_hides_other_users(void)
+{
+	static struct upcie_server srv;
+	struct upcie_server_conn *asker, *other;
+	int sv[2], sv2[2], ret = -1;
+
+	if (upcie_server_init(&srv) || socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) ||
+	    upcie_server_adopt(&srv, sv[0]) || socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv2) ||
+	    upcie_server_adopt(&srv, sv2[0])) {
+		return -1;
+	}
+	asker = &srv.conns[0];
+	other = &srv.conns[1];
+	asker->cred.uid = 4242;
+	other->cred.uid = 4243;
+	other->cred.pid = 77;
+	snprintf(other->comm, sizeof(other->comm), "other");
+	if (!upcie_server_map_add(other, UPCIE_IPC_MAP_KIND_HOST_FD, 0x100000, 4096)) {
+		goto out;
+	}
+	if (status_hidden(&srv, asker) != 1) {
+		printf("# FAILED: another user's client was shown\n");
+		goto out;
+	}
+	if (status_hidden(&srv, other) != 0) {
+		printf("# FAILED: the client's own entry was hidden\n");
+		goto out;
+	}
+	asker->sees_all = 1;
+	if (status_hidden(&srv, asker) != 0) {
+		printf("# FAILED: hidden from an admitted observer\n");
+		goto out;
+	}
+	asker->sees_all = 0;
+	asker->cred.uid = 0;
+	if (status_hidden(&srv, asker) != 0) {
+		printf("# FAILED: hidden from root\n");
+		goto out;
+	}
+	ret = 0;
+out:
+	close(sv[1]);
+	close(sv2[1]);
+	upcie_server_term(&srv);
+	return ret;
+}
 
 /**
  * A client has as many channels as a GPU device server has queues per client, 32, and the next
@@ -2095,8 +2253,202 @@ dispatch_map(struct upcie_server *srv, struct upcie_ipc_dma_map *map, int fd)
 				     &reply_nfds);
 }
 
+/**
+ * Without an IOMMU a mapping's address and description are physical; a
+ * mediated client, which names memory by region, is given neither, and a
+ * delegated client both
+ */
+static int
+test_a_mediated_client_gets_no_physical_address(void)
+{
+	static struct upcie_server srv;
+	struct upcie_ipc_dma_map map = {
+		.flags = UPCIE_IPC_DMA_MAP_FLAG_WRITE, .size = 4096, .page_size = DESCRIBED_PAGE_SIZE};
+	int sv[2], fd, n, ret = -1;
 
+	fd = memfd_create("upcie-test-phys", MFD_CLOEXEC);
+	if ((fd < 0) || ftruncate(fd, 2 * 4096) || upcie_server_init(&srv) ||
+	    socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) || upcie_server_adopt(&srv, sv[0])) {
+		return -1;
+	}
+	srv.ndevs = 1;
+	srv.aspaces[0].kind = UPCIE_IPC_ASPACE_KIND_NONE;
+	srv.aspaces[0].iova_policy = UPCIE_IPC_IOVA_POLICY_PHYS;
+	srv.pin_max_nbytes = BUF_NBYTES;
+	srv.ops = (struct upcie_server_aspace_ops){.dma_map = test_dma_map,
+						   .dma_unmap = test_dma_unmap};
+	srv.conns[0].arranged = 1;
+	srv.conns[0].devs = 1;
 
+	// A mapper that does not pin maps no memfd of a mediated client, nor one
+	// that claims to be a dma-buf
+	srv.conns[0].mediated = 1;
+	n = dispatch_map(&srv, &map, fd);
+	if (n != -EOPNOTSUPP) {
+		printf("# FAILED: a mediated memfd without a pin; n(%d)\n", n);
+		goto out;
+	}
+	map.flags |= UPCIE_IPC_DMA_MAP_FLAG_DMABUF;
+	g_dma_map_calls = 0;
+	n = dispatch_map(&srv, &map, fd);
+	map.flags &= ~UPCIE_IPC_DMA_MAP_FLAG_DMABUF;
+	if ((n != -EOPNOTSUPP) || g_dma_map_calls) {
+		printf("# FAILED: a mediated memfd flagged as a dma-buf; n(%d) calls(%u)\n", n,
+		       g_dma_map_calls);
+		goto out;
+	}
+	srv.conns[0].mediated = 0;
+	srv.ops.holds_pages = 1;
+
+	n = dispatch_map(&srv, &map, fd);
+	if ((n < 0) || !map.address || (map.desc_offset == UPCIE_IPC_DMA_MAP_NO_DESC)) {
+		printf("# FAILED: a delegated client's mapping; n(%d)\n", n);
+		goto out;
+	}
+	srv.conns[0].mediated = 1;
+	map = (struct upcie_ipc_dma_map){.flags = UPCIE_IPC_DMA_MAP_FLAG_WRITE,
+					 .offset = 4096,
+					 .size = 4096,
+					 .page_size = DESCRIBED_PAGE_SIZE};
+	n = dispatch_map(&srv, &map, fd);
+	if ((n < 0) || !map.region || map.address ||
+	    (map.desc_offset != UPCIE_IPC_DMA_MAP_NO_DESC)) {
+		printf("# FAILED: a mediated client's mapping; n(%d) address(0x%" PRIx64
+		       ") desc_offset(0x%" PRIx64 ")\n",
+		       n, map.address, map.desc_offset);
+		goto out;
+	}
+	ret = 0;
+out:
+	upcie_server_release(&srv, &srv.conns[0]);
+	close(sv[1]);
+	upcie_server_term(&srv);
+	close(fd);
+	return ret;
+}
+
+/**
+ * The base refuses a DMA_MAP whose flags, argsz or page_size it does not
+ * define, before any mapper sees it, and zeroes the reply's reserved field
+ */
+static int
+test_dma_map_arguments_are_checked(void)
+{
+	static struct upcie_server srv;
+	const struct {
+		const char *name;
+		uint32_t flags, page_size, argsz;
+	} cases[] = {
+		{"an undefined flag", UPCIE_IPC_DMA_MAP_FLAG_READ | 0x80000000U, 4096, 0},
+		{"no access", UPCIE_IPC_DMA_MAP_FLAG_DMABUF, 4096, 0},
+		{"a granule not a power of two", UPCIE_IPC_DMA_MAP_FLAG_READ, 3 * 4096, 0},
+		{"argsz past the message", UPCIE_IPC_DMA_MAP_FLAG_READ, 4096, 1000000},
+	};
+	struct upcie_ipc_dma_map map;
+	int reply_fds[UPCIE_IPC_FDS_MAX];
+	uint32_t reply_nfds = 0;
+	int sv[2], fd, n, ret = -1;
+
+	fd = memfd_create("upcie-test-args", MFD_CLOEXEC);
+	if ((fd < 0) || ftruncate(fd, 4096) || upcie_server_init(&srv) ||
+	    socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) || upcie_server_adopt(&srv, sv[0])) {
+		return -1;
+	}
+	srv.ndevs = 1;
+	srv.aspaces[0].kind = UPCIE_IPC_ASPACE_KIND_IOMMUFD;
+	srv.aspaces[0].iova_policy = UPCIE_IPC_IOVA_POLICY_ALLOC;
+	srv.ops = (struct upcie_server_aspace_ops){.dma_map = test_dma_map,
+						   .dma_unmap = test_dma_unmap};
+	srv.conns[0].arranged = 1;
+	srv.conns[0].devs = 1;
+
+	g_dma_map_calls = 0;
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+		map = (struct upcie_ipc_dma_map){
+			.hdr = {.op = UPCIE_IPC_OP_DMA_MAP,
+				.nbytes = sizeof(map),
+				.flags = UPCIE_IPC_HDR_TYPE_COMMAND},
+			.argsz = cases[i].argsz ? cases[i].argsz : sizeof(map) - sizeof(map.hdr),
+			.flags = cases[i].flags,
+			.size = 4096,
+			.page_size = cases[i].page_size};
+		n = upcie_server_dispatch(&srv, &srv.conns[0], &map.hdr, &fd, 1, reply_fds,
+					  &reply_nfds);
+		if ((n != -EINVAL) || g_dma_map_calls) {
+			printf("# FAILED: %s; n(%d) calls(%u)\n", cases[i].name, n,
+			       g_dma_map_calls);
+			goto out;
+		}
+	}
+	map = (struct upcie_ipc_dma_map){
+		.flags = UPCIE_IPC_DMA_MAP_FLAG_READ, .size = 4096, ._rsvd = 0xdeadbeef};
+	n = dispatch_map(&srv, &map, fd);
+	if ((n < 0) || map._rsvd) {
+		printf("# FAILED: a good mapping; n(%d) _rsvd(0x%x)\n", n, map._rsvd);
+		goto out;
+	}
+	ret = 0;
+out:
+	upcie_server_release(&srv, &srv.conns[0]);
+	close(sv[1]);
+	upcie_server_term(&srv);
+	close(fd);
+	return ret;
+}
+
+/**
+ * DMA_MAP names a device the client attached to, and ANY_IOVA changes no
+ * policy but UPCIE_IPC_IOVA_POLICY_VA
+ */
+static int
+test_dma_map_needs_the_device_and_its_policy(void)
+{
+	static struct upcie_server srv;
+	struct upcie_ipc_dma_map map = {
+		.flags = UPCIE_IPC_DMA_MAP_FLAG_READ | UPCIE_IPC_DMA_MAP_FLAG_ANY_IOVA,
+		.size = BUF_NBYTES,
+		.page_size = 4096,
+	};
+	int reply_fds[UPCIE_IPC_FDS_MAX];
+	uint32_t reply_nfds = 0;
+	int sv[2], fd, n, ret = -1;
+
+	fd = memfd_create("upcie-test-policy", MFD_CLOEXEC);
+	if ((fd < 0) || ftruncate(fd, BUF_NBYTES) || upcie_server_init(&srv) ||
+	    socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) || upcie_server_adopt(&srv, sv[0])) {
+		return -1;
+	}
+	srv.ndevs = 2;
+	srv.conns[0].arranged = 1;
+	srv.conns[0].devs = 1;
+	srv.aspaces[0].kind = UPCIE_IPC_ASPACE_KIND_NONE;
+	srv.aspaces[0].iova_policy = UPCIE_IPC_IOVA_POLICY_PHYS;
+	srv.ops = (struct upcie_server_aspace_ops){.dma_map = test_dma_map,
+						   .dma_unmap = test_dma_unmap};
+	map.hdr = (struct upcie_ipc_hdr){.op = UPCIE_IPC_OP_DMA_MAP,
+					 .nbytes = sizeof(map),
+					 .flags = UPCIE_IPC_HDR_TYPE_COMMAND,
+					 .dev_index = 1};
+	map.argsz = sizeof(map) - sizeof(map.hdr);
+	n = upcie_server_dispatch(&srv, &srv.conns[0], &map.hdr, &fd, 1, reply_fds, &reply_nfds);
+	if (n != -EPERM) {
+		printf("# FAILED: DMA_MAP for a device not attached; n(%d)\n", n);
+		goto out;
+	}
+	g_last_policy = -1;
+	map.hdr.dev_index = 0;
+	n = upcie_server_dispatch(&srv, &srv.conns[0], &map.hdr, &fd, 1, reply_fds, &reply_nfds);
+	if ((n < 0) || (g_last_policy != UPCIE_IPC_IOVA_POLICY_PHYS)) {
+		printf("# FAILED: ANY_IOVA under PHYS; n(%d) policy(%d)\n", n, g_last_policy);
+		goto out;
+	}
+	ret = 0;
+out:
+	close(sv[1]);
+	close(fd);
+	upcie_server_term(&srv);
+	return ret;
+}
 
 static int
 dispatch_free(struct upcie_server *srv, uint16_t op, uint64_t name)
@@ -2441,8 +2793,136 @@ out:
 	return ret;
 }
 
+static int
+test_a_client_may_ask_for_its_arrangement(void)
+{
+	struct upcie_ipc_attach attach;
+	struct upcie_ipc_conn conn;
+	int heap_fd, aspace_fd, err, ret = -1;
 
+	if (domain_say(DOMAIN_ADMIT_DIRECT) || upcie_ipc_conn_open(&conn, g_path)) {
+		return -1;
+	}
+	err = upcie_ipc_conn_attach_as(&conn, 0, UPCIE_IPC_ARRANGEMENT_MEDIATED, &attach, &heap_fd,
+				       &aspace_fd);
+	if (err || (attach.arrangement != UPCIE_IPC_ARRANGEMENT_MEDIATED) || (heap_fd >= 0) ||
+	    (aspace_fd >= 0)) {
+		printf("# FAILED: a delegated client asking to be mediated; err(%d) arrangement(%u)\n",
+		       err, attach.arrangement);
+		goto out;
+	}
+	err = upcie_ipc_conn_attach_as(&conn, 0, UPCIE_IPC_ARRANGEMENT_DELEGATED, &attach, &heap_fd,
+				       &aspace_fd);
+	if (err != -EINVAL) {
+		printf("# FAILED: asking for another arrangement later; err(%d)\n", err);
+		goto out;
+	}
+	upcie_ipc_conn_close(&conn);
+	if (upcie_ipc_conn_open(&conn, g_path)) {
+		return -1;
+	}
+	err = upcie_ipc_conn_attach_as(&conn, 0, UPCIE_IPC_ARRANGEMENT_DELEGATED, &attach, &heap_fd,
+				       &aspace_fd);
+	if (err != -EPERM) {
+		printf("# FAILED: a mediated client asking to be delegated; err(%d)\n", err);
+		goto out;
+	}
+	ret = 0;
+out:
+	upcie_ipc_conn_close(&conn);
+	return ret;
+}
 
+/**
+ * Under UPCIE_IPC_IOVA_POLICY_VA a client asks the server to choose the IOVA,
+ * as for a dma-buf, which has no address in the client; the test's mapper
+ * refuses to map at a client's address
+ */
+static int
+test_a_delegated_client_lets_the_server_choose(void)
+{
+	struct upcie_ipc_dma_map map = {.flags = UPCIE_IPC_DMA_MAP_FLAG_WRITE,
+					.size = BUF_NBYTES,
+					.address = 0x40000000};
+	struct client c;
+	int fd, err, ret = -1;
+
+	fd = memfd_create("upcie-test-any-iova", MFD_CLOEXEC);
+	if ((fd < 0) || ftruncate(fd, BUF_NBYTES) || domain_say(DOMAIN_ADMIT_DIRECT) ||
+	    client_open(&c, 0)) {
+		return -1;
+	}
+	if ((c.attach.arrangement != UPCIE_IPC_ARRANGEMENT_DELEGATED) ||
+	    (c.attach.iova_policy != UPCIE_IPC_IOVA_POLICY_VA)) {
+		printf("# FAILED: not delegated under the VA policy\n");
+		goto out;
+	}
+	err = upcie_ipc_conn_dma_map(&c.conn, &map, fd);
+	if (err != -EINVAL) {
+		printf("# FAILED: the client's own address; err(%d)\n", err);
+		goto out;
+	}
+	map.flags |= UPCIE_IPC_DMA_MAP_FLAG_ANY_IOVA;
+	map.address = 0;
+	err = upcie_ipc_conn_dma_map(&c.conn, &map, fd);
+	if (err || !map.address || !map.region || upcie_ipc_conn_dma_unmap(&c.conn, map.region)) {
+		printf("# FAILED: an IOVA the server chooses; err(%d)\n", err);
+		goto out;
+	}
+	ret = 0;
+out:
+	client_close(&c);
+	close(fd);
+	return ret;
+}
+
+/**
+ * A client asks for the mediated arrangement of a server that has no limit on
+ * what such a client pins, which the server refuses, as it refuses to admit one
+ */
+static int
+test_mediated_needs_a_pin_limit(void)
+{
+	static struct upcie_server srv;
+	struct upcie_ipc_attach attach = {.hdr = {.op = UPCIE_IPC_OP_ATTACH,
+						  .nbytes = sizeof(attach),
+						  .flags = UPCIE_IPC_HDR_TYPE_COMMAND},
+					  .arrangement = UPCIE_IPC_ARRANGEMENT_MEDIATED};
+	int reply_fds[UPCIE_IPC_FDS_MAX];
+	uint32_t reply_nfds = 0;
+	int sv[2], n, ret = -1;
+
+	if (upcie_server_init(&srv) || socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) ||
+	    upcie_server_adopt(&srv, sv[0])) {
+		return -1;
+	}
+	srv.aspaces[0].kind = UPCIE_IPC_ASPACE_KIND_IOMMUFD;
+	srv.ndevs = 1;
+	n = upcie_server_dispatch(&srv, &srv.conns[0], &attach.hdr, NULL, 0, reply_fds,
+				  &reply_nfds);
+	if ((n != -EOPNOTSUPP) || srv.conns[0].mediated) {
+		printf("# FAILED: mediated without a pin limit; n(%d) mediated(%d)\n", n,
+		       srv.conns[0].mediated);
+		goto out;
+	}
+	// Without an IOMMU, as an emulated device, the pin limit is enough
+	srv.aspaces[0].kind = UPCIE_IPC_ASPACE_KIND_NONE;
+	srv.pin_max_nbytes = BUF_NBYTES;
+	n = upcie_server_dispatch(&srv, &srv.conns[0], &attach.hdr, NULL, 0, reply_fds,
+				  &reply_nfds);
+	if ((n < 0) || !srv.conns[0].mediated ||
+	    (attach.aspace_kind != UPCIE_IPC_ASPACE_KIND_NONE)) {
+		printf("# FAILED: mediated without an IOMMU; n(%d) aspace_kind(%u)\n", n,
+		       attach.aspace_kind);
+		goto out;
+	}
+	ret = 0;
+out:
+	upcie_server_release(&srv, &srv.conns[0]);
+	close(sv[1]);
+	upcie_server_term(&srv);
+	return ret;
+}
 
 
 
@@ -2741,6 +3221,151 @@ out:
 	return ret;
 }
 
+/**
+ * A server that opened its device itself serves it through the device: region
+ * information, reset and Bus Master. A memfd stands in for the configuration
+ * space and for BAR 0 of a function reached through uio.
+ */
+static int
+test_a_device_the_server_opened_serves_itself(void)
+{
+	static struct upcie_server srv;
+	static uint8_t buf[UPCIE_IPC_MSG_NBYTES_MAX] __attribute__((aligned(8)));
+	struct upcie_ipc_region_info *ri = (void *)buf;
+	struct upcie_ipc_hdr reset = {.op = UPCIE_IPC_OP_DEVICE_RESET, .nbytes = sizeof(reset)};
+	struct upcie_aspace aspace = {.kind = UPCIE_IPC_ASPACE_KIND_TYPE1};
+	struct upcie_device dev;
+	struct upcie_server_conn *conn;
+	int reply_fds[UPCIE_IPC_FDS_MAX];
+	uint32_t reply_nfds = 0;
+	uint16_t cmd = PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER;
+	int sv[2], ret = -1, n, bar_fd;
+
+	upcie_device_init(&dev);
+	snprintf(dev.func.bdf, sizeof(dev.func.bdf), "0000:ff:1f.7");
+	dev.func.ident.vendor_id = 0x144d;
+	dev.backend = UPCIE_IPC_BACKEND_UIO;
+	dev.config_fd = memfd_create("config", MFD_CLOEXEC);
+	bar_fd = memfd_create("bar0", MFD_CLOEXEC);
+	dev.func.bars[0].fd = bar_fd;
+	dev.func.bars[0].size = 16384;
+	if ((dev.config_fd < 0) || ftruncate(dev.config_fd, 256) || (bar_fd < 0) ||
+	    ftruncate(bar_fd, 16384) ||
+	    upcie_device_config_write(&dev, PCI_COMMAND, &cmd, sizeof(cmd))) {
+		return -1;
+	}
+	dev.func.bars[0].region = mmap(NULL, 16384, PROT_READ | PROT_WRITE, MAP_SHARED, bar_fd, 0);
+	if ((dev.func.bars[0].region == MAP_FAILED) || upcie_server_init(&srv) ||
+	    socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) || upcie_server_adopt(&srv, sv[0])) {
+		dev.func.bars[0].region = NULL;
+		goto out;
+	}
+	conn = &srv.conns[0];
+	conn->devs = 1;
+
+	if ((upcie_server_dev_add(&srv, &dev) != 0) || (srv.ndevs != 1) ||
+	    (srv.devs[0].device != &dev) || strcmp(srv.devs[0].status.bdf, dev.func.bdf) ||
+	    (srv.devs[0].status.vendor_id != 0x144d) || (srv.devs[0].props.vendor_id != 0x144d) ||
+	    (srv.devs[0].status.backend != UPCIE_IPC_BACKEND_UIO) ||
+	    (srv.devs[0].status.iommu_group != -1) ||
+	    (srv.devs[0].status.bars[0].nbytes != 16384) || !srv.devs[0].status.bars[0].mapped ||
+	    srv.devs[0].status.bars[1].nbytes ||
+	    (srv.devs[0].info.num_regions != VFIO_PCI_NUM_REGIONS)) {
+		printf("# FAILED: dev_add\n");
+		goto out;
+	}
+
+	ri->hdr = (struct upcie_ipc_hdr){.op = UPCIE_IPC_OP_DEVICE_GET_REGION_INFO,
+					 .nbytes = sizeof(*ri)};
+	ri->info.argsz = sizeof(ri->info);
+	ri->info.index = VFIO_PCI_BAR0_REGION_INDEX;
+	n = upcie_server_dispatch(&srv, conn, &ri->hdr, NULL, 0, reply_fds, &reply_nfds);
+	if ((n != (int)sizeof(*ri)) || (ri->info.size != 16384) || (reply_nfds != 1) ||
+	    (reply_fds[0] != bar_fd)) {
+		printf("# FAILED: region info; n(%d) nfds(%u)\n", n, reply_nfds);
+		goto out;
+	}
+	reply_nfds = 0;
+
+	// Through vfio the reset is VFIO_DEVICE_RESET, which a memfd does not know
+	dev.backend = UPCIE_IPC_BACKEND_VFIO_CDEV;
+	dev.device_fd = bar_fd;
+	n = upcie_server_dispatch(&srv, conn, &reset, NULL, 0, reply_fds, &reply_nfds);
+	dev.backend = UPCIE_IPC_BACKEND_UIO;
+	dev.device_fd = -1;
+	if (n != -ENOTTY) {
+		printf("# FAILED: reset; n(%d)\n", n);
+		goto out;
+	}
+
+	if (upcie_server_bus_master_clear(&srv, 0) ||
+	    upcie_device_config_read(&dev, PCI_COMMAND, &cmd, sizeof(cmd)) ||
+	    (cmd != PCI_COMMAND_MEMORY)) {
+		printf("# FAILED: bus master clear; cmd(0x%x)\n", cmd);
+		goto out;
+	}
+
+	srv.aspace_fd = 3;
+	upcie_server_use_aspace(&srv, &aspace, UPCIE_IPC_IOVA_POLICY_ALLOC, 0);
+	if ((srv.aspaces[0].kind != UPCIE_IPC_ASPACE_KIND_TYPE1) ||
+	    (srv.aspaces[0].iova_policy != UPCIE_IPC_IOVA_POLICY_VA) || (srv.aspace_fd != -1) ||
+	    (srv.ops.dma_map != upcie_server_type1_dma_map) || !srv.ops.holds_pages ||
+	    (srv.container != &aspace.container)) {
+		printf("# FAILED: use_aspace(TYPE1)\n");
+		goto out;
+	}
+	// A heap at an IOVA other than its address is served under ALLOC
+	aspace.iova_where = UPCIE_ASPACE_IOVA_BASE;
+	upcie_server_use_aspace(&srv, &aspace, UPCIE_IPC_IOVA_POLICY_VA, 0);
+	if (srv.aspaces[0].iova_policy != UPCIE_IPC_IOVA_POLICY_ALLOC) {
+		printf("# FAILED: use_aspace(TYPE1) of a heap at its base\n");
+		goto out;
+	}
+	aspace.iova_where = UPCIE_ASPACE_IOVA_VA_OR_BASE;
+	aspace.kind = UPCIE_IPC_ASPACE_KIND_IOMMUFD;
+	aspace.mem.dmem.size = 2 << 20;
+	aspace.mem.dmem.base_va = (void *)(uintptr_t)(64ULL << 30);
+	aspace.mem.dmem.base_iova = 64ULL << 30;
+	upcie_server_use_aspace(&srv, &aspace, UPCIE_IPC_IOVA_POLICY_VA, 0);
+	if (srv.aspaces[0].iova_policy != UPCIE_IPC_IOVA_POLICY_VA) {
+		printf("# FAILED: use_aspace(IOMMUFD) of a heap at its address\n");
+		goto out;
+	}
+	aspace.mem.dmem.base_iova = 4ULL << 30;
+	upcie_server_use_aspace(&srv, &aspace, UPCIE_IPC_IOVA_POLICY_VA, 0);
+	if (srv.aspaces[0].iova_policy != UPCIE_IPC_IOVA_POLICY_ALLOC) {
+		printf("# FAILED: use_aspace(IOMMUFD) of a heap moved to its base\n");
+		goto out;
+	}
+	memset(&aspace.mem.dmem, 0, sizeof(aspace.mem.dmem));
+	aspace.mem.dmem.fd = -1;
+	aspace.iova_where = UPCIE_ASPACE_IOVA_VA;
+	srv.aspace_fd = -1;
+	aspace.kind = UPCIE_IPC_ASPACE_KIND_NONE;
+	upcie_server_use_aspace(&srv, &aspace, UPCIE_IPC_IOVA_POLICY_ALLOC, 0);
+	if ((srv.aspaces[0].kind != UPCIE_IPC_ASPACE_KIND_NONE) ||
+	    (srv.aspaces[0].iova_policy != UPCIE_IPC_IOVA_POLICY_PHYS) || srv.ops.dma_map) {
+		printf("# FAILED: use_aspace(NONE)\n");
+		goto out;
+	}
+
+	// A device the base does not hold leaves both to the domain
+	srv.devs[0].device = NULL;
+	ri->hdr.nbytes = sizeof(*ri);
+	if ((upcie_server_dispatch(&srv, conn, &ri->hdr, NULL, 0, reply_fds, &reply_nfds) !=
+	     -ENOSYS) ||
+	    (upcie_server_dispatch(&srv, conn, &reset, NULL, 0, reply_fds, &reply_nfds) !=
+	     -ENOSYS)) {
+		printf("# FAILED: a device the base does not hold\n");
+		goto out;
+	}
+	ret = 0;
+out:
+	upcie_server_term(&srv);
+	close(sv[1]);
+	upcie_device_close(&dev);
+	return ret;
+}
 
 /**
  * The type1 mapper maps a memfd through a mapping of the server's, and answers
@@ -2815,9 +3440,17 @@ main(void)
 		const char *name;
 		int (*fn)(void);
 	} tests[] = {
+		{"mediated_attach_gives_nothing_of_the_device",
+		 test_mediated_attach_gives_nothing_of_the_device},
+		{"a_delegated_client_is_told_so", test_a_delegated_client_is_told_so},
 		{"a_client_has_32_channels", test_a_client_has_32_channels},
 		{"channels_leave_descriptors_for_others",
 		 test_channels_leave_descriptors_for_others},
+		{"a_mediated_client_gets_no_physical_address",
+		 test_a_mediated_client_gets_no_physical_address},
+		{"dma_map_needs_the_device_and_its_policy",
+		 test_dma_map_needs_the_device_and_its_policy},
+		{"the_status_hides_other_users", test_the_status_hides_other_users},
 		{"a_channel_carries_the_domains_payload",
 		 test_a_channel_carries_the_domains_payload},
 		{"a_channel_is_in_order_when_the_domain_says_so",
@@ -2853,9 +3486,17 @@ main(void)
 		{"wake_notices_do_not_pile_up", test_wake_notices_do_not_pile_up},
 		{"reaping_wakes_only_a_server_short_of_credits",
 		 test_reaping_wakes_only_a_server_short_of_credits},
+		{"a_client_may_ask_for_its_arrangement",
+		 test_a_client_may_ask_for_its_arrangement},
+		{"mediated_needs_a_pin_limit", test_mediated_needs_a_pin_limit},
+		{"a_delegated_client_lets_the_server_choose",
+		 test_a_delegated_client_lets_the_server_choose},
 		{"maps_give_way_to_the_domains_blob", test_maps_give_way_to_the_domains_blob},
+		{"a_device_the_server_opened_serves_itself",
+		 test_a_device_the_server_opened_serves_itself},
 		{"the_mappers_of_an_address_space", test_the_mappers_of_an_address_space},
 		{"a_waiting_client_is_woken_once", test_a_waiting_client_is_woken_once},
+		{"dma_map_arguments_are_checked", test_dma_map_arguments_are_checked},
 	};
 	char dir[] = "/tmp/upcie-test-channel-XXXXXX";
 	int nfailed = 0, status = 0;
