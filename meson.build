@@ -44,6 +44,7 @@ if not get_option('skip-install')
       'include/upcie/dmabuf.h',
       'include/upcie/dmamem.h',
       'include/upcie/dmamem_dmabuf.h',
+      'include/upcie/dmamem_udmabuf.h',
       'include/upcie/dmamem_heap.h',
       'include/upcie/dmamem_hostmem.h',
       'include/upcie/dmamem_iommu_map_pa.h',
