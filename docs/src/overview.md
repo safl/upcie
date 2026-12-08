@@ -7,7 +7,7 @@ path (`vfio-pci`) and the raw-physical path (`uio_pci_generic` with hugepages).
 
 The libraries are header-only, idiomatic, zero-dependency beyond the Linux UAPI
 headers, minimalistic, low-coupling, and C11. The umbrella header `upcie.h`
-bundles all non-NVMe, non-CUDA components. Include it for convenience, or
+bundles all components. Include it for convenience, or
 include individual headers to control exactly which toolchain and UAPI headers
 are pulled in.
 
