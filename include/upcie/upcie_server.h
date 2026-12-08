@@ -3151,8 +3151,9 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 			return -EINVAL;
 		}
 		map = upcie_server_region_find(conn, unmap->region);
-		if (!map || ((map->status.kind != UPCIE_IPC_MAP_KIND_HOST_FD) &&
-			     (map->status.kind != UPCIE_IPC_MAP_KIND_DMABUF))) {
+		if (!map || map->reported ||
+		    ((map->status.kind != UPCIE_IPC_MAP_KIND_HOST_FD) &&
+		     (map->status.kind != UPCIE_IPC_MAP_KIND_DMABUF))) {
 			return -ENOENT;
 		}
 		if (upcie_server_region_retire(map)) {

@@ -1134,8 +1134,8 @@ test_dma_maps_go_with_their_client(void)
 }
 
 /**
- * A reported mapping has no region handle, so DMA_UNMAP cannot name it; the
- * client reports its removal, and the server unmaps it
+ * DMA_UNMAP does not remove a reported mapping, whatever its kind; the client
+ * reports its removal, and the server unmaps it
  */
 static int
 test_reported_mappings_are_removed_by_report(void)
@@ -1182,8 +1182,8 @@ test_reported_mappings_are_removed_by_report(void)
 		printf("# FAILED: map report; err(%d)\n", err);
 		return -1;
 	}
-	err = upcie_ipc_conn_dma_unmap(&conn, map.region);
-	if (err != -ENOENT) {
+	err = upcie_ipc_conn_dma_unmap(&conn, rep.region);
+	if (!rep.region || (err != -ENOENT)) {
 		printf("# FAILED: DMA_UNMAP of a reported mapping; err(%d)\n", err);
 		return -1;
 	}
@@ -1230,6 +1230,26 @@ test_reported_mappings_are_removed_by_report(void)
 		printf("# FAILED: report of the removal of a mapping the server made; "
 		       "err(%d)\n",
 		       err);
+		return -1;
+	}
+	// Nor does DMA_UNMAP remove a reported dma-buf, a kind it removes when
+	// the server made the mapping
+	rep.removed = 0;
+	rep.iova = 0xa0000000;
+	err = upcie_ipc_conn_map_report(&conn, &rep);
+	if (err || !rep.region) {
+		printf("# FAILED: map report of a dma-buf; err(%d)\n", err);
+		return -1;
+	}
+	err = upcie_ipc_conn_dma_unmap(&conn, rep.region);
+	if (err != -ENOENT) {
+		printf("# FAILED: DMA_UNMAP of a reported dma-buf; err(%d)\n", err);
+		return -1;
+	}
+	rep.removed = 1;
+	err = upcie_ipc_conn_map_report(&conn, &rep);
+	if (err) {
+		printf("# FAILED: report of the removal of a dma-buf; err(%d)\n", err);
 		return -1;
 	}
 	upcie_ipc_conn_close(&conn);
