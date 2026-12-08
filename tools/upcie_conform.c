@@ -17,8 +17,9 @@
 static void
 conform_usage(void)
 {
-	printf("Usage: upcie conform [--timeout-ms <n>] [--expect-fail <check>]... [--] "
-	       "<socket>\n");
+	printf("Usage: upcie conform [--timeout-ms <n>] [--check <check>]... "
+	       "[--expect-fail <check>]... [--] <socket>\n");
+	printf("       upcie conform --list-checks\n");
 	printf("\n");
 	printf("Check the device server listening at <socket> against the MUSTs of the "
 	       "protocol\n");
@@ -31,9 +32,12 @@ conform_usage(void)
 	printf("Options:\n");
 	printf("  --timeout-ms <n>       How long a check waits for a reply or a close, 1 to\n");
 	printf("                         60000 (default %d)\n", UPCIE_IPC_CONFORM_TIMEOUT_MS);
+	printf("  --check <check>        Run only this check; repeat for more checks. They run\n");
+	printf("                         in the order --list-checks prints\n");
 	printf("  --expect-fail <check>  Mark the check TODO in the output, for a server that\n");
 	printf("                         does not yet serve what the check needs; repeat for\n");
 	printf("                         more checks\n");
+	printf("  --list-checks          Print the name of every check, in the order they run\n");
 	printf("  --                     Take the argument after it as <socket>\n");
 }
 
@@ -43,6 +47,8 @@ struct conform_tally {
 	const char *expect[CONFORM_EXPECT_MAX];
 	int expect_seen[CONFORM_EXPECT_MAX];
 	int nexpect;
+	const char *only[CONFORM_EXPECT_MAX];
+	int nonly;
 	int n;
 	int wrong;
 };
@@ -80,6 +86,22 @@ conform_report(void *arg, const char *name, int failed, const char *why)
 	}
 }
 
+static int
+conform_is_check(const char *name)
+{
+	const struct upcie_ipc_conform_check *checks;
+	size_t n;
+
+	checks = upcie_ipc_conform_checks(&n);
+	for (size_t i = 0; i < n; ++i) {
+		if (!strcmp(checks[i].name, name)) {
+			return 1;
+		}
+	}
+
+	return 0;
+}
+
 int
 upcie_conform(int argc, char **argv)
 {
@@ -100,7 +122,19 @@ upcie_conform(int argc, char **argv)
 			conform_usage();
 			return 0;
 		}
-		if (options && (!strcmp(arg, "--timeout-ms") || !strcmp(arg, "--expect-fail")) &&
+		if (options && !strcmp(arg, "--list-checks")) {
+			const struct upcie_ipc_conform_check *checks;
+			size_t n;
+
+			checks = upcie_ipc_conform_checks(&n);
+			for (size_t c = 0; c < n; ++c) {
+				printf("%s\n", checks[c].name);
+			}
+			return 0;
+		}
+		if (options &&
+		    (!strcmp(arg, "--timeout-ms") || !strcmp(arg, "--expect-fail") ||
+		     !strcmp(arg, "--check")) &&
 		    !val) {
 			fprintf(stderr, "upcie conform: %s needs a value\n", arg);
 			return 2;
@@ -118,6 +152,20 @@ upcie_conform(int argc, char **argv)
 				return 2;
 			}
 			timeout_ms = (int)num;
+			i += 1;
+			continue;
+		}
+		if (options && !strcmp(arg, "--check")) {
+			if (!conform_is_check(val)) {
+				fprintf(stderr, "upcie conform: no check named '%s'\n", val);
+				return 2;
+			}
+			if (tally.nonly == CONFORM_EXPECT_MAX) {
+				fprintf(stderr, "upcie conform: more than %d --check\n",
+					CONFORM_EXPECT_MAX);
+				return 2;
+			}
+			tally.only[tally.nonly++] = val;
 			i += 1;
 			continue;
 		}
@@ -145,14 +193,16 @@ upcie_conform(int argc, char **argv)
 		return 2;
 	}
 
-	err = upcie_ipc_conform_run(path, timeout_ms, conform_report, &tally);
+	err = upcie_ipc_conform_run_only(path, timeout_ms, tally.nonly ? tally.only : NULL,
+					 tally.nonly, conform_report, &tally);
 	if (err < 0) {
 		printf("Bail out! cannot connect to '%s': %s\n", path, strerror(-err));
 		return 1;
 	}
 	printf("1..%d\n", tally.n);
 	for (int i = 0; i < tally.nexpect; ++i) {
-		if (!tally.expect_seen[i]) {
+		// A check that --check did not select is not missing
+		if (!tally.expect_seen[i] && !(tally.nonly && conform_is_check(tally.expect[i]))) {
 			fprintf(stderr, "upcie conform: no check named '%s'\n", tally.expect[i]);
 			tally.wrong += 1;
 		}

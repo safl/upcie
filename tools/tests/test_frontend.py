@@ -257,6 +257,24 @@ def main():
             proc = run(upcie, args, env)
             fails += check(f"{what}, with exit status 2", proc.returncode == 2, proc)
 
+        proc = run(upcie, ["conform", "a", "--check", "nosuch"], env)
+        fails += check(
+            "'upcie conform --check' of an unknown check is a usage error",
+            proc.returncode == 2 and "no check named 'nosuch'" in proc.stderr,
+            proc,
+        )
+
+        proc = run(upcie, ["conform", "--list-checks"], env)
+        names = proc.stdout.split()
+        fails += check(
+            "'upcie conform --list-checks' prints the checks in the order they run",
+            proc.returncode == 0
+            and names[:2] == ["version", "version_as_observer"]
+            and names[-1] == "posted_before_version"
+            and len(names) == len(set(names)),
+            proc,
+        )
+
         proc = run(upcie, ["conform", "a", "--timeout-ms"], env)
         fails += check(
             "'upcie conform' says that an option without a value needs one",
@@ -418,6 +436,23 @@ def main():
         fails += check(
             "'upcie conform --expect-fail' of an unknown check fails",
             proc.returncode == 1 and "no check named 'nosuch'" in proc.stderr,
+            proc,
+        )
+        proc = run(upcie, conform + ["--check", "observer", "--check", "version"], env)
+        fails += check(
+            "'upcie conform --check' runs only the named checks, in the order they run",
+            proc.returncode == 1
+            and [line.split(" - ")[-1].split(" #")[0] for line in proc.stdout.splitlines()][:2]
+            == ["version", "observer"]
+            and proc.stdout.splitlines()[-1] == "1..2",
+            proc,
+        )
+        proc = run(
+            upcie, conform + ["--check", "version", "--expect-fail", "posted_before_version"], env
+        )
+        fails += check(
+            "'upcie conform --expect-fail' of a check --check did not select is not missing",
+            "no check named" not in proc.stderr and proc.stdout.splitlines()[-1] == "1..1",
             proc,
         )
         server.close()

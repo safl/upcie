@@ -818,24 +818,20 @@ upcie_ipc_conform_posted_before_version(struct upcie_ipc_conform *cf)
 	return upcie_ipc_conform_ends(cf, -1, &cmd, sizeof(cmd), -1);
 }
 
+struct upcie_ipc_conform_check {
+	const char *name;
+	int (*fn)(struct upcie_ipc_conform *cf);
+};
+
 /**
- * Run every check against the server listening at path
+ * The checks, in the order upcie_ipc_conform_run() runs them
  *
- * @param timeout_ms How long a check waits for a reply or a close; 0 for
- *                   UPCIE_IPC_CONFORM_TIMEOUT_MS
- * @param report Called once per check
- *
- * @return The number of checks that failed, or a negative errno when no connection could be
- *         made, before any check ran
+ * @param n Set to the number of checks
  */
-static inline int
-upcie_ipc_conform_run(const char *path, int timeout_ms, upcie_ipc_conform_report_fn report,
-		      void *arg)
+static inline const struct upcie_ipc_conform_check *
+upcie_ipc_conform_checks(size_t *n)
 {
-	static const struct {
-		const char *name;
-		int (*fn)(struct upcie_ipc_conform *cf);
-	} checks[] = {
+	static const struct upcie_ipc_conform_check checks[] = {
 		{"version", upcie_ipc_conform_version},
 		{"version_as_observer", upcie_ipc_conform_version_as_observer},
 		{"version_unsupported_major", upcie_ipc_conform_version_unsupported_major},
@@ -854,11 +850,45 @@ upcie_ipc_conform_run(const char *path, int timeout_ms, upcie_ipc_conform_report
 		{"posted_other_operation", upcie_ipc_conform_posted_other_operation},
 		{"posted_before_version", upcie_ipc_conform_posted_before_version},
 	};
+
+	*n = sizeof(checks) / sizeof(*checks);
+
+	return checks;
+}
+
+/**
+ * Run the checks named in names against the server listening at path, in the order
+ * upcie_ipc_conform_checks() gives, each once however often it is named
+ *
+ * @param names The checks to run, or NULL for every check
+ * @param nnames The number of names
+ *
+ * @return The number of checks that failed, -EINVAL when a name is not a check, or a negative
+ *         errno when no connection could be made; on an error no check ran
+ */
+static inline int
+upcie_ipc_conform_run_only(const char *path, int timeout_ms, const char *const *names,
+			   size_t nnames, upcie_ipc_conform_report_fn report, void *arg)
+{
 	struct upcie_ipc_conform cf = {
 		.path = path,
 		.timeout_ms = timeout_ms ? timeout_ms : UPCIE_IPC_CONFORM_TIMEOUT_MS,
 	};
+	const struct upcie_ipc_conform_check *checks;
 	int failed = 0, sock;
+	size_t nchecks;
+
+	checks = upcie_ipc_conform_checks(&nchecks);
+	for (size_t j = 0; names && (j < nnames); ++j) {
+		size_t i = 0;
+
+		while ((i < nchecks) && strcmp(checks[i].name, names[j])) {
+			++i;
+		}
+		if (i == nchecks) {
+			return -EINVAL;
+		}
+	}
 
 	sock = upcie_ipc_conform_connect(&cf);
 	if (sock < 0) {
@@ -866,9 +896,16 @@ upcie_ipc_conform_run(const char *path, int timeout_ms, upcie_ipc_conform_report
 	}
 	close(sock);
 
-	for (size_t i = 0; i < sizeof(checks) / sizeof(*checks); ++i) {
+	for (size_t i = 0; i < nchecks; ++i) {
+		size_t j = 0;
 		int err;
 
+		while (names && (j < nnames) && strcmp(checks[i].name, names[j])) {
+			++j;
+		}
+		if (names && (j == nnames)) {
+			continue;
+		}
 		cf.why[0] = 0;
 		err = checks[i].fn(&cf);
 		failed += err ? 1 : 0;
@@ -876,6 +913,23 @@ upcie_ipc_conform_run(const char *path, int timeout_ms, upcie_ipc_conform_report
 	}
 
 	return failed;
+}
+
+/**
+ * Run every check against the server listening at path
+ *
+ * @param timeout_ms How long a check waits for a reply or a close; 0 for
+ *                   UPCIE_IPC_CONFORM_TIMEOUT_MS
+ * @param report Called once per check
+ *
+ * @return The number of checks that failed, or a negative errno when no connection could be
+ *         made, before any check ran
+ */
+static inline int
+upcie_ipc_conform_run(const char *path, int timeout_ms, upcie_ipc_conform_report_fn report,
+		      void *arg)
+{
+	return upcie_ipc_conform_run_only(path, timeout_ms, NULL, 0, report, arg);
 }
 
 #endif /* __UPCIE_IPC_CONFORM_H */

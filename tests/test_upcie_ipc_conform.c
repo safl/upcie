@@ -237,6 +237,35 @@ test_no_server(void)
 	return 0;
 }
 
+static int
+test_only_the_named_checks_run(void)
+{
+	static const char *const names[] = {"observer", "version", "observer"};
+	static const char *const unknown[] = {"version", "no_such_check"};
+	struct tally t = {0};
+	pid_t pid = start(serve_base);
+	int failed, err;
+
+	if (pid < 0) {
+		printf("# FAILED: the server did not start\n");
+		return -1;
+	}
+	failed = upcie_ipc_conform_run_only(g_path, TIMEOUT_MS, names, 3, record, &t);
+	err = upcie_ipc_conform_run_only(g_path, TIMEOUT_MS, unknown, 2, record, &t);
+	stop(pid);
+	if (failed || (t.n != 2) || strcmp(t.names[0], "version") ||
+	    strcmp(t.names[1], "observer")) {
+		printf("# FAILED: failed(%d) n(%d)\n", failed, t.n);
+		return -1;
+	}
+	if (err != -EINVAL) {
+		printf("# FAILED: an unknown name gave err(%d)\n", err);
+		return -1;
+	}
+
+	return 0;
+}
+
 /**
  * A server that closes the connection before it reads a command has left it unanswered, though
  * send() fails; a server that answered before it closed has not
@@ -293,6 +322,7 @@ main(void)
 		{"the_server_base_conforms", test_the_server_base_conforms},
 		{"a_wrong_server_fails", test_a_wrong_server_fails},
 		{"no_server", test_no_server},
+		{"only_the_named_checks_run", test_only_the_named_checks_run},
 		{"a_close_before_the_command_is_seen", test_a_close_before_the_command_is_seen},
 	};
 	int failed = 0;
