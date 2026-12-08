@@ -1,5 +1,6 @@
 test_sources = files(
   'test_vfioctl.c',
+  'test_upcie_hotplug.c',
   'test_vfio_map_region_at.c',
   'test_hostmem_shared.c',
   'test_hostmem_heap.c',
@@ -53,6 +54,7 @@ hwfree_tests = [
   'test_dmamem_iommu_map_pa_unwind',
   'test_upcie_device',
   'test_upcie_aspace',
+  'test_upcie_hotplug',
 ]
 
 foreach src : test_sources
