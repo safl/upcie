@@ -27,9 +27,16 @@
  * checks CAP against the server's. It also checks that the status lists what
  * a second client held and drops it when that client goes.
  *
+ * With client-unplug, the client stays attached while it unbinds the device
+ * from vfio-pci, which completes once the server closed the device on
+ * vfio-pci's request interrupt, by the domain's dev_request of a mode ending
+ * in "-domain". The base arms the request interrupt only for a domain with
+ * dev_request, and the server checks that it did so in every vfio mode.
+ *
  * Usage:
- *   test_upcie_server_nvme server <bdf> <socket> [vfio|type1]
+ *   test_upcie_server_nvme server <bdf> <socket> [vfio|type1][-base|-domain]
  *   test_upcie_server_nvme client <socket>
+ *   test_upcie_server_nvme client-unplug <socket> <bdf>
  */
 #include "nvme_min.h"
 
@@ -160,6 +167,24 @@ static struct upcie_server g_srv;
 static struct runtime g_rt;
 
 /**
+ * The test domain's dev_request: stop the controller, then remove the device
+ * and close it through the address space, which a type1 group needs
+ */
+static void
+domain_dev_request(void *UPCIE_UNUSED(arg), uint32_t dev_index,
+		   struct upcie_device *UPCIE_UNUSED(device))
+{
+	printf("server: the kernel asked for dev(%u)\n", dev_index);
+	if (g_rt.ctrlr_alive) {
+		nvme_min_close(&g_rt.ctrlr);
+		g_rt.ctrlr_alive = 0;
+	}
+	upcie_server_dev_remove(&g_srv, dev_index);
+	upcie_aspace_device_close(&g_rt.aspace, &g_rt.dev);
+	g_rt.dev_alive = 0;
+}
+
+/**
  * The test domain's handle: an empty message stops the server, and a struct
  * test_cmd identifies into its address
  */
@@ -194,7 +219,7 @@ domain_handle(void *UPCIE_UNUSED(arg), struct upcie_server_conn *conn, struct up
 }
 
 static int
-server(const char *bdf, const char *path, uint8_t kind, uint8_t where)
+server(const char *bdf, const char *path, uint8_t kind, uint8_t where, int dev_request)
 {
 	int err;
 
@@ -211,12 +236,20 @@ server(const char *bdf, const char *path, uint8_t kind, uint8_t where)
 	}
 	g_srv.domain.name = DOMAIN_NAME;
 	g_srv.domain.handle = domain_handle;
+	g_srv.domain.dev_request = dev_request ? domain_dev_request : NULL;
 	err = upcie_server_dev_add(&g_srv, &g_rt.dev);
 	if (err < 0) {
 		printf("# FAILED: upcie_server_dev_add(); err(%d)\n", err);
 		upcie_server_term(&g_srv);
 		runtime_term(&g_rt);
 		return err;
+	}
+	if ((kind != UPCIE_IPC_ASPACE_KIND_NONE) && ((g_srv.devs[0].req_fd >= 0) != dev_request)) {
+		printf("# FAILED: request interrupt armed(%d) with dev_request(%d)\n",
+		       g_srv.devs[0].req_fd >= 0, dev_request);
+		upcie_server_term(&g_srv);
+		runtime_term(&g_rt);
+		return -EIO;
 	}
 	g_srv.heap = &g_rt.heap;
 	g_srv.heap_desc_offset = g_rt.desc_off;
@@ -233,8 +266,8 @@ server(const char *bdf, const char *path, uint8_t kind, uint8_t where)
 	fflush(stdout);
 
 	while (!g_quit) {
-		struct pollfd pfds[UPCIE_SERVER_CONNS_MAX + 1];
-		int n = upcie_server_pollfds(&g_srv, pfds, UPCIE_SERVER_CONNS_MAX + 1);
+		struct pollfd pfds[UPCIE_SERVER_POLLFDS_MAX];
+		int n = upcie_server_pollfds(&g_srv, pfds, UPCIE_SERVER_POLLFDS_MAX);
 
 		if (poll(pfds, n, -1) < 0) {
 			err = -errno;
@@ -709,6 +742,127 @@ exit:
 	return err;
 }
 
+static uint32_t g_removed; ///< UPCIE_IPC_DEVICE_EVENT_REMOVED notices the client took
+
+static void
+client_notice(void *UPCIE_UNUSED(arg), const struct upcie_ipc_hdr *msg)
+{
+	const struct upcie_ipc_device_event *ev = (const void *)msg;
+
+	if ((msg->op == UPCIE_IPC_OP_DEVICE_EVENT) && (msg->nbytes >= sizeof(*ev)) &&
+	    (ev->event == UPCIE_IPC_DEVICE_EVENT_REMOVED) && !msg->dev_index) {
+		g_removed += 1;
+	}
+}
+
+/**
+ * Unbind the device from its driver, which for vfio-pci returns once the
+ * server closed it
+ */
+static int
+client_unbind(const char *bdf)
+{
+	struct timespec t0, t1;
+	char path[256];
+	long ms;
+	int fd, err = 0;
+
+	snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/driver/unbind", bdf);
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	fd = open(path, O_WRONLY | O_CLOEXEC);
+	if (fd < 0) {
+		printf("# FAILED: open(%s); errno(%d)\n", path, errno);
+		return -errno;
+	}
+	if (write(fd, bdf, strlen(bdf)) != (ssize_t)strlen(bdf)) {
+		err = -errno;
+		printf("# FAILED: unbind; err(%d)\n", err);
+	}
+	close(fd);
+	clock_gettime(CLOCK_MONOTONIC, &t1);
+	ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
+	// vfio-pci repeats its request every 10 seconds until the device is closed
+	if (!err && (ms >= 5000)) {
+		printf("# FAILED: the unbind took %ld ms\n", ms);
+		err = -ETIMEDOUT;
+	}
+	if (!err) {
+		printf("# LGTM: the unbind completed in %ld ms\n", ms);
+	}
+
+	return err;
+}
+
+/**
+ * Stay attached while the device is unbound; the client is told it was
+ * removed, the domain's command answers ENODEV, and DETACH succeeds
+ */
+static int
+client_unplug(const char *path, const char *bdf)
+{
+	struct upcie_ipc_attach attach;
+	struct upcie_ipc_conn conn;
+	int heap_fd = -1, aspace_fd = -1, err;
+
+	err = upcie_ipc_conn_open(&conn, path);
+	if (err) {
+		printf("# FAILED: upcie_ipc_conn_open(%s); err(%d)\n", path, err);
+		return err;
+	}
+	conn.notice = client_notice;
+	err = upcie_ipc_conn_attach(&conn, 0, &attach, &heap_fd, &aspace_fd);
+	if (err) {
+		printf("# FAILED: upcie_ipc_conn_attach(); err(%d)\n", err);
+		goto exit;
+	}
+	err = client_unbind(bdf);
+	if (err) {
+		goto exit;
+	}
+	for (int i = 0; (i < 50) && !g_removed; ++i) {
+		struct pollfd pfd = {.fd = conn.sock, .events = POLLIN};
+
+		if (poll(&pfd, 1, 100) > 0) {
+			err = upcie_ipc_conn_notice_take(&conn);
+			if (err) {
+				printf("# FAILED: upcie_ipc_conn_notice_take(); err(%d)\n", err);
+				goto exit;
+			}
+		}
+	}
+	if (g_removed != 1) {
+		printf("# FAILED: %u notices of the removal\n", g_removed);
+		err = -EIO;
+		goto exit;
+	}
+	err = client_cmd(&conn, 0, NULL);
+	if (err != -ENODEV) {
+		printf("# FAILED: the domain's command on the removed device; err(%d)\n", err);
+		err = -EIO;
+		goto exit;
+	}
+	err = upcie_ipc_conn_detach(&conn, 0);
+	if (err) {
+		printf("# FAILED: detach from the removed device; err(%d)\n", err);
+		goto exit;
+	}
+	printf("# LGTM: told of the removal, and detached\n");
+exit:
+	if (heap_fd >= 0) {
+		close(heap_fd);
+	}
+	if (aspace_fd >= 0) {
+		close(aspace_fd);
+	}
+	upcie_ipc_conn_close(&conn);
+	if (client_quit(path)) {
+		printf("# FAILED: stopping the server\n");
+		err = err ? err : -EIO;
+	}
+
+	return err;
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -729,13 +883,14 @@ main(int argc, char *argv[])
 		if (strstr(mode, "-base")) {
 			where = UPCIE_ASPACE_IOVA_BASE;
 		}
-		err = server(argv[2], argv[3], kind, where);
+		err = server(argv[2], argv[3], kind, where, strstr(mode, "-domain") != NULL);
 	} else if ((argc == 3) && !strcmp(argv[1], "client")) {
 		err = client(argv[2]);
+	} else if ((argc == 4) && !strcmp(argv[1], "client-unplug")) {
+		err = client_unplug(argv[2], argv[3]);
 	} else {
-		printf("usage: %s server <bdf> <socket> [vfio|type1|vfio-base|type1-base] | "
-		       "client "
-		       "<socket>\n",
+		printf("usage: %s server <bdf> <socket> [vfio|type1][-base|-domain] | client "
+		       "<socket> | client-unplug <socket> <bdf>\n",
 		       argv[0]);
 		return EXIT_FAILURE;
 	}
