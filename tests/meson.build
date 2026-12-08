@@ -14,6 +14,9 @@ test_sources = files(
   'test_hostmem_nvme_readwrite.c',
   'test_hostmem_nvme_read_offset.c',
   'test_dmamem_memfd.c',
+  'test_dmamem_memfd_pages.c',
+  'test_dmamem_memfd_unmapped.c',
+  'test_dmamem_udmabuf.c',
   'test_dmamem_nvme_identify.c',
   'test_dmamem_nvme_cq_iova.c',
   'test_dmamem_nvme_qdepth.c',
@@ -54,6 +57,8 @@ hwfree_tests = [
   'test_pci_scan_enomem',
   'test_pci_scan_skip',
   'test_vfio_open',
+  'test_dmamem_memfd_unmapped',
+  'test_dmamem_udmabuf',
   'test_pci_bar_resize_args',
 ]
 
