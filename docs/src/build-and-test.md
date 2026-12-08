@@ -75,14 +75,14 @@ passes against one guest. CI runs both on every push and pull request.
 `CIJOE_CONFIG` selects the config for the bare guest, deploy, and test targets,
 `RIG` the rig, and `RELEASE` the Ubuntu release the guest runs.
 
-The nosi guests have no ROCm, so the CI job `verify-rocm` builds and runs the
-HIP tests in systems-devenv's own guest, which has ROCm. The job boots that
-guest on systems-devenv's `compute-node-emulated` rig, where rocjitsu emulates
-an AMD MI455X behind the PCIe switch that the NVMe controller is on. The guest
-has QEMU's intel-iommu and its kernel boots with `iommu=pt`, so the controller
-reaches VRAM by physical address while bound to `uio_pci_generic` and by IOVA
-while bound to `vfio-pci`. The last task unbinds the GPU from amdgpu, so the
-HIP tasks do not pass after it in the same guest boot. In the host container,
+The CI job `verify-rocm` builds and loads this tree's experimental modules and
+runs the tests that need them, in systems-devenv's own guest. The job boots
+that guest on systems-devenv's `compute-node-emulated` rig, where rocjitsu
+emulates an AMD MI455X behind the PCIe switch that the NVMe controller is on.
+The guest has QEMU's intel-iommu and its kernel boots with `iommu=pt`, so the
+controller reaches a registered dma-buf by physical address while bound to
+`uio_pci_generic` and by IOVA while bound to `vfio-pci`. The last task unbinds
+the GPU from amdgpu. In the host container,
 the job runs:
 
 ```bash
@@ -90,8 +90,8 @@ cd cijoe
 CONFIGS="--config configs/iommu_enabled.toml --config configs/ubuntu-2610-rocm.toml --config /opt/systems-devenv/rigs/compute-node-emulated.toml"
 cijoe tasks/guest_setup.yaml $CONFIGS   # boot the guest on the rig
 cijoe tasks/deploy_rocm.yaml $CONFIGS   # plug the GPU, build and load the modules, build uPCIe
-cijoe tasks/hipmem_nvme.yaml $CONFIGS   # export VRAM as a dma-buf, then NVMe I/O from and into VRAM
-cijoe tasks/hipmem_nvme_iommu_map_pa.yaml $CONFIGS   # NVMe I/O on VRAM that iommu_map_pa maps into the controller's IOMMU domain
+cijoe tasks/dmabuf_registry_nvme.yaml $CONFIGS   # NVMe I/O on a registered dma-buf, by physical address
+cijoe tasks/dmabuf_registry_nvme_iommu_map_pa.yaml $CONFIGS   # the same, mapped into the controller's IOMMU domain by iommu_map_pa
 cijoe tasks/dmamem_nvme_vram_smoketest.yaml $CONFIGS # NVMe I/O on the GPU's BAR0, imported into an iommufd IOAS through vfio-pci
 ```
 
