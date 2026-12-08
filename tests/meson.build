@@ -5,6 +5,8 @@ test_sources = files(
   'test_hostmem_heap_size.c',
   'test_hostmem_dma.c',
   'test_pci_bars.c',
+  'test_pci_bar_resize.c',
+  'test_pci_bar_resize_args.c',
   'test_vfio_bus_master.c',
   'test_pci_scan.c',
   'test_pci_scan_enomem.c',
@@ -62,6 +64,7 @@ hwfree_tests = [
   'test_vfio_open',
   'test_debug_errno',
   'test_dmamem_heap_enomem',
+  'test_pci_bar_resize_args',
 ]
 
 foreach src : test_sources
