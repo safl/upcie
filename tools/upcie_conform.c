@@ -9,6 +9,7 @@
  * prints one line per check in the Test Anything Protocol.
  */
 #define _GNU_SOURCE
+#include <stdbool.h>
 #include <upcie/upcie.h>
 
 #include "upcie_cli.h"
@@ -16,14 +17,16 @@
 static void
 conform_usage(void)
 {
-	printf("Usage: upcie conform <socket> [--timeout-ms <n>] [--expect-fail <check>]...\n");
+	printf("Usage: upcie conform [--timeout-ms <n>] [--expect-fail <check>]... [--] "
+	       "<socket>\n");
 	printf("\n");
 	printf("Check the device server listening at <socket> against the MUSTs of the "
 	       "protocol\n");
 	printf("a client can observe, one connection per check, and print the outcome in the\n");
 	printf("Test Anything Protocol. The checks need no device of the server's, and the\n");
 	printf("exit status is 0 when the server passed every check not expected to fail, and\n");
-	printf("failed every check expected to.\n");
+	printf("failed every check expected to; 1 otherwise, or when upcie cannot connect, and\n");
+	printf("2 on a usage error.\n");
 	printf("\n");
 	printf("Options:\n");
 	printf("  --timeout-ms <n>       How long a check waits for a reply or a close, 1 to\n");
@@ -31,6 +34,7 @@ conform_usage(void)
 	printf("  --expect-fail <check>  Mark the check TODO in the output, for a server that\n");
 	printf("                         does not yet serve what the check needs; repeat for\n");
 	printf("                         more checks\n");
+	printf("  --                     Take the argument after it as <socket>\n");
 }
 
 #define CONFORM_EXPECT_MAX 32
@@ -43,17 +47,22 @@ struct conform_tally {
 	int wrong;
 };
 
+/**
+ * Whether 'name' is expected to fail; marks every --expect-fail naming it as seen
+ */
 static int
 conform_expected(struct conform_tally *tally, const char *name)
 {
+	int expected = 0;
+
 	for (int i = 0; i < tally->nexpect; ++i) {
 		if (!strcmp(tally->expect[i], name)) {
 			tally->expect_seen[i] = 1;
-			return 1;
+			expected = 1;
 		}
 	}
 
-	return 0;
+	return expected;
 }
 
 static void
@@ -77,55 +86,68 @@ upcie_conform(int argc, char **argv)
 	struct conform_tally tally = {0};
 	const char *path = NULL;
 	int timeout_ms = 0, err;
+	bool options = true;
 
 	for (int i = 0; i < argc; ++i) {
 		const char *arg = argv[i];
 		const char *val = i + 1 < argc ? argv[i + 1] : NULL;
 
-		if (!strcmp(arg, "--help") || !strcmp(arg, "-h")) {
+		if (options && !strcmp(arg, "--")) {
+			options = false;
+			continue;
+		}
+		if (options && (!strcmp(arg, "--help") || !strcmp(arg, "-h"))) {
 			conform_usage();
 			return 0;
 		}
-		if (!strcmp(arg, "--timeout-ms") && val) {
+		if (options && (!strcmp(arg, "--timeout-ms") || !strcmp(arg, "--expect-fail")) &&
+		    !val) {
+			fprintf(stderr, "upcie conform: %s needs a value\n", arg);
+			return 2;
+		}
+		if (options && !strcmp(arg, "--timeout-ms")) {
 			char *end;
+			long num;
 
-			timeout_ms = (int)strtol(val, &end, 10);
-			if (*end || (timeout_ms < 1) || (timeout_ms > 60000)) {
+			errno = 0;
+			num = strtol(val, &end, 10);
+			if (errno || end == val || *end || (num < 1) || (num > 60000)) {
 				fprintf(stderr,
 					"upcie conform: --timeout-ms takes 1 to 60000, not '%s'\n",
 					val);
-				return 1;
+				return 2;
 			}
+			timeout_ms = (int)num;
 			i += 1;
 			continue;
 		}
-		if (!strcmp(arg, "--expect-fail") && val) {
+		if (options && !strcmp(arg, "--expect-fail")) {
 			if (tally.nexpect == CONFORM_EXPECT_MAX) {
 				fprintf(stderr, "upcie conform: more than %d --expect-fail\n",
 					CONFORM_EXPECT_MAX);
-				return 1;
+				return 2;
 			}
 			tally.expect[tally.nexpect++] = val;
 			i += 1;
 			continue;
 		}
-		if ((arg[0] == '-') || path) {
+		if ((options && (arg[0] == '-')) || path) {
 			fprintf(stderr,
 				"upcie conform: unexpected argument '%s'; see 'upcie conform "
 				"--help'\n",
 				arg);
-			return 1;
+			return 2;
 		}
 		path = arg;
 	}
 	if (!path) {
 		fprintf(stderr, "upcie conform: no socket; see 'upcie conform --help'\n");
-		return 1;
+		return 2;
 	}
 
 	err = upcie_ipc_conform_run(path, timeout_ms, conform_report, &tally);
 	if (err < 0) {
-		fprintf(stderr, "upcie conform: cannot connect to '%s'; err(%d)\n", path, err);
+		printf("Bail out! cannot connect to '%s': %s\n", path, strerror(-err));
 		return 1;
 	}
 	printf("1..%d\n", tally.n);

@@ -199,16 +199,37 @@ def main():
             (["--nosuch"], "an unknown option fails"),
             (["test", "nosuch"], "an unknown test program fails"),
             (["--list-cmds=nosuch"], "an unknown group fails"),
+        ]:
+            proc = run(upcie, args, env)
+            fails += check(what, proc.returncode == 1, proc)
+
+        for args, what in [
             (["conform"], "'upcie conform' needs a socket"),
             (["conform", "a", "b"], "'upcie conform' takes one socket"),
             (["conform", "a", "--timeout-ms", "0"], "'upcie conform' refuses --timeout-ms 0"),
             (
-                ["conform", os.path.join(tmp, "nosuch.sock")],
-                "'upcie conform' fails without a server",
+                ["conform", "a", "--timeout-ms", "4294967297"],
+                "'upcie conform' refuses a --timeout-ms above an int",
             ),
         ]:
             proc = run(upcie, args, env)
-            fails += check(what, proc.returncode == 1, proc)
+            fails += check(f"{what}, with exit status 2", proc.returncode == 2, proc)
+
+        proc = run(upcie, ["conform", "a", "--timeout-ms"], env)
+        fails += check(
+            "'upcie conform' says that an option without a value needs one",
+            proc.returncode == 2 and "--timeout-ms needs a value" in proc.stderr,
+            proc,
+        )
+
+        proc = run(upcie, ["conform", os.path.join(tmp, "nosuch.sock")], env)
+        fails += check(
+            "'upcie conform' bails out with the reason when it cannot connect",
+            proc.returncode == 1
+            and proc.stdout.startswith("Bail out! cannot connect to ")
+            and "No such file or directory" in proc.stdout,
+            proc,
+        )
 
         for args, what in [
             (["perf", "--reps", "0"], "'upcie perf' refuses --reps 0"),
@@ -313,7 +334,9 @@ def main():
         proc = run(upcie, ["conform", "--help"], env)
         fails += check(
             "'upcie conform --help' prints the usage",
-            proc.returncode == 0 and proc.stdout.startswith("Usage: upcie conform"),
+            proc.returncode == 0
+            and proc.stdout.startswith("Usage: upcie conform")
+            and "2 on a usage error" in proc.stdout,
             proc,
         )
 
@@ -334,6 +357,19 @@ def main():
         fails += check(
             "'upcie conform --expect-fail' on a check that passes fails",
             proc.returncode == 1 and "posted_before_version # TODO passed" in proc.stdout,
+            proc,
+        )
+        proc = run(upcie, conform + ["--expect-fail", "version", "--expect-fail", "version"], env)
+        fails += check(
+            "'upcie conform' takes the same --expect-fail twice",
+            "\nnot ok 1 - version # TODO " in "\n" + proc.stdout
+            and "no check named" not in proc.stderr,
+            proc,
+        )
+        proc = run(upcie, ["conform", "--timeout-ms", "200", "--", sock_path], env)
+        fails += check(
+            "'upcie conform' takes the argument after -- as the socket",
+            proc.returncode == 1 and "\nnot ok 1 - version" in "\n" + proc.stdout,
             proc,
         )
         proc = run(upcie, conform + ["--expect-fail", "nosuch"], env)
