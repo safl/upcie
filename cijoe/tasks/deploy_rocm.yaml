@@ -20,7 +20,9 @@ doc: |
   amdgpu:
 
     hipmem_nvme.yaml
+    dmabuf_registry_nvme.yaml
     hipmem_nvme_iommu_map_pa.yaml
+    dmabuf_registry_nvme_iommu_map_pa.yaml
     dmamem_nvme_vram_smoketest.yaml
 
   Pass the same configs as to 'guest_setup.yaml':
