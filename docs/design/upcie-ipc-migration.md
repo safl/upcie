@@ -3,9 +3,8 @@
 This plan is kept out of `docs/src`, as `device-servers.md` is. It takes the
 protocol on `wip` as its base, and the inventories made on 2026-12-04 of
 xNVMe at b5bd6b989 and of a GPU device server that serves GPU contexts to its
-clients. On 2026-12-08 xNVMe's wip branch has steps 1 to 8 of section 2,
-except that step 5 still owes its perf-buf results and the `maps_max` xNVMe
-sets; the GPU device server keeps its own plan.
+clients. On 2026-12-08 xNVMe's wip branch has steps 1 to 8 of section 2;
+the GPU device server keeps its own plan.
 
 ## 1. What the protocol must settle before 0.1
 
@@ -133,6 +132,25 @@ release that moves HOMI to the new protocol, as section 3 of
    xNVMe's perf-buf results with that `maps_max`, for register, heap and
    lookup, before and after, with more than one thread, so that the cost is
    known before it is merged.
+
+   Result, measured on 2026-12-08 on an AMD EPYC host with kernel 7.0, the
+   controller on vfio-pci behind iommufd, and xNVMe wip c84e33509. xNVMe
+   sets no `maps_max`, so the default of 1024 applies. "Before" is the
+   same build with `homi_owner` set, which maps directly and sends no
+   request. Registering 2 MiB of faulted base pages takes 207.8 us before
+   and 221.6 us after; unregistering takes 102.6 us and 116.4 us. The 14 us
+   difference is the same at 1, 4 and 16 threads. `iommufd_ioas_map`
+   takes 70 percent of the samples on both paths. The socket round trip
+   and the base's dispatch take 2.3 percent, and
+   `upcie_server_map_overlaps()` 0.18 percent of that, with one connection
+   and at most 17 live maps. Heap allocations of 4 KiB and
+   `xnvme_buf_vtophys()` send no request. A 4 KiB allocation takes 0.4 us
+   on both paths at 1 thread. A lookup takes 18.4 ns before and 19.7 ns
+   after at 1 thread, and 1016 ns and 1148 ns at 16 threads, where the
+   lock it takes dominates on both paths. A server with
+   many clients that hold many maps was not measured, and there the scan
+   of `upcie_server_map_overlaps()` grows with the number of connections
+   times `maps_max`.
 6. The removal of the upcie-cuda and upcie-hip backends, decided on
    2026-12-05. It lands before step 5, so that the host client of step 5
    has no GPU backend to carry. The upcie backend keeps the setup that
