@@ -1166,6 +1166,48 @@ upcie_ipc_conn_device_info(struct upcie_ipc_conn *conn, uint32_t dev_index,
 	return err;
 }
 
+/**
+ * Export a range of a region of a device as a dma-buf
+ *
+ * The dma-buf stays the client's after the connection closes. The server's
+ * domain decides which ranges it exports.
+ *
+ * @param conn The connection
+ * @param dev_index The device
+ * @param index The region, as VFIO_PCI_BAR0_REGION_INDEX
+ * @param offset The range's offset in the region
+ * @param nbytes The range's length
+ * @param fd Set to the dma-buf, which the caller closes, or -1 on error
+ *
+ * @return 0 on success, -EPROTO for a reply without one descriptor, negative
+ *         errno as upcie_ipc_conn_request()
+ */
+static inline int
+upcie_ipc_conn_region_export(struct upcie_ipc_conn *conn, uint32_t dev_index, uint32_t index,
+			     uint64_t offset, uint64_t nbytes, int *fd)
+{
+	struct upcie_ipc_region_export msg = {.hdr = {.op = UPCIE_IPC_OP_DEVICE_REGION_EXPORT,
+						      .nbytes = sizeof(msg),
+						      .dev_index = dev_index},
+					      .index = index,
+					      .offset = offset,
+					      .nbytes = nbytes};
+	int fds[UPCIE_IPC_FDS_MAX];
+	uint32_t nfds = 0;
+	int err;
+
+	*fd = -1;
+	err = upcie_ipc_conn_request(conn, &msg.hdr, sizeof(msg), NULL, 0, fds, &nfds);
+	if (!err && (nfds != 1)) {
+		upcie_ipc_fds_close(fds, &nfds);
+		err = -EPROTO;
+	}
+	if (!err) {
+		*fd = fds[0];
+	}
+
+	return err;
+}
 
 /**
  * Get a region's information and capabilities, and its descriptor

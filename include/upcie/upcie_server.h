@@ -2431,6 +2431,31 @@ upcie_server_dispatch(struct upcie_server *srv, struct upcie_server_conn *conn,
 		return (int)sizeof(*msg) + n;
 	}
 
+	case UPCIE_IPC_OP_DEVICE_REGION_EXPORT: {
+		struct upcie_ipc_region_export *ex = (void *)msg;
+		int fd = -1, err;
+
+		if (!srv->domain.region_export) {
+			return -EOPNOTSUPP;
+		}
+		if (ex->flags || !ex->nbytes || (ex->offset + ex->nbytes < ex->offset)) {
+			return -EINVAL;
+		}
+		if (conn->fds_max < 1) {
+			return -EMSGSIZE;
+		}
+		err = srv->domain.region_export(srv->domain.arg, conn, cmd.dev_index, ex->index,
+						ex->offset, ex->nbytes, &fd);
+		if (err) {
+			return (err < 0) ? err : -EIO;
+		}
+		if (fd < 0) {
+			return -EIO;
+		}
+		reply_fds[(*reply_nfds)++] = fd;
+		return sizeof(*ex);
+	}
+
 	case UPCIE_IPC_OP_DEVICE_RESET:
 		// A failed device serves no client, so its reset waits for none
 		for (int i = 0; !(srv->devs[cmd.dev_index].status.flags & UPCIE_IPC_DEV_FLAG_FAILED) &&
