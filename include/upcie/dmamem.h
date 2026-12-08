@@ -116,7 +116,7 @@ struct vfio_container;
  * was installed and destroy has nothing to undo.
  */
 struct dmamem {
-	int fd;             ///< memfd or dma-buf; -1 for none; closed if owned=1
+	int fd;             ///< memfd, hugetlbfs file or dma-buf; -1 for none; closed if owned=1
 	void *base_va;      ///< Base of the address space offsets are measured from
 	void *cpu_va;       ///< CPU virtual address, NULL when not mappable
 	size_t size;        ///< Size in bytes
