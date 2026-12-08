@@ -206,13 +206,14 @@ as section 5 says for a message that is not a command. A client fails the
 request it waits for with `EPROTO`.
 
 The successful reply to `UPCIE_IPC_OP_DEVICE_RESET`,
-`UPCIE_IPC_OP_DMA_UNMAP`, `UPCIE_IPC_OP_HEAP_FREE`,
-`UPCIE_IPC_OP_MAP_REPORT` and `UPCIE_IPC_OP_CHANNEL_DESTROY` is the header
-alone. That to `UPCIE_IPC_OP_STATUS` and `UPCIE_IPC_OP_DOMAIN` is as long as
-its content. That to `UPCIE_IPC_OP_DEVICE_GET_INFO` and
+`UPCIE_IPC_OP_DMA_UNMAP`, `UPCIE_IPC_OP_HEAP_FREE` and
+`UPCIE_IPC_OP_CHANNEL_DESTROY` is the header alone. That to
+`UPCIE_IPC_OP_STATUS` and `UPCIE_IPC_OP_DOMAIN` is as long as its content.
+That to `UPCIE_IPC_OP_DEVICE_GET_INFO` and
 `UPCIE_IPC_OP_DEVICE_GET_REGION_INFO` is its structure and the information
-after it, up to `argsz`. That to every other operation is exactly its
-structure. A client fails the request with `EPROTO` when a successful reply
+after it, up to `argsz`. That to `UPCIE_IPC_OP_CHANNEL_CREATE` is its
+structure and MAY carry a payload of the domain's after it. That to every
+other operation is exactly its structure. A client fails the request with `EPROTO` when a successful reply
 is shorter than that, or longer than the room it made for the reply.
 
 A failed command is answered with `UPCIE_IPC_HDR_FLAG_ERROR` and a positive
@@ -1187,8 +1188,9 @@ tries what spares the other clients, as aborting only that client's queues.
 Failing that, the server stops all of the device's DMA, as by clearing Bus
 Master Enable in the command register or by a function reset, marks the
 device with `UPCIE_IPC_DEV_FLAG_FAILED` in the status, and answers
-`UPCIE_IPC_OP_DEVICE_GET_REGION_INFO`, `UPCIE_IPC_OP_ATTACH`,
-`UPCIE_IPC_OP_DMA_MAP` and `UPCIE_IPC_OP_CHANNEL_CREATE` for the device with
+`UPCIE_IPC_OP_DEVICE_GET_REGION_INFO`, `UPCIE_IPC_OP_DEVICE_REGION_EXPORT`,
+`UPCIE_IPC_OP_ATTACH`, `UPCIE_IPC_OP_DMA_MAP` and
+`UPCIE_IPC_OP_CHANNEL_CREATE` for the device with
 `EIO` until a reset succeeds, or until the server sets the device up again
 itself and clears the flag, as it answers a `DOMAIN` command that acts on
 the device, as section 6 says. Either way the server then unmaps and frees the
@@ -1479,7 +1481,9 @@ mapping made with `UPCIE_IPC_OP_DMA_MAP`, an allocation from the heap, or
 memory of the server's own, such as memory of the device, that its domain
 gives the client. The replies to `UPCIE_IPC_OP_DMA_MAP` and
 `UPCIE_IPC_OP_HEAP_ALLOC` give the handle, and a domain gives the handles of
-its own memory in its replies. A mapping the client reported is no region. A
+its own memory in its replies. The reply to `UPCIE_IPC_OP_MAP_REPORT` gives
+the handle of a mapping the client reported, which `UPCIE_IPC_OP_DMA_UNMAP`
+does not remove. A
 handle is never zero, so zero names no region, and it is opaque to the
 client. A server MUST NOT give a client the same handle for two regions, also
 after the first one is gone. How the device reaches a region is the server's

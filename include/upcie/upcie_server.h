@@ -345,7 +345,7 @@ upcie_server_error_text_put(struct upcie_server_conn *conn, struct upcie_ipc_hdr
 /**
  * A mapping, a heap allocation or memory of the domain's, kept for a client
  *
- * Each is a region, but a mapping the client reported, and is named by its
+ * Each is a region, a mapping the client reported too, and is named by its
  * handle: the generation in region_state and its slot. region_state holds the
  * generation in bits 32 to 63, UPCIE_SERVER_REGION_VALID, and the holds on
  * the region, and is accessed atomically, since the domain holds a region
