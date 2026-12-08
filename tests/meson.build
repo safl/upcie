@@ -75,6 +75,7 @@ thread_test_sources = files(
   'test_upcie_server.c',
   'test_upcie_server_fuzz.c',
   'test_upcie_server_hotplug.c',
+  'test_upcie_server_listen.c',
   'test_upcie_server_report.c',
   'test_upcie_server_status.c',
   'test_upcie_ipc_conform.c',

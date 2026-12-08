@@ -2134,6 +2134,10 @@ upcie_server_adopt(struct upcie_server *srv, int sock)
 /**
  * Listen for clients on a unix socket at path, replacing a stale one
  *
+ * The socket is bound to path with ".new" appended and renamed to path once it
+ * listens, so a client never finds path bound but not yet listening. The name
+ * with ".new" must fit in sun_path.
+ *
  * @return 0 on success, negative errno on error
  */
 static inline int
@@ -2142,18 +2146,27 @@ upcie_server_listen(struct upcie_server *srv, const char *path)
 	struct sockaddr_un addr = {.sun_family = AF_UNIX};
 	int sock, err;
 
-	if (!path || (strlen(path) >= sizeof(addr.sun_path)) || (srv->sock >= 0)) {
+	if (!path || (srv->sock >= 0)) {
 		return -EINVAL;
+	}
+	if (snprintf(addr.sun_path, sizeof(addr.sun_path), "%s.new", path) >=
+	    (int)sizeof(addr.sun_path)) {
+		return -ENAMETOOLONG;
 	}
 
 	sock = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
 	if (sock < 0) {
 		return -errno;
 	}
-	snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
-	unlink(path);
-	if (bind(sock, (struct sockaddr *)&addr, sizeof(addr)) || listen(sock, 16)) {
+	unlink(addr.sun_path);
+	if (bind(sock, (struct sockaddr *)&addr, sizeof(addr))) {
 		err = -errno;
+		close(sock);
+		return err;
+	}
+	if (listen(sock, 16) || rename(addr.sun_path, path)) {
+		err = -errno;
+		unlink(addr.sun_path);
 		close(sock);
 		return err;
 	}
