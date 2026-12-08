@@ -317,7 +317,31 @@ test_region_info(void *UPCIE_UNUSED(arg), uint32_t UPCIE_UNUSED(dev_index),
 
 #define SERVER_EXPORT_NBYTES 4096 ///< The domain exports the first page of BAR0 alone
 
+static int g_exported = -1; ///< The server's copy of the last dma-buf it exported
+static struct stat g_exported_st;
 
+static int
+test_region_export(void *UPCIE_UNUSED(arg), struct upcie_server_conn *UPCIE_UNUSED(conn),
+		   uint32_t UPCIE_UNUSED(dev_index), uint32_t index, uint64_t offset,
+		   uint64_t nbytes, int *fd)
+{
+	struct stat st;
+
+	if ((g_exported >= 0) && !fstat(g_exported, &st) && (st.st_ino == g_exported_st.st_ino) &&
+	    (st.st_dev == g_exported_st.st_dev)) {
+		g_counts.exports_left_open += 1;
+	}
+	if ((index != VFIO_PCI_BAR0_REGION_INDEX) || (offset + nbytes > SERVER_EXPORT_NBYTES)) {
+		return -EACCES;
+	}
+	*fd = memfd_create("upcie-test-export", MFD_CLOEXEC);
+	if ((*fd < 0) || ftruncate(*fd, (off_t)nbytes) || fstat(*fd, &g_exported_st)) {
+		return -EIO;
+	}
+	g_exported = *fd;
+
+	return 0;
+}
 
 static int
 test_reset(void *UPCIE_UNUSED(arg), uint32_t UPCIE_UNUSED(dev_index))
@@ -464,6 +488,7 @@ serve(void)
 		.observable = 1,
 		.handle = test_handle,
 		.region_info = test_region_info,
+		.region_export = test_region_export,
 		.reset = test_reset,
 		.release = test_release,
 		.attach = test_attach,
@@ -789,7 +814,153 @@ test_region_needs_attach(void)
 	return 0;
 }
 
+/**
+ * A client attached to the device gets a dma-buf of a range the domain
+ * exports, and keeps it after the connection closes
+ */
+static int
+test_a_region_range_is_exported(void)
+{
+	static uint8_t buf[SERVER_MSG_NBYTES_MAX];
+	struct upcie_ipc_region_export flagged = {
+		.hdr = {.op = UPCIE_IPC_OP_DEVICE_REGION_EXPORT, .nbytes = sizeof(flagged)},
+		.index = VFIO_PCI_BAR0_REGION_INDEX,
+		.flags = 1,
+		.nbytes = 4096};
+	struct {
+		uint32_t dev_index;
+		uint32_t index;
+		uint64_t offset;
+		uint64_t nbytes;
+		int expected;
+	} cases[] = {
+		{0, VFIO_PCI_BAR0_REGION_INDEX, 0, SERVER_EXPORT_NBYTES, 0},
+		{0, VFIO_PCI_BAR0_REGION_INDEX, 1024, 1024, 0},
+		{0, VFIO_PCI_BAR0_REGION_INDEX, 0, SERVER_EXPORT_NBYTES + 1, -EACCES},
+		{0, VFIO_PCI_BAR1_REGION_INDEX, 0, 4096, -EACCES},
+		{0, VFIO_PCI_BAR0_REGION_INDEX, 0, 0, -EINVAL},
+		{0, VFIO_PCI_BAR0_REGION_INDEX, UINT64_MAX, 2, -EINVAL},
+		{1, VFIO_PCI_BAR0_REGION_INDEX, 0, 4096, -ENODEV},
+	};
+	struct upcie_ipc_status *status;
+	struct upcie_ipc_conn conn;
+	int err, fd = -1;
+	struct stat st;
 
+	if (conn_open(&conn)) {
+		return -1;
+	}
+	err = upcie_ipc_conn_region_export(&conn, 0, VFIO_PCI_BAR0_REGION_INDEX, 0, 4096, &fd);
+	if ((err != -EPERM) || (fd != -1)) {
+		printf("# FAILED: export before attach; err(%d)\n", err);
+		return -1;
+	}
+	upcie_ipc_conn_close(&conn);
+	if (conn_open_attached(&conn)) {
+		return -1;
+	}
+	for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+		err = upcie_ipc_conn_region_export(&conn, cases[i].dev_index, cases[i].index,
+						   cases[i].offset, cases[i].nbytes, &fd);
+		if (err != cases[i].expected) {
+			printf("# FAILED: case %zu; err(%d) expected(%d)\n", i, err,
+			       cases[i].expected);
+			return -1;
+		}
+		if (err) {
+			continue;
+		}
+		if (fstat(fd, &st) || (st.st_size != (off_t)cases[i].nbytes)) {
+			printf("# FAILED: case %zu; the dma-buf is not the range\n", i);
+			return -1;
+		}
+		close(fd);
+	}
+	err = upcie_ipc_conn_request(&conn, &flagged.hdr, sizeof(flagged), NULL, 0, NULL, NULL);
+	if (err != -EINVAL) {
+		printf("# FAILED: flags set; err(%d)\n", err);
+		return -1;
+	}
+	err = upcie_ipc_conn_region_export(&conn, 0, VFIO_PCI_BAR0_REGION_INDEX, 0, 4096, &fd);
+	status = conn_status(&conn, buf, sizeof(buf));
+	if (err || !status || status_counts(status)->exports_left_open) {
+		printf("# FAILED: the server kept an exported dma-buf; err(%d)\n", err);
+		return -1;
+	}
+	upcie_ipc_conn_close(&conn);
+	if (fstat(fd, &st) || (st.st_size != 4096)) {
+		printf("# FAILED: the dma-buf went with the connection\n");
+		return -1;
+	}
+	close(fd);
+
+	return 0;
+}
+
+/**
+ * Without a domain that exports, EXPORT is not served; a mediated client may
+ * not export, nor a client of a failed device, nor one that takes no
+ * descriptor
+ */
+static int
+test_an_export_is_checked(void)
+{
+	static struct upcie_server srv;
+	struct upcie_device dev = {.backend = UPCIE_IPC_BACKEND_UIO, .device_fd = -1};
+	struct upcie_ipc_region_export ex = {.hdr = {.op = UPCIE_IPC_OP_DEVICE_REGION_EXPORT,
+						     .nbytes = sizeof(ex),
+						     .flags = UPCIE_IPC_HDR_TYPE_COMMAND},
+					     .index = VFIO_PCI_BAR0_REGION_INDEX,
+					     .nbytes = 4096};
+	struct upcie_server_conn *conn = &srv.conns[0];
+	int reply_fds[UPCIE_IPC_FDS_MAX];
+	uint32_t reply_nfds = 0;
+	int n, ret = -1;
+
+	if (upcie_server_init(&srv)) {
+		return -1;
+	}
+	srv.ndevs = 1;
+	conn->arranged = 1;
+	conn->devs = 1;
+	conn->fds_max = UPCIE_IPC_FDS_MAX;
+
+	n = upcie_server_dispatch(&srv, conn, &ex.hdr, NULL, 0, reply_fds, &reply_nfds);
+	if (n != -EOPNOTSUPP) {
+		printf("# FAILED: no region_export; n(%d)\n", n);
+		goto out;
+	}
+	srv.domain.region_export = test_region_export;
+	conn->mediated = 1;
+	n = upcie_server_dispatch(&srv, conn, &ex.hdr, NULL, 0, reply_fds, &reply_nfds);
+	conn->mediated = 0;
+	if (n != -EPERM) {
+		printf("# FAILED: a mediated client; n(%d)\n", n);
+		goto out;
+	}
+	srv.devs[0].status.flags = UPCIE_IPC_DEV_FLAG_FAILED;
+	n = upcie_server_dispatch(&srv, conn, &ex.hdr, NULL, 0, reply_fds, &reply_nfds);
+	srv.devs[0].status.flags = 0;
+	if (n != -EIO) {
+		printf("# FAILED: a failed device; n(%d)\n", n);
+		goto out;
+	}
+	conn->fds_max = 0;
+	n = upcie_server_dispatch(&srv, conn, &ex.hdr, NULL, 0, reply_fds, &reply_nfds);
+	conn->fds_max = UPCIE_IPC_FDS_MAX;
+	if ((n != -EMSGSIZE) || reply_nfds) {
+		printf("# FAILED: no room for the dma-buf; n(%d)\n", n);
+		goto out;
+	}
+	if (upcie_device_region_export(&dev, VFIO_PCI_BAR0_REGION_INDEX, 0, 4096) != -EOPNOTSUPP) {
+		printf("# FAILED: an export through uio\n");
+		goto out;
+	}
+	ret = 0;
+out:
+	upcie_server_term(&srv);
+	return ret;
+}
 
 /**
  * A client detaches from a device marked failed, which the server answers EIO
@@ -2640,6 +2811,8 @@ main(void)
 		{"attach_passes_heap_and_aspace", test_attach_passes_heap_and_aspace},
 		{"heap_memory_belongs_to_its_client", test_heap_memory_belongs_to_its_client},
 		{"region_needs_attach", test_region_needs_attach},
+		{"a_region_range_is_exported", test_a_region_range_is_exported},
+		{"an_export_is_checked", test_an_export_is_checked},
 		{"device_info_carries_capabilities", test_device_info_carries_capabilities},
 		{"notices_wait_in_the_outbox", test_notices_wait_in_the_outbox},
 		{"droppable_notices_are_dropped", test_droppable_notices_are_dropped},
