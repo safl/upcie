@@ -207,16 +207,17 @@ cli_untrusted_dirs(const char *path, char *why, size_t why_len)
  * upcie often runs as root, so it runs a program, or reads a '<name>.extension', only when the
  * file 'fd' has open, and every directory from it to /, as named by 'path' and as resolved, belong
  * to root or the user running upcie, and only they and their groups can write them, so a build
- * tree made under umask 002 still runs. The checks are of the open file, so that the caller uses
- * the file that passed them.
+ * tree made under umask 002 still runs. Since no other user can write a directory on the resolved
+ * path, no other user can replace the file at 'real' between the check and its use.
+ *
+ * @param real Set to the resolved path of the file, PATH_MAX bytes
  *
  * @return 0 when the file passes, otherwise a negative errno, and why in 'why'
  */
 static int
-cli_untrusted(int fd, const char *path, char *why, size_t why_len)
+cli_untrusted(int fd, const char *path, char *real, char *why, size_t why_len)
 {
 	char named[PATH_MAX];
-	char real[PATH_MAX];
 	char link[64];
 	struct stat st;
 	ssize_t len;
@@ -234,7 +235,7 @@ cli_untrusted(int fd, const char *path, char *why, size_t why_len)
 	}
 
 	snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
-	len = readlink(link, real, sizeof(real) - 1);
+	len = readlink(link, real, PATH_MAX - 1);
 	if (len < 0 || fstat(fd, &st)) {
 		err = errno;
 		snprintf(why, why_len, "cannot resolve '%s': %s", path, strerror(err));
@@ -257,17 +258,17 @@ static int
 cli_run(const char *path, char *argv0, int argc, char **argv)
 {
 	char why[PATH_MAX + 256];
+	char real[PATH_MAX];
 	char **nargv;
 	int err, fd;
 
-	// Not O_CLOEXEC: the interpreter of a script opens the script through /dev/fd/<fd>
-	fd = open(path, O_PATH);
+	fd = open(path, O_PATH | O_CLOEXEC);
 	if (fd < 0) {
 		err = errno;
 		fprintf(stderr, "upcie: cannot open '%s': %s\n", path, strerror(err));
 		return 1;
 	}
-	if (cli_untrusted(fd, path, why, sizeof(why))) {
+	if (cli_untrusted(fd, path, real, why, sizeof(why))) {
 		fprintf(stderr, "upcie: not running '%s': %s\n", path, why);
 		close(fd);
 		return 1;
@@ -283,7 +284,8 @@ cli_run(const char *path, char *argv0, int argc, char **argv)
 		nargv[i + 1] = argv[i];
 	}
 
-	fexecve(fd, nargv, environ);
+	// By its resolved path, so that a script finds its own files from $0
+	execv(real, nargv);
 	err = errno;
 	fprintf(stderr, "upcie: cannot run '%s': %s\n", path, strerror(err));
 	free(nargv);
@@ -465,6 +467,7 @@ cli_extension_read(const char *name, char *section, size_t section_len, char *de
 {
 	char why[PATH_MAX + 256];
 	char path[PATH_MAX];
+	char real[PATH_MAX];
 	char line[512];
 	FILE *fp;
 
@@ -477,7 +480,7 @@ cli_extension_read(const char *name, char *section, size_t section_len, char *de
 	if (!fp) {
 		return -ENOENT;
 	}
-	if (cli_untrusted(fileno(fp), path, why, sizeof(why))) {
+	if (cli_untrusted(fileno(fp), path, real, why, sizeof(why))) {
 		fprintf(stderr, "upcie: not reading '%s': %s\n", path, why);
 		fclose(fp);
 		return -ENOENT;

@@ -110,6 +110,16 @@ def main():
             proc,
         )
 
+        program(execdir, "upcie-where", '#!/bin/sh\necho "$0"\n')
+        proc = run(upcie, ["where"], env)
+        fails += check(
+            "a program runs by its resolved path, so that a script finds its own files from $0",
+            proc.returncode == 0
+            and proc.stdout.strip() == os.path.realpath(os.path.join(execdir, "upcie-where")),
+            proc,
+        )
+        os.remove(os.path.join(execdir, "upcie-where"))
+
         proc = run(upcie, [], env)
         fails += check(
             "the overview lists an extension under its section, without control characters",
