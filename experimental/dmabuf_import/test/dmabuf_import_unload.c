@@ -1,27 +1,25 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * dmabuf_import_unload - what a legacy import holds after the process is gone
- * ==========================================================================
+ * dmabuf_import_unload - what an import holds after the process is gone
+ * =====================================================================
  *
- * DMABUF_IMPORT_ATTACH keys its imports in a table that outlives the file they
- * were made on, so a process that exits without a DETACH leaves its import
- * standing and the exporter's memory pinned. Only module unload can release it,
- * and unload used to release nothing: the descriptors were left in the tree and
- * their attachments left pointing at importer_ops in module text that rmmod
- * then freed.
+ * An import belongs to the open of the device it was made on, so a process
+ * that exits without a DETACH gives it back when the kernel closes the file.
+ * DMABUF_IMPORT_ATTACH used to keep its imports in a table that outlived the
+ * file, which left the exporter's memory pinned until the module was unloaded.
  *
- * This attaches a large buffer with the legacy ioctl and exits without
- * detaching, so the import is standing when it returns. It cannot check the
- * outcome itself, since that needs the module unloaded, so the caller does:
+ * This attaches a large buffer with DMABUF_IMPORT_ATTACH and exits without
+ * detaching. It cannot check the outcome itself, since that is only visible
+ * once the process is gone, so the caller does:
  *
  *   A=$(awk '/MemAvailable/{print $2}' /proc/meminfo)
  *   ./dmabuf_import_unload
- *   B=$(awk '/MemAvailable/{print $2}' /proc/meminfo)   # A-B is the buffer
+ *   B=$(awk '/MemAvailable/{print $2}' /proc/meminfo)
  *   rmmod dmabuf_import
- *   C=$(awk '/MemAvailable/{print $2}' /proc/meminfo)   # C-B must be too
+ *   C=$(awk '/MemAvailable/{print $2}' /proc/meminfo)   # C-B must be near zero
  *
- * C-B near zero is the bug: the memory is pinned for as long as the machine is
- * up, with nothing left that could free it.
+ * C-B near the buffer's size is the bug: the module held the buffer after the
+ * process was gone. A-B alone is a poor measure on a busy machine.
  *
  * Target-side (needs the stock /dev/udmabuf for UDMABUF_CREATE and the module
  * at /dev/dmabuf_import). /dev/udmabuf caps a buffer at size_limit_mb, 64 by
