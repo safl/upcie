@@ -1,0 +1,22 @@
+# xNVMe's cijoe tests, run by tasks/xnvme.yaml, against the guest's controller
+#
+# Pair with a release and an IOMMU mode, as for tasks/test.yaml. The devices
+# are the two controllers rigs/upcie-nvme.toml gives the guest; the test of a
+# case runs only when the device carries every label the case asks for. A HOMI
+# server serves every device labelled "pcie", so the second controller is what
+# lets test_homi_upcie_ipc.py check a dma-buf through two controllers.
+
+[xnvme.repository]
+path = "{{ local.env.HOME }}/git/xnvme"
+
+[[devices]]
+uri = "0000:01:00.0"
+nsid = 1
+labels = ["dev", "pcie", "nvm"]
+driver_attachment = "userspace"
+
+[[devices]]
+uri = "0000:02:00.0"
+nsid = 1
+labels = ["dev", "pcie", "nvm"]
+driver_attachment = "userspace"
