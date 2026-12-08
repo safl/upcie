@@ -49,6 +49,8 @@ test_sources = files(
   'test_debug_errno.c',
   'test_dmamem_heap_enomem.c',
   'test_upcie_device.c',
+  'test_upcie_aspace.c',
+  'test_upcie_aspace_nvme.c',
 )
 
 incdir = include_directories('../include')
@@ -76,6 +78,7 @@ hwfree_tests = [
   'test_debug_errno',
   'test_dmamem_heap_enomem',
   'test_upcie_device',
+  'test_upcie_aspace',
   'test_dmamem_memfd_unmapped',
   'test_dmamem_udmabuf',
   'test_vfio_map_region_at',
