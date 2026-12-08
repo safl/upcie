@@ -801,6 +801,84 @@ test_command_before_version_is_refused(void)
 	return session_end(&s);
 }
 
+static int
+test_status_lists_reported_mappings(void)
+{
+	static uint8_t buf[UPCIE_IPC_MSG_NBYTES_MAX];
+	struct upcie_ipc_map_report rep = {.kind = UPCIE_IPC_MAP_KIND_HOST};
+	struct upcie_ipc_status *status = NULL;
+	struct upcie_ipc_status_dev *dev;
+	struct upcie_ipc_status_client *client;
+	struct upcie_ipc_status_map *map;
+	struct upcie_ipc_conn conn = {0};
+	size_t status_nbytes = 0;
+	struct session s;
+	int err;
+
+	if (session_open(&s, &conn, SERVE_CURRENT)) {
+		return -1;
+	}
+
+	for (int i = 0; i < 2; ++i) {
+		rep.iova = 0x100000000ULL + i * 0x200000ULL;
+		rep.nbytes = 0x200000ULL;
+		err = upcie_ipc_conn_map_report(&conn, &rep);
+		if (err) {
+			printf("# FAILED: upcie_ipc_conn_map_report(); err(%d)\n", err);
+			return -1;
+		}
+	}
+	rep.iova = 0x100000000ULL;
+	rep.removed = 1;
+	err = upcie_ipc_conn_map_report(&conn, &rep);
+	if (err) {
+		printf("# FAILED: upcie_ipc_conn_map_report(removed); err(%d)\n", err);
+		return -1;
+	}
+	err = upcie_ipc_conn_map_report(&conn, &rep);
+	if (err != -ENOENT) {
+		printf("# FAILED: removing a mapping twice; err(%d)\n", err);
+		return -1;
+	}
+
+	err = upcie_ipc_conn_status(&conn, buf, sizeof(buf), &status, &status_nbytes);
+	if (err) {
+		printf("# FAILED: upcie_ipc_conn_status(); err(%d)\n", err);
+		return -1;
+	}
+	if ((status->ndevs != 1) || (status->naspaces != 1) || (status->nmaps != 2) ||
+	    (status->nclients != 1) || (status->pid != s.pid)) {
+		printf("# FAILED: status has ndevs(%u) naspaces(%u) nmaps(%u) nclients(%u) "
+		       "pid(%d)\n",
+		       status->ndevs, status->naspaces, status->nmaps, status->nclients,
+		       status->pid);
+		return -1;
+	}
+
+	dev = upcie_ipc_status_entry(status, UPCIE_IPC_STATUS_PART_DEV, 0);
+	map = upcie_ipc_status_entry(status, UPCIE_IPC_STATUS_PART_MAP, 1);
+	client = upcie_ipc_status_entry(status, UPCIE_IPC_STATUS_PART_CLIENT, 0);
+	if (strcmp(dev->bdf, "0000:00:00.0") || (dev->device_id != 0x11e8) ||
+	    (map->kind != UPCIE_IPC_MAP_KIND_HOST) || (map->iova != 0x100200000ULL) ||
+	    (map->client != client->id) || (client->nmaps[UPCIE_IPC_MAP_KIND_HOST] != 1) ||
+	    (client->map_nbytes[UPCIE_IPC_MAP_KIND_HOST] != 0x200000ULL)) {
+		printf("# FAILED: status entries do not match what was reported\n");
+		return -1;
+	}
+	if (upcie_ipc_status_entry(status, UPCIE_IPC_STATUS_PART_MAP, 2)) {
+		printf("# FAILED: an entry past nmaps\n");
+		return -1;
+	}
+	if ((status->domain_nbytes != sizeof(SERVER_BLOB)) ||
+	    memcmp((uint8_t *)status + status->nbytes, SERVER_BLOB, sizeof(SERVER_BLOB))) {
+		printf("# FAILED: the domain blob did not follow the entries\n");
+		return -1;
+	}
+
+	upcie_ipc_conn_close(&conn);
+	s.sock = -1;
+	return session_end(&s);
+}
 
 static int
 test_domain_echoes_long_messages_and_fds(void)
@@ -1562,6 +1640,7 @@ main(void)
 		{"cut_messages_are_refused", test_cut_messages_are_refused},
 		{"short_status_entries_read_as_zero", test_short_status_entries_read_as_zero},
 		{"command_before_version_is_refused", test_command_before_version_is_refused},
+		{"status_lists_reported_mappings", test_status_lists_reported_mappings},
 		{"domain_echoes_long_messages_and_fds", test_domain_echoes_long_messages_and_fds},
 		{"more_descriptors_than_agreed_are_refused",
 		 test_more_descriptors_than_agreed_are_refused},
