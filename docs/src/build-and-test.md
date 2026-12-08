@@ -46,11 +46,13 @@ The guest is booted by the rig scripts of
 [systems-devenv](https://github.com/refenv/systems-devenv), whose host container
 carries QEMU, cijoe and those scripts; CI runs the guest jobs in it. A rig is a
 cijoe config giving the guest's PCIe topology and devices. uPCIe's own,
-`upcie-nvme`, has the one NVMe controller the tests drive, at `0000:01:00.0`;
-systems-devenv's, under `/opt/systems-devenv/rigs` in the container, add PCIe
-switches, an emulated GPU and NIC, and more controllers. The default guest image
-is a [nosi](https://github.com/refenv/nosi) build, which already ships the
-`devbind`, `hugepages`, and `iommu` tools the test-suite uses.
+`upcie-nvme`, has the NVMe controller the tests drive, at `0000:01:00.0`, and a
+second at `0000:02:00.0` with a 64 MiB controller memory buffer, which
+`test_dmamem_vfio_bar.py` maps as device memory; systems-devenv's, under
+`/opt/systems-devenv/rigs` in the container, add PCIe switches, an emulated GPU
+and NIC, and more controllers. The default guest image is a
+[nosi](https://github.com/refenv/nosi) build, which already ships the `devbind`,
+`hugepages`, and `iommu` tools the test-suite uses.
 
 `make guest` brings the guest up, `make deploy` builds and installs uPCIe on it,
 and `make test` runs the suite. `make verify` chains all three across both IOMMU
