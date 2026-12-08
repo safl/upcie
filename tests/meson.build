@@ -30,6 +30,7 @@ test_sources = files(
   'test_upcie_ring_alone.c',
   'test_upcie_mem.c',
   'test_upcie_ipc_mem.c',
+  'test_upcie_server_nvme.c',
   'test_dmamem_iommu_map_pa_unwind.c',
   'test_upcie_device.c',
   'test_upcie_aspace.c',
