@@ -1804,6 +1804,41 @@ upcie_server_release_finish(struct upcie_server *srv, struct upcie_server_conn *
 	}
 }
 
+/**
+ * Finish the release of the clients whose regions were held when they went
+ *
+ * Their mappings, channels and slots were kept. The domain calls this after it
+ * puts the last hold on such a client's memory and no longer uses its
+ * channels, as after deleting a queue that held the memory. Takes the base's
+ * lock, or runs under it when called from a callback, as from stop or reset.
+ *
+ * @return The number of clients whose release was finished, or a negative
+ *         errno of pthread_mutex_lock()
+ */
+static inline int
+upcie_server_reclaim(struct upcie_server *srv)
+{
+	int n = 0, locked;
+
+	locked = pthread_mutex_lock(&srv->lock);
+	if (locked && (locked != EDEADLK)) {
+		return -locked;
+	}
+	for (int i = 0; i < UPCIE_SERVER_CONNS_MAX; ++i) {
+		struct upcie_server_conn *conn = &srv->conns[i];
+
+		if (conn->kept && !conn->stranded && !upcie_server_regions_held(conn)) {
+			conn->kept = 0;
+			upcie_server_release_finish(srv, conn, 0);
+			n += 1;
+		}
+	}
+	if (!locked) {
+		pthread_mutex_unlock(&srv->lock);
+	}
+
+	return n;
+}
 
 /**
  * End a connection and release what its client held
@@ -1823,6 +1858,11 @@ upcie_server_release(struct upcie_server *srv, struct upcie_server_conn *conn)
 	}
 	if (srv->domain.release && (!conn->observer || srv->domain.observable)) {
 		err = srv->domain.release(srv->domain.arg, conn);
+	}
+	if (err == -EINPROGRESS) {
+		conn->owed = 1;
+		conn->closing = 1;
+		return;
 	}
 
 	upcie_server_release_finish(srv, conn, err < 0);
@@ -3055,6 +3095,11 @@ upcie_server_step_locked(struct upcie_server *srv, int fd, short revents)
 
 	upcie_server_fds_close(srv, conn->cred.uid, fds, &nfds);
 
+	if (n == -EINPROGRESS) {
+		conn->owed = 1;
+		conn->owed_cmd = cmd;
+		return 0;
+	}
 	if (cmd.flags & UPCIE_IPC_HDR_FLAG_NO_REPLY) {
 		if (n < 0) {
 			upcie_server_release(srv, conn);
@@ -3118,8 +3163,154 @@ upcie_server_step(struct upcie_server *srv, int fd, short revents)
 	return err;
 }
 
+/**
+ * Do what the owed command does once answered with err: a reset that
+ * succeeded clears the device's failure, and a destroy frees its channel only
+ * when it succeeded, as when answered at once
+ */
+static inline void
+upcie_server_owed_answered(struct upcie_server *srv, struct upcie_server_conn *conn, int err)
+{
+	if (conn->owed_channel) {
+		if (!err) {
+			upcie_server_channel_free(conn->owed_channel);
+		}
+		conn->owed_channel = NULL;
+	}
+	if (!err && !conn->closing && (conn->owed_cmd.op == UPCIE_IPC_OP_DEVICE_RESET) &&
+	    (conn->owed_cmd.dev_index < srv->ndevs)) {
+		srv->devs[conn->owed_cmd.dev_index].status.flags &= ~UPCIE_IPC_DEV_FLAG_FAILED;
+	}
+}
 
+/**
+ * Send the answer a callback owed with -EINPROGRESS
+ *
+ * May be called from any thread, but not from inside a callback, which returns
+ * its answer instead. A reply the client's socket cannot take waits in the
+ * connection's outbox. For a command with UPCIE_IPC_HDR_FLAG_NO_REPLY nothing
+ * is sent.
+ *
+ * @param srv The server
+ * @param conn The connection the answer is owed to
+ * @param reply The reply; its header is filled here from the owed command,
+ *              and nbytes and fds are what is sent
+ * @param nbytes Length of the reply, its header included
+ * @param fds Descriptors to send with it, not closed here, or NULL
+ * @param nfds How many
+ *
+ * @return 0 on success, -EINVAL when nothing is owed on conn, -EMSGSIZE when
+ *         the reply is longer or carries more descriptors than agreed,
+ *         -EDEADLK when called from inside a callback, negative errno when
+ *         sending failed
+ */
+static inline int
+upcie_server_send(struct upcie_server *srv, struct upcie_server_conn *conn,
+		  struct upcie_ipc_hdr *reply, uint32_t nbytes, const int *fds, uint32_t nfds)
+{
+	int refused = 0;
+	int err;
 
+	err = pthread_mutex_lock(&srv->lock);
+	if (err) {
+		return -err;
+	}
+	if (!conn->owed || conn->closing) {
+		pthread_mutex_unlock(&srv->lock);
+		return -EINVAL;
+	}
+	if (conn->owed_cmd.flags & UPCIE_IPC_HDR_FLAG_NO_REPLY) {
+		upcie_server_owed_answered(srv, conn, 0);
+		conn->owed = 0;
+		upcie_server_wake(srv);
+		pthread_mutex_unlock(&srv->lock);
+		return 0;
+	}
+	if ((nbytes < sizeof(*reply)) || (nbytes > conn->msg_nbytes_max) ||
+	    (nfds > conn->fds_max)) {
+		upcie_server_reply_error(reply, &conn->owed_cmd, -EMSGSIZE);
+		nfds = 0;
+		refused = -EMSGSIZE;
+	} else {
+		upcie_server_reply_init(reply, &conn->owed_cmd, nbytes);
+	}
+	// The client is answered with the error, so the command did not succeed
+	upcie_server_owed_answered(srv, conn, refused);
+	reply->nfds = nfds;
+
+	err = upcie_server_out_send(srv, conn, reply, fds, 0);
+	if (err) {
+		shutdown(conn->sock, SHUT_RDWR);
+	}
+	conn->owed = 0;
+	upcie_server_wake(srv);
+	pthread_mutex_unlock(&srv->lock);
+
+	return err ? err : refused;
+}
+
+/**
+ * Finish what a callback owed with -EINPROGRESS, with no payload
+ *
+ * May be called from any thread, but not from inside a callback, which returns
+ * its answer instead. After a release, the base removes the
+ * client's mappings, frees its heap memory and ends the connection, and a
+ * negative err has it stop the client's devices first, as release's own
+ * failure does; after a
+ * command, it replies with err, or with no payload when err is 0. After a
+ * command with UPCIE_IPC_HDR_FLAG_NO_REPLY it sends nothing, and a negative
+ * err ends the connection.
+ *
+ * @param srv The server
+ * @param conn The connection the answer is owed to
+ * @param err 0, or the negative errno the command failed with
+ *
+ * @return 0 on success, -EINVAL when nothing is owed on conn, -EDEADLK when
+ *         called from inside a callback, negative errno when sending failed
+ */
+static inline int
+upcie_server_done(struct upcie_server *srv, struct upcie_server_conn *conn, int err)
+{
+	union {
+		struct upcie_ipc_hdr hdr;
+		uint8_t buf[sizeof(struct upcie_ipc_hdr) + UPCIE_IPC_ERROR_TEXT_NBYTES];
+	} reply;
+	int rc;
+
+	rc = pthread_mutex_lock(&srv->lock);
+	if (rc) {
+		return -rc;
+	}
+	if (!conn->owed) {
+		pthread_mutex_unlock(&srv->lock);
+		return -EINVAL;
+	}
+	upcie_server_owed_answered(srv, conn, err);
+	if (conn->closing) {
+		upcie_server_release_finish(srv, conn, err < 0);
+	} else if (conn->owed_cmd.flags & UPCIE_IPC_HDR_FLAG_NO_REPLY) {
+		if (err) {
+			shutdown(conn->sock, SHUT_RDWR);
+		}
+		conn->owed = 0;
+	} else {
+		if (err) {
+			upcie_server_reply_error(&reply.hdr, &conn->owed_cmd, err);
+			upcie_server_error_text_put(conn, &reply.hdr, sizeof(reply));
+		} else {
+			upcie_server_reply_init(&reply.hdr, &conn->owed_cmd, sizeof(reply.hdr));
+		}
+		rc = upcie_server_out_send(srv, conn, &reply.hdr, NULL, 0);
+		if (rc) {
+			shutdown(conn->sock, SHUT_RDWR);
+		}
+		conn->owed = 0;
+	}
+	upcie_server_wake(srv);
+	pthread_mutex_unlock(&srv->lock);
+
+	return rc;
+}
 
 /**
  * Send a connection a notice, a command of the server's that wants no reply
