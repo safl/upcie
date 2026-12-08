@@ -20,6 +20,7 @@ test_sources = files(
   'test_dmamem_heap.c',
   'test_dmamem_registry.c',
   'test_dmamem_shared_hostmem.c',
+  'test_upcie_mem.c',
   'test_dmamem_iommu_map_pa_unwind.c',
 )
 
@@ -31,6 +32,7 @@ incdir = include_directories('../include')
 hwfree_tests = [
   'test_dmamem_heap',
   'test_dmamem_registry',
+  'test_upcie_mem',
   'test_dmamem_iommu_map_pa_unwind',
 ]
 

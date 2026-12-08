@@ -61,6 +61,7 @@ if not get_option('skip-install')
       'include/upcie/mmio.h',
       'include/upcie/pci.h',
       'include/upcie/upcie.h',
+      'include/upcie/upcie_mem.h',
       'include/upcie/upcie_versions.h',
       'include/upcie/vfioctl.h',
     ],

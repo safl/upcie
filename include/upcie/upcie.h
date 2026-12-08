@@ -93,6 +93,7 @@ extern "C" {
 #include <upcie/dmamem_vaddr.h>
 #include <upcie/dmamem_hostmem.h>
 #include <upcie/dmamem_heap.h>
+#include <upcie/upcie_mem.h>
 
 #ifdef __cplusplus
 }
