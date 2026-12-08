@@ -29,4 +29,15 @@ upcie_perf(int argc, char **argv);
 int
 upcie_conform(int argc, char **argv);
 
+/**
+ * Runs 'upcie env'
+ *
+ * @param argc The number of arguments after 'env'
+ * @param argv The arguments after 'env'
+ *
+ * @return The exit status of the command
+ */
+int
+upcie_env(int argc, char **argv);
+
 #endif

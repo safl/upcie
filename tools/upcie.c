@@ -49,6 +49,7 @@ cli_test(int argc, char **argv);
  */
 static const struct cli_builtin g_cli_builtins[] = {
 	{"conform", "Check a device server against the protocol", upcie_conform},
+	{"env", "Report what a user-space driver on uPCIe depends on", upcie_env},
 	{"perf", "Time IOMMU mappings, heaps and address lookups", upcie_perf},
 	{"test", "Run an installed test program, or list them", cli_test},
 };
@@ -568,9 +569,10 @@ cli_overview(void)
 	cli_row("upcie perf", cli_builtin("perf")->descr);
 	cli_extensions_pr("measure", NULL, 1);
 	printf("\n");
-	if (cli_extensions_pr("host", "Set up the host:", 0)) {
-		printf("\n");
-	}
+	printf("Set up the host:\n");
+	cli_row("upcie env", cli_builtin("env")->descr);
+	cli_extensions_pr("host", NULL, 1);
+	printf("\n");
 	printf("Serve devices:\n");
 	cli_row("upcie conform", cli_builtin("conform")->descr);
 	cli_extensions_pr("serve", NULL, 1);

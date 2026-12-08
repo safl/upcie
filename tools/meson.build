@@ -11,13 +11,13 @@ tools_config_h = configure_file(configuration: tools_conf, output: 'upcie_tools_
 # lookup as a consumer built with NDEBUG runs it
 upcie_bin = executable(
   'upcie',
-  ['upcie.c', 'upcie_conform.c', 'upcie_perf.c', tools_config_h],
+  ['upcie.c', 'upcie_conform.c', 'upcie_env.c', 'upcie_perf.c', tools_config_h],
   include_directories: include_directories('../include'),
   c_args: ['-DNDEBUG'],
   install: not get_option('skip-install'),
 )
 
 # The built-ins of tools/upcie.c, in the order of g_cli_builtins, for the front-end test
-frontend_builtins = ['conform', 'perf', 'test']
+frontend_builtins = ['conform', 'env', 'perf', 'test']
 
 subdir('tests')

@@ -264,6 +264,26 @@ def main():
             proc,
         )
 
+        proc = run(upcie, ["env"], env)
+        ok = proc.returncode == 0
+        keys = ["kernel", "uid", "iommu", "iommufd", "vfio", "vfio_noiommu", "udmabuf"]
+        keys += ["modules", "hugepages", "hugetlbfs", "memlock"]
+        try:
+            import yaml  # pylint: disable=import-outside-toplevel
+
+            doc = yaml.safe_load(proc.stdout)["upcie_env"]
+            ok = ok and list(doc) == keys
+            ok = ok and all(("hint" in doc[k]) != doc[k]["present"] for k in ["iommufd", "vfio"])
+        except ImportError:
+            ok = ok and all(f"\n  {key}:" in proc.stdout for key in keys)
+        except (KeyError, TypeError, ValueError) as exc:
+            print(f"  {exc!r}")
+            ok = False
+        fails += check("'upcie env' exits 0 and prints every item as YAML", ok, proc)
+
+        proc = run(upcie, ["env", "--nosuch"], env)
+        fails += check("'upcie env' with an argument is a usage error", proc.returncode == 2, proc)
+
         proc = run(upcie, ["conform", "--list-checks"], env)
         names = proc.stdout.split()
         fails += check(
