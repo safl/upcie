@@ -362,6 +362,50 @@ test_failed_shared_lut_leaves_no_fd(void)
 	return 0;
 }
 
+/**
+ * A dmamem wrapping a hugepage allocation carries the allocation's file
+ * descriptor, so that the memory can be shared by it, and leaves it open.
+ */
+static int
+test_hostmem_wrapper_keeps_the_fd(void)
+{
+	struct hostmem_config config = {.hugepgsz = GRAN};
+	struct hostmem_hugepage hp = {0};
+	struct dmamem dmem;
+	uint64_t lut[1] = {0xAAAA000000ULL};
+	int err;
+
+	hp.fd = memfd_create("test_dmamem_registry", 0);
+	assert(hp.fd >= 0);
+	hp.virt = (void *)BASE;
+	hp.size = GRAN;
+	hp.config = &config;
+	hp.nphys = 1;
+	hp.phys_lut = lut;
+
+	err = dmamem_from_hostmem_registry(&dmem, &hp, 0);
+	if (err) {
+		printf("FAILED: dmamem_from_hostmem_registry(); err(%d)\n", err);
+		close(hp.fd);
+		return 1;
+	}
+	if (dmem.fd != hp.fd) {
+		printf("FAILED: the dmamem holds fd(%d), not the hugepages' fd(%d)\n", dmem.fd,
+		       hp.fd);
+		close(hp.fd);
+		return 1;
+	}
+
+	dmamem_destroy(&dmem);
+	if (fcntl(hp.fd, F_GETFD) == -1) {
+		printf("FAILED: dmamem_destroy() closed the hugepages' fd\n");
+		return 1;
+	}
+	close(hp.fd);
+
+	return 0;
+}
+
 int
 main(void)
 {
@@ -387,6 +431,9 @@ main(void)
 		return 1;
 	}
 	if (test_failed_shared_lut_leaves_no_fd()) {
+		return 1;
+	}
+	if (test_hostmem_wrapper_keeps_the_fd()) {
 		return 1;
 	}
 

@@ -33,6 +33,12 @@ def test_dmamem_memfd_pages(cijoe):
     run_nodev(cijoe, "test_dmamem_memfd_pages")
 
 
+def test_dmamem_hostmem_iommufd(cijoe):
+    """A dmamem wrapping hugepages through an IOAS keeps their file descriptor"""
+
+    run_nodev(cijoe, "test_dmamem_hostmem_iommufd")
+
+
 def test_dmamem_vaddr(cijoe):
     """Caller memory by address, and a range adopted by its IOVA"""
 
