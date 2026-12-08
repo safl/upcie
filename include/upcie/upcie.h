@@ -106,6 +106,7 @@ extern "C" {
 #include <upcie/dmamem_dmabuf_registry.h>
 #include <upcie/upcie_ring.h>
 #include <upcie/upcie_ipc_msg.h>
+#include <upcie/upcie_device.h>
 
 #ifdef __cplusplus
 }
