@@ -51,6 +51,8 @@ extern "C" {
 #include <fcntl.h>
 #include <inttypes.h>
 #include <linux/memfd.h>
+#include <stdarg.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -58,11 +60,15 @@ extern "C" {
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
+#include <sys/un.h>
+#include <poll.h>
 #include <pthread.h>
+#include <time.h>
 #include <unistd.h>
 
 // Linux UAPI
@@ -124,6 +130,7 @@ extern "C" {
  * <upcie/upcie_mem.h> and <upcie/dmamem_iommu_map_pa.h>. */
 #include <upcie/dmamem_dmabuf_registry.h>
 #include <upcie/upcie_ring.h>
+#include <upcie/upcie_ipc_msg.h>
 
 #ifdef __cplusplus
 }
