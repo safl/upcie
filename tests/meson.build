@@ -3,6 +3,7 @@ test_sources = files(
   'test_vfio_map_region_at.c',
   'test_hostmem_shared.c',
   'test_hostmem_heap.c',
+  'test_hostmem_config.c',
   'test_hostmem_dma.c',
   'test_pci_bars.c',
   'test_pci_bar_resize.c',
@@ -56,6 +57,7 @@ incdir = include_directories('../include')
 # pointed at hardware, driven by the tasks under cijoe/.
 hwfree_tests = [
   'test_dmamem_heap',
+  'test_hostmem_config',
   'test_dmamem_registry',
   'test_nvme_qid',
   'test_nvme_cplane_msg',
