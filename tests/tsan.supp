@@ -1,0 +1,16 @@
+# ThreadSanitizer suppressions for the concurrency job in CI
+#
+# The library's accesses to a device are unsynchronised by design, as the other
+# end is a device, not a thread. In the tests a thread stands in for the device,
+# so each access below races with an access of the other side:
+#
+# - mmio_write32() writes a register or a doorbell that the other side reads;
+#   the library writes CC and the doorbells with it, and the thread writes CSTS;
+# - nvme_qpair_enqueue() writes a submission queue entry that the thread reads;
+# - nvme_qpair_reap_cpl() reads a completion queue entry that the thread writes.
+#
+# An entry applies to a report that has the function on one of its stacks. The
+# job builds with --buildtype=debug, which does not inline the three functions.
+race:mmio_write32
+race:nvme_qpair_enqueue
+race:nvme_qpair_reap_cpl
