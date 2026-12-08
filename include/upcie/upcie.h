@@ -62,6 +62,7 @@ extern "C" {
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
+#include <pthread.h>
 #include <unistd.h>
 
 // Linux UAPI
@@ -122,6 +123,7 @@ extern "C" {
 /* EXPERIMENTAL: needs the out-of-tree dmabuf-import DKMS module. Must follow
  * <upcie/upcie_mem.h> and <upcie/dmamem_iommu_map_pa.h>. */
 #include <upcie/dmamem_dmabuf_registry.h>
+#include <upcie/upcie_ring.h>
 
 #ifdef __cplusplus
 }
