@@ -638,10 +638,10 @@ count as the user running `upcie`.
 Bare `upcie` and `upcie --help` print the overview. `upcie --list-cmds`
 prints the commands, for one hand-written bash completion script that asks
 `upcie` what to complete. The man-pages are generated from the `--help` of
-each command. `meson.build` stops the configuration when a program installed
-for the front-end has the name of a built-in, and a test checks that the
-built-ins match what `upcie --list-cmds` prints with `UPCIE_EXEC_PATH` set to
-a directory that does not exist.
+each command. A program on the exec path that has the name of a built-in is
+neither run nor listed, since the built-in is found first, and a test checks
+that the built-ins match what `upcie --list-cmds` prints with
+`UPCIE_EXEC_PATH` set to a directory that does not exist.
 
 ### The built-in commands
 
@@ -835,7 +835,7 @@ different xNVMe releases work together until then.
 
 1. uPCIe: merge `pci-dmamem` and `refenv`, and release.
 2. uPCIe: `upcie` with its front-end, and the built-in `perf`. Test: the
-   meson test of the built-in names; and, in the QEMU guests that CI boots
+   front-end test of the built-in names; and, in the QEMU guests that CI boots
    with the IOMMU on, `upcie perf` times the primitives with the guest's
    NVMe controller on `vfio-pci` and prints YAML in which every timing is
    above zero.

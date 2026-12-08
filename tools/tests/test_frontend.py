@@ -148,6 +148,17 @@ def main():
             proc,
         )
 
+        shadow = os.path.join(execdir, f"upcie-{builtins[0]}")
+        program(execdir, f"upcie-{builtins[0]}", "#!/bin/sh\necho shadowed\n")
+        listed = run(upcie, ["--list-cmds"], env)
+        proc = run(upcie, [builtins[0], "--help"], env)
+        fails += check(
+            "a program named like a built-in is neither listed nor run",
+            listed.stdout.split() == builtins + ["hello"] and "shadowed" not in proc.stdout,
+            proc,
+        )
+        os.remove(shadow)
+
         program(execdir, "upcie-plain", "#!/bin/sh\n")
         program(execdir, "upcie-odd", "#!/bin/sh\n")
         with open(os.path.join(extdir, "odd.extension"), "w", encoding="utf-8") as ext:
