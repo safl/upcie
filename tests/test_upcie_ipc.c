@@ -671,6 +671,51 @@ test_a_refused_client_learns_the_minor(void)
 	return session_end(&s);
 }
 
+/**
+ * A successful reply shorter than its operation's structure, or region
+ * information whose argsz claims more than arrived, is refused
+ */
+static int
+test_short_replies_are_refused(void)
+{
+	uint8_t buf[REGION_INFO_NBYTES] = {0};
+	struct upcie_ipc_conn conn = {0};
+	struct session s;
+	int err, fd = -1;
+
+	session_start(&s, SERVE_SHORT_VERSION);
+	err = upcie_ipc_conn_open_sock(&conn, s.sock);
+	if (err != -EPROTO) {
+		printf("# FAILED: a VERSION reply of the header alone; err(%d)\n", err);
+		return -1;
+	}
+	if (session_end(&s)) {
+		return -1;
+	}
+
+	session_start(&s, SERVE_LOW_LIMITS);
+	err = upcie_ipc_conn_open_sock(&conn, s.sock);
+	if (err != -EPROTO) {
+		printf("# FAILED: a VERSION reply with limits below the base; err(%d)\n", err);
+		return -1;
+	}
+	if (session_end(&s)) {
+		return -1;
+	}
+
+	if (session_open(&s, &conn, SERVE_SHORT_REGION_INFO)) {
+		return -1;
+	}
+	err = upcie_ipc_conn_region_info(&conn, 0, VFIO_PCI_BAR0_REGION_INDEX, (void *)buf,
+					 sizeof(buf), &fd);
+	if ((err != -EPROTO) || (fd != -1)) {
+		printf("# FAILED: region info with argsz past what arrived; err(%d) fd(%d)\n", err,
+		       fd);
+		return -1;
+	}
+
+	return session_end(&s);
+}
 
 static int
 test_another_major_version_is_refused(void)
@@ -1045,8 +1090,90 @@ test_observer_reads_and_changes_nothing(void)
 	return session_end(&s);
 }
 
+static int
+test_device_info_and_unknown_device(void)
+{
+	struct vfio_device_info info = {0};
+	struct upcie_ipc_conn conn = {0};
+	struct session s;
+	int err;
+
+	if (session_open(&s, &conn, SERVE_CURRENT)) {
+		return -1;
+	}
+
+	err = upcie_ipc_conn_device_info(&conn, 0, &info, sizeof(info));
+	if (err || (info.num_regions != VFIO_PCI_NUM_REGIONS) ||
+	    (info.num_irqs != VFIO_PCI_NUM_IRQS) || !(info.flags & VFIO_DEVICE_FLAGS_PCI)) {
+		printf("# FAILED: device info; err(%d) regions(%u) irqs(%u) flags(0x%x)\n", err,
+		       info.num_regions, info.num_irqs, info.flags);
+		return -1;
+	}
+	err = upcie_ipc_conn_device_info(&conn, 1, &info, sizeof(info));
+	if (err != -ENODEV) {
+		printf("# FAILED: info of a device the server lacks; err(%d)\n", err);
+		return -1;
+	}
+	err = upcie_ipc_conn_device_reset(&conn, 0);
+	if (err) {
+		printf("# FAILED: reset; err(%d)\n", err);
+		return -1;
+	}
+
+	return session_end(&s);
+}
 
 
+/**
+ * Region information that does not fit says how much room it needs; asked
+ * again with that room, it carries the sparse mmap capability and the BAR's
+ * descriptor
+ */
+static int
+test_region_info_grows_to_argsz(void)
+{
+	uint8_t buf[REGION_INFO_NBYTES] = {0};
+	struct vfio_region_info *info = (void *)buf;
+	struct vfio_region_info_cap_sparse_mmap *sparse;
+	struct upcie_ipc_conn conn = {0};
+	struct session s;
+	struct stat st;
+	int err, fd;
+
+	if (session_open(&s, &conn, SERVE_CURRENT)) {
+		return -1;
+	}
+
+	err = upcie_ipc_conn_region_info(&conn, 0, VFIO_PCI_BAR0_REGION_INDEX, info, sizeof(*info),
+					 &fd);
+	if ((err != -ENOSPC) || (info->argsz != REGION_INFO_NBYTES) || (fd != -1)) {
+		printf("# FAILED: short region info; err(%d) argsz(%u) fd(%d)\n", err, info->argsz,
+		       fd);
+		return -1;
+	}
+
+	err = upcie_ipc_conn_region_info(&conn, 0, VFIO_PCI_BAR0_REGION_INDEX, info, info->argsz,
+					 &fd);
+	if (err || (fd < 0) || !(info->flags & VFIO_REGION_INFO_FLAG_MMAP) ||
+	    (info->size != SERVER_BAR0_NBYTES) || (info->cap_offset != sizeof(*info))) {
+		printf("# FAILED: region info; err(%d) fd(%d) flags(0x%x) cap_offset(%u)\n", err,
+		       fd, info->flags, info->cap_offset);
+		return -1;
+	}
+	sparse = (void *)(buf + info->cap_offset);
+	if ((sparse->header.id != VFIO_REGION_INFO_CAP_SPARSE_MMAP) || (sparse->nr_areas != 1) ||
+	    (sparse->areas[0].offset != 0x2000)) {
+		printf("# FAILED: the sparse mmap capability did not arrive\n");
+		return -1;
+	}
+	if (fstat(fd, &st) || (st.st_size != SERVER_BAR0_NBYTES)) {
+		printf("# FAILED: the descriptor is not the BAR\n");
+		return -1;
+	}
+	close(fd);
+
+	return session_end(&s);
+}
 
 
 /**
@@ -1118,6 +1245,30 @@ test_unterminated_domain_name_is_refused(void)
 	return session_end(&s);
 }
 
+static int
+test_attach_with_unknown_values_is_refused(void)
+{
+	const char *cases[] = {"a good reply", "an unknown aspace_kind", "an unknown iova_policy",
+			       "a bdf with no NUL", "an unknown arrangement"};
+	struct upcie_ipc_attach attach;
+	struct upcie_ipc_conn conn = {0};
+	struct session s;
+	int heap_fd, aspace_fd;
+
+	if (session_open(&s, &conn, SERVE_CURRENT)) {
+		return -1;
+	}
+	for (int i = 0; i < 5; ++i) {
+		int err = upcie_ipc_conn_attach(&conn, 0, &attach, &heap_fd, &aspace_fd);
+
+		if (err != (i ? -EPROTO : 0)) {
+			printf("# FAILED: %s; err(%d)\n", cases[i], err);
+			return -1;
+		}
+	}
+
+	return session_end(&s);
+}
 
 
 /**
@@ -1346,12 +1497,15 @@ main(void)
 	} tests[] = {
 		{"version_agrees_on_the_smaller_limits",
 		 test_version_agrees_on_the_smaller_limits},
+		{"short_replies_are_refused", test_short_replies_are_refused},
 		{"another_major_version_is_refused", test_another_major_version_is_refused},
 		{"another_minor_of_major_0_is_refused", test_another_minor_of_major_0_is_refused},
 		{"a_refused_client_learns_the_minor", test_a_refused_client_learns_the_minor},
 		{"a_refused_peer_learns_why", test_a_refused_peer_learns_why},
 		{"an_observer_must_be_made_one", test_an_observer_must_be_made_one},
 		{"unterminated_domain_name_is_refused", test_unterminated_domain_name_is_refused},
+		{"attach_with_unknown_values_is_refused",
+		 test_attach_with_unknown_values_is_refused},
 		{"cut_messages_are_refused", test_cut_messages_are_refused},
 		{"short_status_entries_read_as_zero", test_short_status_entries_read_as_zero},
 		{"command_before_version_is_refused", test_command_before_version_is_refused},
@@ -1362,6 +1516,8 @@ main(void)
 		{"malformed_headers_are_refused", test_malformed_headers_are_refused},
 		{"notice_arrives_before_the_reply", test_notice_arrives_before_the_reply},
 		{"observer_reads_and_changes_nothing", test_observer_reads_and_changes_nothing},
+		{"device_info_and_unknown_device", test_device_info_and_unknown_device},
+		{"region_info_grows_to_argsz", test_region_info_grows_to_argsz},
 		{"status_of_another_version", test_status_of_another_version},
 		{"info_cap_chain_is_checked", test_info_cap_chain_is_checked},
 		{"a_client_trusts_root_and_itself", test_a_client_trusts_root_and_itself},
