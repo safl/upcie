@@ -99,7 +99,8 @@ hostmem_config_init(struct hostmem_config *config)
 	}
 	config->hugepgsz_shift = upcie_util_shift_from_size(config->hugepgsz);
 
-	config->memfd_flags = MFD_HUGETLB | MFD_CLOEXEC;
+	// F_ADD_SEALS needs MFD_ALLOW_SEALING, to seal the size of a memfd passed to another process
+	config->memfd_flags = MFD_HUGETLB | MFD_CLOEXEC | MFD_ALLOW_SEALING;
 	if (config->hugepgsz == 2 * 1024 * 1024) {
 		config->memfd_flags |= MFD_HUGE_2MB;
 	} else if (config->hugepgsz == 1 * 1024 * 1024 * 1024) {
