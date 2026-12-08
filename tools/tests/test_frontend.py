@@ -137,6 +137,35 @@ def main():
         )
         os.chmod(execdir, 0o755)
 
+        shared = os.path.join(tmp, "shared")
+        os.mkdir(shared)
+        os.chmod(shared, 0o777)
+        shared_exec = os.path.join(shared, "libexec")
+        os.mkdir(shared_exec, 0o755)
+        os.chmod(shared_exec, 0o755)
+        program(shared_exec, "upcie-hello", '#!/bin/sh\necho "hello $*"\n')
+        proc = run(upcie, ["hello"], dict(env, UPCIE_EXEC_PATH=shared_exec))
+        fails += check(
+            "a program under a directory every user can write is not run",
+            proc.returncode == 1 and f"'{shared}' is writable by every user" in proc.stderr,
+            proc,
+        )
+        os.symlink(execdir, os.path.join(shared, "link"))
+        proc = run(upcie, ["hello"], dict(env, UPCIE_EXEC_PATH=os.path.join(shared, "link")))
+        fails += check(
+            "a program named through a directory every user can write is not run",
+            proc.returncode == 1 and f"'{shared}' is writable by every user" in proc.stderr,
+            proc,
+        )
+        os.chmod(shared, 0o777 | stat.S_ISVTX)
+        proc = run(upcie, ["hello", "a"], dict(env, UPCIE_EXEC_PATH=shared_exec))
+        fails += check(
+            "a program under a sticky directory every user can write runs",
+            proc.returncode == 0 and proc.stdout.strip() == "hello a",
+            proc,
+        )
+        os.chmod(shared, 0o755)
+
         os.chmod(os.path.join(execdir, "upcie-hello"), 0o757)
         proc = run(upcie, ["hello"], env)
         fails += check(

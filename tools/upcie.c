@@ -16,6 +16,7 @@
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -139,74 +140,63 @@ cli_trusted_id(unsigned long id, unsigned long self, const char *sudo_var)
 	return !errno && !*end && id == sudo_id;
 }
 
+/**
+ * Checks the owner and the write permissions in 'st' of the file or directory at 'path'. A
+ * symbolic link is checked only for its owner. An 'ancestor', a directory above the one holding
+ * the file, may be writable by others when it is sticky, as /tmp is, since then only the owner of
+ * an entry, of the directory, or root can rename or remove it.
+ */
 static int
-cli_untrusted_path(const char *path, char *why, size_t why_len)
+cli_untrusted_st(const char *path, const struct stat *st, bool ancestor, char *why, size_t why_len)
 {
-	struct stat st;
-
-	if (stat(path, &st)) {
-		int err = errno;
-
-		snprintf(why, why_len, "cannot stat '%s': %s", path, strerror(err));
-		return -err;
-	}
-	if (!cli_trusted_id(st.st_uid, geteuid(), "SUDO_UID")) {
+	if (!cli_trusted_id(st->st_uid, geteuid(), "SUDO_UID")) {
 		snprintf(why, why_len,
 			 "'%s' is owned by uid %lu, neither root nor the user running upcie", path,
-			 (unsigned long)st.st_uid);
+			 (unsigned long)st->st_uid);
 		return -EPERM;
 	}
-	if (st.st_mode & S_IWOTH) {
+	if (S_ISLNK(st->st_mode) || (ancestor && (st->st_mode & S_ISVTX))) {
+		return 0;
+	}
+	if (st->st_mode & S_IWOTH) {
 		snprintf(why, why_len, "'%s' is writable by every user", path);
 		return -EPERM;
 	}
-	if ((st.st_mode & S_IWGRP) && !cli_trusted_id(st.st_gid, getegid(), "SUDO_GID")) {
+	if ((st->st_mode & S_IWGRP) && !cli_trusted_id(st->st_gid, getegid(), "SUDO_GID")) {
 		snprintf(why, why_len, "'%s' is writable by the group %lu", path,
-			 (unsigned long)st.st_gid);
+			 (unsigned long)st->st_gid);
 		return -EPERM;
 	}
 
 	return 0;
 }
 
-static void
-cli_dirname(const char *path, char *dir, size_t dir_len)
-{
-	const char *slash = strrchr(path, '/');
-
-	if (!slash) {
-		snprintf(dir, dir_len, ".");
-		return;
-	}
-	snprintf(dir, dir_len, "%.*s", slash == path ? 1 : (int)(slash - path), path);
-}
-
 /**
- * upcie often runs as root, so it runs a program, or reads a '<name>.extension', only when the
- * file and its directory, as named and as resolved, belong to root or the user running upcie, and
- * only they and their groups can write them, so a build tree made under umask 002 still runs
- *
- * @return 0 when 'path' passes, otherwise a negative errno, and why in 'why'
+ * Checks, with lstat(), every directory of the absolute 'path' from the one holding the file up
+ * to /, so that no user who is not trusted can rename an entry on the way to the file
  */
 static int
-cli_untrusted(const char *path, char *why, size_t why_len)
+cli_untrusted_dirs(const char *path, char *why, size_t why_len)
 {
-	char real[PATH_MAX];
-	char dirs[2][PATH_MAX];
-	const char *checked[3] = {dirs[0], real, dirs[1]};
+	char dir[PATH_MAX];
+	char *slash;
 
-	if (!realpath(path, real)) {
-		int err = errno;
+	snprintf(dir, sizeof(dir), "%s", path);
+	for (bool ancestor = false; (slash = strrchr(dir, '/')); ancestor = true) {
+		struct stat st;
+		int err;
 
-		snprintf(why, why_len, "cannot resolve '%s': %s", path, strerror(err));
-		return -err;
-	}
-	cli_dirname(path, dirs[0], sizeof(dirs[0]));
-	cli_dirname(real, dirs[1], sizeof(dirs[1]));
-	for (int i = 0; i < 3; ++i) {
-		int err = cli_untrusted_path(checked[i], why, why_len);
-
-		if (err) {
+		slash[slash == dir ? 1 : 0] = '\0';
+		for (size_t len = strlen(dir); len > 1 && dir[len - 1] == '/'; --len) {
+			dir[len - 1] = '\0';
+		}
+		if (lstat(dir, &st)) {
+			err = errno;
+			snprintf(why, why_len, "cannot stat '%s': %s", dir, strerror(err));
+			return -err;
+		}
+		err = cli_untrusted_st(dir, &st, ancestor, why, why_len);
+		if (err || !strcmp(dir, "/")) {
 			return err;
 		}
 	}
@@ -214,20 +204,79 @@ cli_untrusted(const char *path, char *why, size_t why_len)
 	return 0;
 }
 
+/**
+ * upcie often runs as root, so it runs a program, or reads a '<name>.extension', only when the
+ * file 'fd' has open, and every directory from it to /, as named by 'path' and as resolved, belong
+ * to root or the user running upcie, and only they and their groups can write them, so a build
+ * tree made under umask 002 still runs. The checks are of the open file, so that the caller uses
+ * the file that passed them.
+ *
+ * @return 0 when the file passes, otherwise a negative errno, and why in 'why'
+ */
+static int
+cli_untrusted(int fd, const char *path, char *why, size_t why_len)
+{
+	char named[PATH_MAX];
+	char real[PATH_MAX];
+	char link[64];
+	struct stat st;
+	ssize_t len;
+	int err;
+
+	if (path[0] == '/') {
+		snprintf(named, sizeof(named), "%s", path);
+	} else if (!getcwd(named, sizeof(named)) ||
+		   strlen(named) + 1 + strlen(path) >= sizeof(named)) {
+		snprintf(why, why_len, "cannot resolve '%s'", path);
+		return -ENAMETOOLONG;
+	} else {
+		strcat(named, "/");
+		strcat(named, path);
+	}
+
+	snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+	len = readlink(link, real, sizeof(real) - 1);
+	if (len < 0 || fstat(fd, &st)) {
+		err = errno;
+		snprintf(why, why_len, "cannot resolve '%s': %s", path, strerror(err));
+		return -err;
+	}
+	real[len] = '\0';
+
+	err = cli_untrusted_st(path, &st, false, why, why_len);
+	if (!err) {
+		err = cli_untrusted_dirs(named, why, why_len);
+	}
+	if (!err) {
+		err = cli_untrusted_dirs(real, why, why_len);
+	}
+
+	return err;
+}
+
 static int
 cli_run(const char *path, char *argv0, int argc, char **argv)
 {
 	char why[PATH_MAX + 256];
 	char **nargv;
-	int err;
+	int err, fd;
 
-	if (cli_untrusted(path, why, sizeof(why))) {
+	// Not O_CLOEXEC: the interpreter of a script opens the script through /dev/fd/<fd>
+	fd = open(path, O_PATH);
+	if (fd < 0) {
+		err = errno;
+		fprintf(stderr, "upcie: cannot open '%s': %s\n", path, strerror(err));
+		return 1;
+	}
+	if (cli_untrusted(fd, path, why, sizeof(why))) {
 		fprintf(stderr, "upcie: not running '%s': %s\n", path, why);
+		close(fd);
 		return 1;
 	}
 	nargv = calloc(argc + 2, sizeof(*nargv));
 	if (!nargv) {
 		fprintf(stderr, "upcie: out of memory\n");
+		close(fd);
 		return 1;
 	}
 	nargv[0] = argv0;
@@ -235,10 +284,11 @@ cli_run(const char *path, char *argv0, int argc, char **argv)
 		nargv[i + 1] = argv[i];
 	}
 
-	execv(path, nargv);
+	fexecve(fd, nargv, environ);
 	err = errno;
 	fprintf(stderr, "upcie: cannot run '%s': %s\n", path, strerror(err));
 	free(nargv);
+	close(fd);
 
 	return 1;
 }
@@ -424,11 +474,11 @@ cli_extension_read(const char *name, char *section, size_t section_len, char *de
 		return -ENOENT;
 	}
 
-	fp = fopen(path, "r");
+	fp = fopen(path, "re");
 	if (!fp) {
 		return -ENOENT;
 	}
-	if (cli_untrusted(path, why, sizeof(why))) {
+	if (cli_untrusted(fileno(fp), path, why, sizeof(why))) {
 		fprintf(stderr, "upcie: not reading '%s': %s\n", path, why);
 		fclose(fp);
 		return -ENOENT;
