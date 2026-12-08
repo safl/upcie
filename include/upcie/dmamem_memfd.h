@@ -2,18 +2,28 @@
 // Copyright (c) Simon Andreas Frimann Lund <os@safl.dk>
 
 /**
- * dmamem constructor: hugepage-backed memfd
- * =========================================
+ * dmamem constructor: memfd
+ * =========================
  *
- * Creates a memfd backed by hugepages (memfd_create(MFD_HUGETLB | ...)),
- * mmaps it for CPU access, and imports the range into an iommufd IOAS
- * with a single IOMMU_IOAS_MAP_FILE call. The result is a dmamem whose
- * cpu_va is the mmap base and whose base_iova is the kernel-picked IOVA, or,
- * from dmamem_from_memfd_at_va(), the mmap base itself.
+ * Creates a memfd, backed by hugepages (memfd_create(MFD_HUGETLB | ...)) or by
+ * plain 4 KiB pages, mmaps it for CPU access, and imports the range into an
+ * iommufd IOAS with a single IOMMU_IOAS_MAP_FILE call. The result is a dmamem
+ * whose cpu_va is the mmap base and whose base_iova is the IOVA the kernel
+ * picked, the one the caller fixed with dmamem_from_memfd_at(), or, from
+ * dmamem_from_memfd_at_va(), the mmap base itself.
  *
- * Caveat: the hugepage pool must be reserved out-of-band (see the
- * `hugepages` CLI or `echo N > /proc/sys/vm/nr_hugepages`), and the
- * process must have IPC_LOCK / adequate memlock limits.
+ * Without an iommufd handle nothing is mapped, locked or touched: the dmamem
+ * holds the memfd and its CPU view, for a device that reaches memory without
+ * an IOMMU, one emulated in software say, which maps the memfd itself. The
+ * memfd is then sealed against changing its size, so that a dma-buf can be
+ * made of it (dmamem_export_udmabuf() in dmamem_udmabuf.h), and base_iova is
+ * 0, so an offset is its own IOVA. dmamem_from_memfd_fd() holds a memfd
+ * passed from another process the same way, without a CPU view, and
+ * dmamem_map_at() maps a range of either at an address of the caller's.
+ *
+ * Caveat: for hugepages the pool must be reserved out-of-band (see the
+ * `hugepages` CLI or `echo N > /proc/sys/vm/nr_hugepages`). With an iommufd
+ * the process must have IPC_LOCK / adequate memlock limits.
  *
  * @file dmamem_memfd.h
  * @version 0.13.1
@@ -27,29 +37,29 @@
 #endif
 
 static inline int
-dmamem_from_memfd_impl(struct dmamem *dmem, struct iommufd *iommufd, size_t size, size_t hugepgsz,
-		       int at_va)
+dmamem_from_memfd_impl(struct dmamem *dmem, struct iommufd *iommufd, size_t size, size_t pgsz,
+		       uint32_t flags, uint64_t iova, int at_va)
 {
-	uint32_t map_flags = IOMMU_IOAS_MAP_READABLE | IOMMU_IOAS_MAP_WRITEABLE;
-
-	unsigned int memfd_flags = MFD_HUGETLB;
+	unsigned int memfd_flags;
 	int err;
 
-	if (!dmem || !iommufd || iommufd->fd < 0 || !size) {
+	if (!dmem || (iommufd && iommufd->fd < 0) || !size) {
 		return -EINVAL;
 	}
 
-	if (hugepgsz == 2ULL * 1024 * 1024) {
-		memfd_flags |= MFD_HUGE_2MB;
-	} else if (hugepgsz == 1024ULL * 1024 * 1024) {
-		memfd_flags |= MFD_HUGE_1GB;
+	if (pgsz == 4096) {
+		memfd_flags = 0;
+	} else if (pgsz == 2ULL * 1024 * 1024) {
+		memfd_flags = MFD_HUGETLB | MFD_HUGE_2MB;
+	} else if (pgsz == 1024ULL * 1024 * 1024) {
+		memfd_flags = MFD_HUGETLB | MFD_HUGE_1GB;
 	} else {
-		UPCIE_DEBUG("FAILED: unsupported hugepgsz(%zu)", hugepgsz);
+		UPCIE_DEBUG("FAILED: unsupported pgsz(%zu)", pgsz);
 		return -EINVAL;
 	}
 
-	if (size % hugepgsz) {
-		UPCIE_DEBUG("FAILED: size(%zu) not a multiple of hugepgsz(%zu)", size, hugepgsz);
+	if (size % pgsz) {
+		UPCIE_DEBUG("FAILED: size(%zu) not a multiple of pgsz(%zu)", size, pgsz);
 		return -EINVAL;
 	}
 
@@ -61,16 +71,26 @@ dmamem_from_memfd_impl(struct dmamem *dmem, struct iommufd *iommufd, size_t size
 	dmem->translator = DMAMEM_XLATE_ARITHMETIC;
 	dmem->owned = 1;
 
-	dmem->fd = syscall(SYS_memfd_create, "dmamem", memfd_flags);
+	dmem->fd = syscall(SYS_memfd_create, "dmamem",
+			   memfd_flags | (iommufd ? 0 : MFD_ALLOW_SEALING));
 	if (dmem->fd < 0) {
 		err = -errno;
 		UPCIE_DEBUG("FAILED: memfd_create(); errno(%d)", errno);
+		memset(dmem, 0, sizeof(*dmem));
+		dmem->fd = -1;
 		return err;
 	}
 
 	if (ftruncate(dmem->fd, size) != 0) {
 		err = -errno;
 		UPCIE_DEBUG("FAILED: ftruncate(); errno(%d)", errno);
+		goto err_close;
+	}
+
+	/* udmabuf takes only a memfd that cannot shrink under the dma-buf */
+	if (!iommufd && fcntl(dmem->fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW) != 0) {
+		err = -errno;
+		UPCIE_DEBUG("FAILED: fcntl(F_ADD_SEALS); errno(%d)", errno);
 		goto err_close;
 	}
 
@@ -82,6 +102,11 @@ dmamem_from_memfd_impl(struct dmamem *dmem, struct iommufd *iommufd, size_t size
 		goto err_close;
 	}
 
+	if (!iommufd) {
+		dmem->base_va = dmem->cpu_va;
+		return 0;
+	}
+
 	if (mlock(dmem->cpu_va, size) != 0) {
 		err = -errno;
 		UPCIE_DEBUG("FAILED: mlock(); errno(%d)", errno);
@@ -89,21 +114,23 @@ dmamem_from_memfd_impl(struct dmamem *dmem, struct iommufd *iommufd, size_t size
 	}
 
 	/*
-	 * Zero the range to fault in and pin every backing hugepage before
-	 * the IOAS map. Otherwise IOMMU_IOAS_MAP_FILE may pin a partial or
+	 * Zero the range to fault in and pin every backing page before the
+	 * IOAS map. Otherwise IOMMU_IOAS_MAP_FILE may pin a partial or
 	 * still-being-materialised range.
 	 */
 	memset(dmem->cpu_va, 0, size);
 
 	/*
-	 * Without at_va the kernel picks the IOVA; base_iova is an OUT parameter
-	 * to iommufd_ioas_map_file() holding the base of the window it installed.
+	 * Without IOMMU_IOAS_MAP_FIXED_IOVA the kernel picks the IOVA; base_iova
+	 * is an OUT parameter to iommufd_ioas_map_file() holding the base of the
+	 * window it installed.
 	 */
 	if (at_va) {
-		map_flags |= IOMMU_IOAS_MAP_FIXED_IOVA;
-		dmem->base_iova = (uint64_t)dmem->cpu_va;
+		flags |= IOMMU_IOAS_MAP_FIXED_IOVA;
+		iova = (uint64_t)dmem->cpu_va;
 	}
-	err = iommufd_ioas_map_file(iommufd, dmem->fd, 0, size, map_flags, &dmem->base_iova);
+	dmem->base_iova = iova;
+	err = iommufd_ioas_map_file(iommufd, dmem->fd, 0, size, flags, &dmem->base_iova);
 	if (err) {
 		UPCIE_DEBUG("FAILED: iommufd_ioas_map_file(); err(%d)", err);
 		goto err_munmap;
@@ -117,24 +144,54 @@ err_munmap:
 	dmem->cpu_va = NULL;
 err_close:
 	close(dmem->fd);
+	memset(dmem, 0, sizeof(*dmem));
 	dmem->fd = -1;
 	return err;
 }
 
 /**
- * Allocate a hugepage-backed memfd and map it into the handle's IOAS.
+ * Allocate a memfd and map it into the handle's IOAS, at an IOVA of the
+ * caller's choosing or of the kernel's; without a handle, map it nowhere.
  *
  * @param dmem     Pre-allocated dmamem descriptor to fill.
- * @param iommufd  Open iommufd handle with an allocated IOAS (caller-owned).
- * @param size     Size in bytes; must be a multiple of hugepgsz.
- * @param hugepgsz Hugepage size in bytes; must be 2 MiB or 1 GiB.
+ * @param iommufd  Open iommufd handle with an allocated IOAS (caller-owned),
+ *                 or NULL for a memfd sealed against resizing and mapped in no
+ *                 IOAS, its pages neither locked nor touched; flags and iova
+ *                 are then ignored.
+ * @param size     Size in bytes; must be a multiple of pgsz.
+ * @param pgsz     Page size in bytes: 4 KiB for a plain memfd, 2 MiB or 1 GiB
+ *                 for hugepages.
+ * @param flags    Bitmask of IOMMU_IOAS_MAP_* flags. With
+ *                 IOMMU_IOAS_MAP_FIXED_IOVA the range is mapped at `iova`;
+ *                 without it the kernel picks.
+ * @param iova     Where to map under IOMMU_IOAS_MAP_FIXED_IOVA; ignored
+ *                 otherwise.
  *
  * @return 0 on success, negative errno on error.
  */
 static inline int
-dmamem_from_memfd(struct dmamem *dmem, struct iommufd *iommufd, size_t size, size_t hugepgsz)
+dmamem_from_memfd_at(struct dmamem *dmem, struct iommufd *iommufd, size_t size, size_t pgsz,
+		     uint32_t flags, uint64_t iova)
 {
-	return dmamem_from_memfd_impl(dmem, iommufd, size, hugepgsz, 0);
+	return dmamem_from_memfd_impl(dmem, iommufd, size, pgsz, flags, iova, 0);
+}
+
+/**
+ * Allocate a memfd and map it into the handle's IOAS where the kernel picks.
+ *
+ * @param dmem     Pre-allocated dmamem descriptor to fill.
+ * @param iommufd  Open iommufd handle with an allocated IOAS (caller-owned).
+ * @param size     Size in bytes; must be a multiple of pgsz.
+ * @param pgsz     Page size in bytes: 4 KiB for a plain memfd, 2 MiB or 1 GiB
+ *                 for hugepages.
+ *
+ * @return 0 on success, negative errno on error.
+ */
+static inline int
+dmamem_from_memfd(struct dmamem *dmem, struct iommufd *iommufd, size_t size, size_t pgsz)
+{
+	return dmamem_from_memfd_at(dmem, iommufd, size, pgsz,
+				    IOMMU_IOAS_MAP_READABLE | IOMMU_IOAS_MAP_WRITEABLE, 0);
 }
 
 /**
@@ -148,7 +205,45 @@ dmamem_from_memfd(struct dmamem *dmem, struct iommufd *iommufd, size_t size, siz
  * @return 0 on success, negative errno on error.
  */
 static inline int
-dmamem_from_memfd_at_va(struct dmamem *dmem, struct iommufd *iommufd, size_t size, size_t hugepgsz)
+dmamem_from_memfd_at_va(struct dmamem *dmem, struct iommufd *iommufd, size_t size, size_t pgsz)
 {
-	return dmamem_from_memfd_impl(dmem, iommufd, size, hugepgsz, 1);
+	return dmamem_from_memfd_impl(dmem, iommufd, size, pgsz,
+				      IOMMU_IOAS_MAP_READABLE | IOMMU_IOAS_MAP_WRITEABLE, 0, 1);
+}
+
+/**
+ * Hold a memfd another process made, received over a socket or inherited, as
+ * a dmamem without a CPU view or an IOAS mapping, for dmamem_map_at() to map
+ * ranges of. The dmamem takes the fd and closes it on dmamem_destroy().
+ *
+ * @param dmem  Pre-allocated dmamem descriptor to fill.
+ * @param fd    An open memfd of at least `size` bytes.
+ * @param size  Size in bytes.
+ *
+ * @return 0 on success, negative errno on error, the fd left to the caller.
+ */
+static inline int
+dmamem_from_memfd_fd(struct dmamem *dmem, int fd, size_t size)
+{
+	struct stat st;
+
+	if (!dmem || fd < 0 || !size) {
+		return -EINVAL;
+	}
+	if (fstat(fd, &st) != 0) {
+		return -errno;
+	}
+	if ((size_t)st.st_size < size) {
+		UPCIE_DEBUG("FAILED: memfd of %lld bytes, not %zu", (long long)st.st_size, size);
+		return -EINVAL;
+	}
+
+	memset(dmem, 0, sizeof(*dmem));
+	dmem->fd = fd;
+	dmem->size = size;
+	dmem->backing = DMAMEM_BACKING_MEMFD;
+	dmem->translator = DMAMEM_XLATE_ARITHMETIC;
+	dmem->owned = 1;
+
+	return 0;
 }
