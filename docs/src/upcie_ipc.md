@@ -35,6 +35,9 @@ from `include/upcie/upcie_ipc_msg.h` in the uPCIe repository, which asserts
 the size of every structure and the offset of every field.
 `include/upcie/upcie_ipc.h` implements the client, and
 `include/upcie/upcie_server.h` the server.
+`include/upcie/upcie_ipc_conform.h` checks a server against the requirements
+of sections 3 to 7 that a client can observe, and `upcie conform <socket>`
+runs those checks against the server listening at the socket.
 
 ## 2. Conventions and terminology
 
