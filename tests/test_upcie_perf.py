@@ -3,15 +3,16 @@ import yaml
 from conftest import iommu_available, uio_devices
 
 
-def perf(cijoe, args):
-    """Run 'upcie perf' on the target and return its output as YAML"""
+def perf(cijoe, args, fails=False):
+    """Run 'upcie perf' on the target, check that it fails only when 'fails' is set, and return its
+    output as YAML"""
 
     err, _ = cijoe.run("which upcie")
     if err:
         pytest.skip("upcie is not installed on the target")
 
     err, state = cijoe.run(f"ulimit -l unlimited; upcie perf {args}")
-    assert not err
+    assert bool(err) == fails
 
     return yaml.safe_load(state.output())["upcie_perf"]
 
@@ -27,14 +28,17 @@ def rows_ok(rows, keys):
 
 
 def test_upcie_perf_nodev(cijoe):
-    """Time the lookups without a device; the mapping sections are skipped"""
+    """Time the lookups without a device; a mapping section named without one fails"""
 
-    doc = perf(cijoe, "--section lookup --section iommufd --reps 2 --max-size 8M")
+    doc = perf(cijoe, "--section lookup --reps 2 --max-size 8M")
 
     assert doc["device"] is None
-    assert "skipped" in doc["iommufd"]
-    memfd = [row for row in doc["lookup"] if row["kind"] == "memfd"]
+    memfd = [row for row in doc["lookup"]["rows"] if row["kind"] == "memfd"]
     rows_ok(memfd, ["lookup_median_ps"])
+
+    doc = perf(cijoe, "--section iommufd --reps 2 --max-size 8M", fails=True)
+
+    assert doc["iommufd"] == {"skipped": "no device given", "rows": []}
 
 
 @pytest.mark.skipif(
@@ -55,12 +59,13 @@ def test_upcie_perf(cijoe, bdf):
 
     assert doc["device"] == bdf
     for section in ["iommufd", "type1"]:
-        rows = [row for row in doc[section] if row["pagesize"] in ["4KiB", "2MiB"]]
+        rows = [row for row in doc[section]["rows"] if row["pagesize"] in ["4KiB", "2MiB"]]
         rows_ok(rows, ["map_median_ns", "unmap_median_ns"])
     rows_ok(
-        [row for row in doc["map_file"] if row["source"] == "memfd"],
+        [row for row in doc["map-file"]["rows"] if row["source"] == "memfd"],
         ["map_median_ns", "unmap_median_ns"],
     )
-    rows_ok(doc["heap"]["init"], ["init_median_ns", "term_median_ns"])
-    rows_ok(doc["heap"]["malloc"], ["malloc_median_ns", "free_median_ns"])
-    rows_ok(doc["lookup"], ["lookup_median_ps"])
+    heap = doc["heap"]["rows"]
+    rows_ok([row for row in heap if row["op"] == "init"], ["init_median_ns", "term_median_ns"])
+    rows_ok([row for row in heap if row["op"] == "malloc"], ["malloc_median_ns", "free_median_ns"])
+    rows_ok(doc["lookup"]["rows"], ["lookup_median_ps"])

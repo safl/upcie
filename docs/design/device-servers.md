@@ -684,7 +684,7 @@ All are proposed. Each prints its result as YAML, as `xnvme list`,
   pages, 2 MiB, 1 GiB), with the pages faulted in and untouched; the same in
   a type1 container; `IOMMU_IOAS_MAP_FILE` of a dma-buf; and
   `hostmem_heap_init()` and `hostmem_dma_malloc()` for each heap size; and
-  `dmamem_va_to_iova()` in nanoseconds per lookup, for each kind of memory a
+  `dmamem_va_to_iova()` in picoseconds per lookup, for each kind of memory a
   dmamem describes. A mapping is timed with a device attached to the address
   space, so that the IOMMU page tables are written. The timings hold for any
   device on `vfio-pci`.

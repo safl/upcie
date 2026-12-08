@@ -14,12 +14,15 @@
  *   the device's BAR 0
  * - heap: hostmem_heap_init() with hostmem_heap_term() per heap size, and hostmem_dma_malloc()
  *   with hostmem_dma_free() per allocation size
- * - lookup: dmamem_va_to_iova() in nanoseconds per lookup, for a memfd, for caller memory mapped
+ * - lookup: dmamem_va_to_iova() in picoseconds per lookup, for a memfd, for caller memory mapped
  * by address, and for hugepages translated through a LUT
  *
  * The mapping sections attach the device, a function on vfio-pci, to the address space before
  * they time, so that the kernel writes the IOMMU page tables. The heap and lookup sections need no
  * device. Each timing is the median and the minimum over --reps repetitions.
+ *
+ * Each section is a mapping with the list 'rows', empty when the section did not run, and then
+ * 'skipped' with the reason. A row that failed holds 'error' in place of its timings.
  */
 #define _GNU_SOURCE
 #include <ctype.h>
@@ -47,6 +50,9 @@ enum perf_section {
 	PERF_SECTION_HEAP = 1 << 3,
 	PERF_SECTION_LOOKUP = 1 << 4,
 };
+
+#define PERF_SECTIONS_ALL ((1U << 5) - 1)
+#define PERF_SECTIONS_DEVICE (PERF_SECTION_IOMMUFD | PERF_SECTION_TYPE1 | PERF_SECTION_MAP_FILE)
 
 static const struct {
 	const char *name;
@@ -83,7 +89,7 @@ struct perf_dev {
 };
 
 /**
- * The timings of one row, in nanoseconds, one per repetition
+ * The timings of one row, one per repetition, in nanoseconds, or in picoseconds for a lookup
  */
 struct perf_times {
 	uint64_t first[PERF_REPS_MAX];
@@ -131,12 +137,72 @@ perf_stat_pr(const char *name, uint64_t *vals, int count)
 	printf("%s_median_ns: %" PRIu64 ", %s_min_ns: %" PRIu64, name, median, name, vals[0]);
 }
 
+/**
+ * A section of the output, and the number of its rows and of those that hold timings
+ */
+struct perf_sect {
+	const char *name;
+	int nrows;
+	int ntimed;
+};
+
 static void
-perf_times_pr(const char *first, const char *second, struct perf_times *times)
+perf_sect_begin(struct perf_sect *sect, const char *name)
+{
+	sect->name = name;
+	sect->nrows = 0;
+	sect->ntimed = 0;
+	printf("  %s:\n    rows:", name);
+}
+
+/**
+ * Starts a row; the caller prints its fields and the closing '}'
+ */
+static void
+perf_row_begin(struct perf_sect *sect)
+{
+	printf("\n      - {");
+	sect->nrows += 1;
+}
+
+static void
+perf_sect_end(struct perf_sect *sect)
+{
+	printf(sect->nrows ? "\n" : " []\n");
+}
+
+/**
+ * Prints the section without rows and why it did not run, and, when the section needed the device
+ * at 'bdf', the same on stderr
+ */
+static void
+perf_sect_skip(struct perf_sect *sect, const char *name, const char *bdf, const char *why, int err)
+{
+	sect->name = name;
+	sect->nrows = 0;
+	sect->ntimed = 0;
+	printf("  %s:\n", name);
+	if (err) {
+		printf("    skipped: '%s: %s'\n", why, strerror(-err));
+	} else {
+		printf("    skipped: '%s'\n", why);
+	}
+	printf("    rows: []\n");
+	if (bdf && err) {
+		fprintf(stderr, "upcie perf: %s: %s: %s: %s\n", name, bdf, why, strerror(-err));
+	} else if (bdf) {
+		fprintf(stderr, "upcie perf: %s: %s: %s\n", name, bdf, why);
+	}
+}
+
+static void
+perf_times_pr(struct perf_sect *sect, const char *first, const char *second,
+	      struct perf_times *times)
 {
 	perf_stat_pr(first, times->first, times->count);
 	printf(", ");
 	perf_stat_pr(second, times->second, times->count);
+	sect->ntimed += 1;
 }
 
 static void
@@ -254,6 +320,9 @@ perf_usage(void)
 	printf("Time uPCIe's primitives and print the timings as YAML. The iommufd, type1 and\n");
 	printf("map-file sections attach the function at <bdf>, dddd:bb:dd.f, which must be on\n");
 	printf("vfio-pci, to the address space they map into; without <bdf> they are skipped.\n");
+	printf("The exit status is 1 when a section named by --section produced no timing, or\n");
+	printf("when <bdf> is given and none of the iommufd, type1 and map-file sections that\n");
+	printf("ran produced one; it is 2 on a usage error.\n");
 	printf("\n");
 	printf("Options:\n");
 	printf("  --max-size <size>  Largest mapping and heap, 4K or more, e.g. 64M or 1G; K, "
@@ -360,7 +429,7 @@ perf_parse(int argc, char **argv, struct perf_opts *opts)
 		}
 	}
 	if (!opts->sections) {
-		opts->sections = ~0U;
+		opts->sections = PERF_SECTIONS_ALL;
 	}
 
 	return 0;
@@ -464,17 +533,6 @@ fail:
 	return err;
 }
 
-static void
-perf_skip_pr(const char *section, const char *why, int err)
-{
-	printf("  %s:\n", section);
-	if (err) {
-		printf("    skipped: '%s: %s'\n", why, strerror(-err));
-	} else {
-		printf("    skipped: '%s'\n", why);
-	}
-}
-
 /**
  * Maps 'size' bytes of anonymous memory of the page size at 'pgsz_idx', and writes to every page
  * when 'fault' is set
@@ -546,7 +604,8 @@ perf_type1_unmap(void *ctx, uint64_t iova, size_t size)
  * opts->max_size, with the pages faulted in and untouched
  */
 static void
-perf_map_rows(const struct perf_opts *opts, void *ctx, perf_map_fn map, perf_unmap_fn unmap)
+perf_map_rows(const struct perf_opts *opts, struct perf_sect *sect, void *ctx, perf_map_fn map,
+	      perf_unmap_fn unmap)
 {
 	static struct perf_times times;
 
@@ -557,7 +616,8 @@ perf_map_rows(const struct perf_opts *opts, void *ctx, perf_map_fn map, perf_unm
 				const char *what = "";
 				int err = 0;
 
-				printf("    - {pagesize: %s, size: %zu, pages: %s, ",
+				perf_row_begin(sect);
+				printf("pagesize: %s, size: %zu, pages: %s, ",
 				       g_perf_pagesizes[p].name, size,
 				       fault ? "faulted" : "untouched");
 				times.count = 0;
@@ -587,76 +647,84 @@ perf_map_rows(const struct perf_opts *opts, void *ctx, perf_map_fn map, perf_unm
 				if (err) {
 					perf_err_pr(what, err);
 				} else {
-					perf_times_pr("map", "unmap", &times);
+					perf_times_pr(sect, "map", "unmap", &times);
 				}
-				printf("}\n");
+				printf("}");
 			}
 		}
 	}
 }
 
 static void
-perf_iommufd(const struct perf_opts *opts)
+perf_iommufd(const struct perf_opts *opts, struct perf_sect *sect)
 {
 	struct perf_dev dev;
 	const char *what;
 	int err;
 
 	if (!opts->bdf) {
-		perf_skip_pr("iommufd", "no device given", 0);
+		perf_sect_skip(sect, "iommufd", NULL, "no device given", 0);
 		return;
 	}
 	err = perf_dev_open(opts->bdf, &dev, &what);
 	if (err) {
-		perf_skip_pr("iommufd", what, err);
+		perf_sect_skip(sect, "iommufd", opts->bdf, what, err);
 		return;
 	}
-	printf("  iommufd:\n");
-	perf_map_rows(opts, &dev.iommufd, perf_iommufd_map, perf_iommufd_unmap);
+	perf_sect_begin(sect, "iommufd");
+	perf_map_rows(opts, sect, &dev.iommufd, perf_iommufd_map, perf_iommufd_unmap);
+	perf_sect_end(sect);
 	perf_dev_close(&dev);
 }
 
 static void
-perf_type1(const struct perf_opts *opts)
+perf_type1(const struct perf_opts *opts, struct perf_sect *sect)
 {
 	struct vfio_container container = {.fd = -1};
 	struct vfio_group group = {.fd = -1};
 	int group_id, err;
 
 	if (!opts->bdf) {
-		perf_skip_pr("type1", "no device given", 0);
+		perf_sect_skip(sect, "type1", NULL, "no device given", 0);
 		return;
 	}
 	err = vfio_device_get_iommu_group_id(opts->bdf, &group_id);
 	if (err) {
-		perf_skip_pr("type1", "the IOMMU group of the device", err);
+		perf_sect_skip(sect, "type1", opts->bdf, "the IOMMU group of the device", err);
 		return;
 	}
 	err = vfio_container_open(&container);
 	if (err) {
-		perf_skip_pr("type1", "vfio_container_open()", err);
+		perf_sect_skip(sect, "type1", opts->bdf, "vfio_container_open()", err);
 		return;
 	}
 	err = vfio_group_open(group_id, &group);
 	if (err) {
-		perf_skip_pr("type1", "vfio_group_open()", err);
+		perf_sect_skip(sect, "type1", opts->bdf, "vfio_group_open()", err);
 		goto out;
 	}
-	if (vfio_group_get_status(&group) || !(group.status.flags & VFIO_GROUP_FLAGS_VIABLE)) {
-		perf_skip_pr("type1",
-			     "the IOMMU group is not viable; are all its devices on vfio-pci?", 0);
+	if (vfio_group_get_status(&group)) {
+		perf_sect_skip(sect, "type1", opts->bdf, "VFIO_GROUP_GET_STATUS", -errno);
+		goto out;
+	}
+	if (!(group.status.flags & VFIO_GROUP_FLAGS_VIABLE)) {
+		perf_sect_skip(sect, "type1", opts->bdf,
+			       "the IOMMU group is not viable; are all its devices on vfio-pci?",
+			       0);
 		goto out;
 	}
 	if (vfio_group_set_container(&group, &container)) {
-		perf_skip_pr("type1", "VFIO_GROUP_SET_CONTAINER", -errno);
+		perf_sect_skip(sect, "type1", opts->bdf, "VFIO_GROUP_SET_CONTAINER", -errno);
 		goto out;
 	}
 	if (vfio_set_iommu(&container, VFIO_TYPE1v2_IOMMU)) {
-		perf_skip_pr("type1", "VFIO_SET_IOMMU(VFIO_TYPE1v2_IOMMU)", -errno);
+		perf_sect_skip(sect, "type1", opts->bdf, "VFIO_SET_IOMMU(VFIO_TYPE1v2_IOMMU)",
+			       -errno);
 		goto out;
 	}
-	printf("  type1:\n");
-	perf_map_rows(opts, &container, perf_type1_map, perf_type1_unmap);
+	perf_sect_begin(sect, "type1");
+	perf_map_rows(opts, sect, &container, perf_type1_map, perf_type1_unmap);
+	perf_sect_end(sect);
 
 out:
 	if (group.fd >= 0) {
@@ -669,12 +737,13 @@ out:
  * Times IOMMU_IOAS_MAP_FILE and IOMMU_IOAS_UNMAP of 'size' bytes of 'fd' and prints the row
  */
 static void
-perf_map_file_row(const struct perf_opts *opts, struct perf_dev *dev, const char *source, int fd,
-		  size_t size, const char *what, int err)
+perf_map_file_row(const struct perf_opts *opts, struct perf_sect *sect, struct perf_dev *dev,
+		  const char *source, int fd, size_t size, const char *what, int err)
 {
 	static struct perf_times times;
 
-	printf("    - {source: %s, size: %zu, ", source, size);
+	perf_row_begin(sect);
+	printf("source: %s, size: %zu, ", source, size);
 	times.count = 0;
 	for (int rep = 0; rep < opts->reps && !err; ++rep) {
 		uint64_t iova = 0, t0, t1, t2;
@@ -697,9 +766,9 @@ perf_map_file_row(const struct perf_opts *opts, struct perf_dev *dev, const char
 	if (err) {
 		perf_err_pr(what, err);
 	} else {
-		perf_times_pr("map", "unmap", &times);
+		perf_times_pr(sect, "map", "unmap", &times);
 	}
-	printf("}\n");
+	printf("}");
 }
 
 /**
@@ -727,7 +796,7 @@ perf_memfd(size_t size, bool hugetlb)
 }
 
 static void
-perf_map_file(const struct perf_opts *opts)
+perf_map_file(const struct perf_opts *opts, struct perf_sect *sect)
 {
 	struct vfio_region_info region = {.index = VFIO_PCI_BAR0_REGION_INDEX};
 	struct perf_dev dev;
@@ -735,21 +804,21 @@ perf_map_file(const struct perf_opts *opts)
 	int err;
 
 	if (!opts->bdf) {
-		perf_skip_pr("map_file", "no device given", 0);
+		perf_sect_skip(sect, "map-file", NULL, "no device given", 0);
 		return;
 	}
 	err = perf_dev_open(opts->bdf, &dev, &what);
 	if (err) {
-		perf_skip_pr("map_file", what, err);
+		perf_sect_skip(sect, "map-file", opts->bdf, what, err);
 		return;
 	}
-	printf("  map_file:\n");
+	perf_sect_begin(sect, "map-file");
 
 	for (size_t size = 4 * KIB; size && size <= opts->max_size;
 	     size = perf_size_next(size, 16, opts->max_size)) {
 		int fd = perf_memfd(size, false);
 
-		perf_map_file_row(opts, &dev, "memfd", fd, size, "memfd_create()",
+		perf_map_file_row(opts, sect, &dev, "memfd", fd, size, "memfd_create()",
 				  fd < 0 ? fd : 0);
 		if (fd >= 0) {
 			close(fd);
@@ -759,8 +828,8 @@ perf_map_file(const struct perf_opts *opts)
 	     size = perf_size_next(size, 16, opts->max_size)) {
 		int fd = perf_memfd(size, true);
 
-		perf_map_file_row(opts, &dev, "memfd-2MiB", fd, size, "memfd_create(MFD_HUGETLB)",
-				  fd < 0 ? fd : 0);
+		perf_map_file_row(opts, sect, &dev, "memfd-2MiB", fd, size,
+				  "memfd_create(MFD_HUGETLB)", fd < 0 ? fd : 0);
 		if (fd >= 0) {
 			close(fd);
 		}
@@ -776,7 +845,7 @@ perf_map_file(const struct perf_opts *opts)
 			what = "dmamem_export_udmabuf()";
 			err = dmamem_export_udmabuf(&dmem, 0, size, &fd);
 		}
-		perf_map_file_row(opts, &dev, "udmabuf", fd, size, what, err);
+		perf_map_file_row(opts, sect, &dev, "udmabuf", fd, size, what, err);
 		if (fd >= 0) {
 			close(fd);
 		}
@@ -792,22 +861,24 @@ perf_map_file(const struct perf_opts *opts)
 						       region.size);
 
 		err = fd < 0 ? fd : 0;
-		perf_map_file_row(opts, &dev, "vfio-bar0", fd, region.size,
+		perf_map_file_row(opts, sect, &dev, "vfio-bar0", fd, region.size,
 				  "vfio_device_bar_export_dmabuf()", err);
 		if (fd >= 0) {
 			close(fd);
 		}
 	} else {
-		printf("    - {source: vfio-bar0, ");
+		perf_row_begin(sect);
+		printf("source: vfio-bar0, ");
 		perf_err_pr("VFIO_DEVICE_GET_REGION_INFO(BAR0)", err);
-		printf("}\n");
+		printf("}");
 	}
+	perf_sect_end(sect);
 
 	perf_dev_close(&dev);
 }
 
 static void
-perf_heap(const struct perf_opts *opts)
+perf_heap(const struct perf_opts *opts, struct perf_sect *sect)
 {
 	static struct perf_times times;
 	struct hostmem_config config = {0};
@@ -817,14 +888,18 @@ perf_heap(const struct perf_opts *opts)
 
 	err = hostmem_config_init(&config);
 	if (err) {
-		perf_skip_pr("heap", "hostmem_config_init()", err);
+		perf_sect_skip(sect, "heap", NULL, "hostmem_config_init()", err);
 		return;
 	}
-	printf("  heap:\n");
-	printf("    init:\n");
+	if (opts->max_size < (size_t)config.hugepgsz) {
+		perf_sect_skip(sect, "heap", NULL, "--max-size is below the hugepage size", 0);
+		return;
+	}
+	perf_sect_begin(sect, "heap");
 	for (size_t size = (size_t)config.hugepgsz; size && size <= opts->max_size;
 	     size = perf_size_next(size, 4, opts->max_size)) {
-		printf("      - {size: %zu, ", size);
+		perf_row_begin(sect);
+		printf("op: init, size: %zu, ", size);
 		times.count = 0;
 		err = 0;
 		for (int rep = 0; rep < opts->reps && !err; ++rep) {
@@ -845,18 +920,22 @@ perf_heap(const struct perf_opts *opts)
 		if (err) {
 			perf_err_pr("hostmem_heap_init()", err);
 		} else {
-			perf_times_pr("init", "term", &times);
+			perf_times_pr(sect, "init", "term", &times);
 		}
-		printf("}\n");
+		printf("}");
 	}
 
-	heap_size = opts->max_size < 32 * MIB ? (size_t)config.hugepgsz : 32 * MIB;
-	printf("    malloc:\n");
+	heap_size = 32 * MIB;
+	if (opts->max_size < heap_size || (size_t)config.hugepgsz > heap_size) {
+		heap_size = (size_t)config.hugepgsz;
+	}
 	err = hostmem_heap_init(&heap, heap_size, &config);
 	if (err) {
-		printf("      - {heap_size: %zu, ", heap_size);
+		perf_row_begin(sect);
+		printf("op: malloc, heap_size: %zu, ", heap_size);
 		perf_err_pr("hostmem_heap_init()", err);
-		printf("}\n");
+		printf("}");
+		perf_sect_end(sect);
 		return;
 	}
 	for (size_t size = 64; size <= 64 * KIB; size *= 16) {
@@ -866,7 +945,9 @@ perf_heap(const struct perf_opts *opts)
 		while ((size_t)count * size > heap_size / 2) {
 			count /= 2;
 		}
-		printf("      - {heap_size: %zu, size: %zu, count: %d, ", heap_size, size, count);
+		perf_row_begin(sect);
+		printf("op: malloc, heap_size: %zu, size: %zu, count: %d, ", heap_size, size,
+		       count);
 		times.count = 0;
 		err = 0;
 		for (int rep = 0; rep < opts->reps && !err; ++rep) {
@@ -893,10 +974,11 @@ perf_heap(const struct perf_opts *opts)
 		if (err) {
 			perf_err_pr("hostmem_dma_malloc()", err);
 		} else {
-			perf_times_pr("malloc", "free", &times);
+			perf_times_pr(sect, "malloc", "free", &times);
 		}
-		printf("}\n");
+		printf("}");
 	}
+	perf_sect_end(sect);
 	hostmem_heap_term(&heap);
 }
 
@@ -906,8 +988,8 @@ perf_heap(const struct perf_opts *opts)
  * nanosecond does not print as zero
  */
 static void
-perf_lookup_row(const struct perf_opts *opts, const char *kind, struct dmamem *dmem,
-		const char *what, int err)
+perf_lookup_row(const struct perf_opts *opts, struct perf_sect *sect, const char *kind,
+		struct dmamem *dmem, const char *what, int err)
 {
 	static struct perf_times times;
 	static void *vas[PERF_LOOKUP_BATCH];
@@ -915,10 +997,11 @@ perf_lookup_row(const struct perf_opts *opts, const char *kind, struct dmamem *d
 	volatile uint64_t sink = 0;
 	uint64_t median;
 
-	printf("    - {kind: %s, ", kind);
+	perf_row_begin(sect);
+	printf("kind: %s, ", kind);
 	if (err) {
 		perf_err_pr(what, err);
-		printf("}\n");
+		printf("}");
 		return;
 	}
 	for (int i = 0; i < PERF_LOOKUP_BATCH; ++i) {
@@ -952,13 +1035,14 @@ perf_lookup_row(const struct perf_opts *opts, const char *kind, struct dmamem *d
 	}
 	median = perf_median(times.first, times.count);
 	printf("size: %zu, lookups: %d, ", dmem->size, PERF_LOOKUP_BATCHES * PERF_LOOKUP_BATCH);
-	printf("lookup_median_ps: %" PRIu64 ", lookup_min_ps: %" PRIu64 "}\n", median,
+	printf("lookup_median_ps: %" PRIu64 ", lookup_min_ps: %" PRIu64 "}", median,
 	       times.first[0]);
+	sect->ntimed += 1;
 	(void)sink;
 }
 
 static void
-perf_lookup(const struct perf_opts *opts)
+perf_lookup(const struct perf_opts *opts, struct perf_sect *sect)
 {
 	size_t size = opts->max_size < 16 * MIB ? opts->max_size : 16 * MIB;
 	struct hostmem_config config = {0};
@@ -969,11 +1053,11 @@ perf_lookup(const struct perf_opts *opts)
 	void *buf;
 	int err;
 
-	printf("  lookup:\n");
+	perf_sect_begin(sect, "lookup");
 
 	size = size < 4 * KIB ? 4 * KIB : size & ~(4 * KIB - 1);
 	err = dmamem_from_memfd(&dmem, NULL, size, 4 * KIB);
-	perf_lookup_row(opts, "memfd", &dmem, "dmamem_from_memfd()", err);
+	perf_lookup_row(opts, sect, "memfd", &dmem, "dmamem_from_memfd()", err);
 	if (!err) {
 		dmamem_destroy(&dmem);
 	}
@@ -985,7 +1069,7 @@ perf_lookup(const struct perf_opts *opts)
 					      IOMMU_IOAS_MAP_READABLE | IOMMU_IOAS_MAP_WRITEABLE,
 					      0)
 			  : -errno;
-		perf_lookup_row(opts, "vaddr", &dmem, "dmamem_from_vaddr()", err);
+		perf_lookup_row(opts, sect, "vaddr", &dmem, "dmamem_from_vaddr()", err);
 		if (!err) {
 			dmamem_destroy(&dmem);
 		}
@@ -994,7 +1078,7 @@ perf_lookup(const struct perf_opts *opts)
 		}
 		perf_dev_close(&dev);
 	} else {
-		perf_lookup_row(opts, "vaddr", NULL, what, err);
+		perf_lookup_row(opts, sect, "vaddr", NULL, what, err);
 	}
 
 	what = "hostmem_config_init()";
@@ -1006,28 +1090,45 @@ perf_lookup(const struct perf_opts *opts)
 		err = hostmem_hugepage_alloc(hp_size, &hp, &config);
 		if (!err) {
 			err = dmamem_from_hostmem_registry(&dmem, &hp, 0);
-			perf_lookup_row(opts, "hostmem-lut", &dmem,
+			perf_lookup_row(opts, sect, "hostmem-lut", &dmem,
 					"dmamem_from_hostmem_registry()", err);
 			if (!err) {
 				dmamem_destroy(&dmem);
 			}
 			hostmem_hugepage_free(&hp);
+			perf_sect_end(sect);
 			return;
 		}
 	}
-	perf_lookup_row(opts, "hostmem-lut", NULL, what, err);
+	perf_lookup_row(opts, sect, "hostmem-lut", NULL, what, err);
+	perf_sect_end(sect);
 }
 
+/**
+ * @return 0 when every section named by --section, and with a device at least one of the iommufd,
+ * type1 and map-file sections that ran, produced a timing; 1 otherwise; 2 on a usage error
+ */
 int
 upcie_perf(int argc, char **argv)
 {
+	const struct {
+		enum perf_section section;
+		void (*run)(const struct perf_opts *opts, struct perf_sect *sect);
+	} runs[] = {
+		{PERF_SECTION_IOMMUFD, perf_iommufd},   {PERF_SECTION_TYPE1, perf_type1},
+		{PERF_SECTION_MAP_FILE, perf_map_file}, {PERF_SECTION_HEAP, perf_heap},
+		{PERF_SECTION_LOOKUP, perf_lookup},
+	};
+	int ntimed = 0, ndevice = 0, ntimed_device = 0, status = 0;
 	struct perf_opts opts;
 	int err = perf_parse(argc, argv, &opts);
+	bool named;
 
 	if (err) {
 		return err > 0 ? 0 : 2;
 	}
 
+	named = opts.sections != PERF_SECTIONS_ALL;
 	printf("upcie_perf:\n");
 	printf("  version: '%s'\n", UPCIE_VERSION);
 	if (opts.bdf) {
@@ -1038,21 +1139,33 @@ upcie_perf(int argc, char **argv)
 	printf("  reps: %d\n", opts.reps);
 	printf("  max_size: %zu\n", opts.max_size);
 
-	if (opts.sections & PERF_SECTION_IOMMUFD) {
-		perf_iommufd(&opts);
+	for (size_t i = 0; i < sizeof runs / sizeof(*runs); ++i) {
+		struct perf_sect sect;
+
+		if (!(opts.sections & runs[i].section)) {
+			continue;
+		}
+		runs[i].run(&opts, &sect);
+		ntimed += sect.ntimed;
+		if (runs[i].section & PERF_SECTIONS_DEVICE) {
+			ndevice += 1;
+			ntimed_device += sect.ntimed;
+		}
+		if (named && !sect.ntimed) {
+			fprintf(stderr, "upcie perf: the section %s produced no timing\n",
+				sect.name);
+			status = 1;
+		}
 	}
-	if (opts.sections & PERF_SECTION_TYPE1) {
-		perf_type1(&opts);
+	if (!ntimed) {
+		fprintf(stderr, "upcie perf: no section produced a timing\n");
+		status = 1;
 	}
-	if (opts.sections & PERF_SECTION_MAP_FILE) {
-		perf_map_file(&opts);
-	}
-	if (opts.sections & PERF_SECTION_HEAP) {
-		perf_heap(&opts);
-	}
-	if (opts.sections & PERF_SECTION_LOOKUP) {
-		perf_lookup(&opts);
+	if (opts.bdf && ndevice && !ntimed_device) {
+		fprintf(stderr, "upcie perf: no section produced a timing of the device at %s\n",
+			opts.bdf);
+		status = 1;
 	}
 
-	return 0;
+	return status;
 }

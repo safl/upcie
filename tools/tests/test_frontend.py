@@ -43,6 +43,23 @@ def check(what, cond, proc=None):
     return 1
 
 
+def perf_sections_ok(stdout):
+    """Whether each section of 'upcie perf' is a mapping with a list 'rows' and maybe 'skipped'"""
+    names = ["iommufd", "type1", "map-file", "heap", "lookup"]
+    try:
+        import yaml  # pylint: disable=import-outside-toplevel
+    except ImportError:
+        return all(f"\n  {name}:\n" in stdout for name in names) and "    rows:" in stdout
+    doc = yaml.safe_load(stdout)["upcie_perf"]
+    for name in names:
+        sect = doc.get(name)
+        if not isinstance(sect, dict) or not isinstance(sect.get("rows"), list):
+            return False
+        if set(sect) - {"rows", "skipped"} or ("skipped" in sect and sect["rows"]):
+            return False
+    return True
+
+
 def closing_server(path):
     """A SOCK_SEQPACKET server that closes every connection unanswered"""
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
@@ -240,6 +257,42 @@ def main():
             proc,
         )
 
+        proc = run(
+            upcie, ["perf", "--section", "lookup", "--section", "iommufd", "--reps", "1"], env
+        )
+        fails += check(
+            "'upcie perf' fails when a named section produced no timing",
+            proc.returncode == 1 and "the section iommufd produced no timing" in proc.stderr,
+            proc,
+        )
+
+        proc = run(upcie, ["perf", "--section", "lookup", "--reps", "1", "ffff:ff:1f.7"], env)
+        fails += check(
+            "'upcie perf' passes when the named sections produced timings without the device",
+            proc.returncode == 0,
+            proc,
+        )
+
+        proc = run(upcie, ["perf", "--reps", "1", "--max-size", "1M", "ffff:ff:1f.7"], env)
+        fails += check(
+            "'upcie perf' fails, and names the device on stderr, when no section timed it",
+            proc.returncode == 1
+            and "iommufd: ffff:ff:1f.7: " in proc.stderr
+            and "no section produced a timing of the device at ffff:ff:1f.7" in proc.stderr,
+            proc,
+        )
+        fails += check(
+            "'upcie perf' prints every section as a mapping with rows, [] when skipped",
+            perf_sections_ok(proc.stdout),
+            proc,
+        )
+        fails += check(
+            "'upcie perf' skips the heap section below the hugepage size",
+            "  heap:\n    skipped: '--max-size is below the hugepage size'\n    rows: []\n"
+            in proc.stdout,
+            proc,
+        )
+
         proc = run(upcie, ["--exec-path"], env)
         fails += check(
             "--exec-path prints UPCIE_EXEC_PATH",
@@ -252,7 +305,8 @@ def main():
             "'upcie perf --help' prints the usage",
             proc.returncode == 0
             and proc.stdout.startswith("Usage: upcie perf")
-            and "powers of 1024" in proc.stdout,
+            and "powers of 1024" in proc.stdout
+            and "The exit status is 1" in proc.stdout,
             proc,
         )
 
@@ -296,7 +350,7 @@ def main():
             import yaml  # pylint: disable=import-outside-toplevel
 
             doc = yaml.safe_load(proc.stdout)
-            rows = doc["upcie_perf"]["lookup"]
+            rows = doc["upcie_perf"]["lookup"]["rows"]
             ok = ok and any(r.get("kind") == "memfd" and r["lookup_median_ps"] > 0 for r in rows)
         except ImportError:
             ok = ok and "kind: memfd" in proc.stdout
