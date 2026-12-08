@@ -54,6 +54,12 @@ The descriptions below follow the bottom-up layering.
   space. The address space grows by more hugepage memory and by dma-bufs, the
   BAR of a peer device say.
 
+`upcie_hotplug.h`
+: The kernel's PCI hotplug events, read from its uevent netlink socket in the
+  caller's poll loop: a function bound to vfio-pci or `uio_pci_generic`, which
+  a device server starts serving, and a function unbound or removed, which it
+  stops serving.
+
 ## Host memory
 
 `hostmem.h`

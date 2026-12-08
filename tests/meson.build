@@ -4,6 +4,7 @@ upcie_test_execdir = get_option('libexecdir') / 'upcie'
 
 test_sources = files(
   'test_vfioctl.c',
+  'test_upcie_hotplug.c',
   'test_vfio_map_region_at.c',
   'test_hostmem_shared.c',
   'test_hostmem_heap.c',
@@ -77,6 +78,7 @@ hwfree_tests = [
   'test_vfio_open',
   'test_upcie_device',
   'test_upcie_aspace',
+  'test_upcie_hotplug',
   'test_dmamem_memfd_unmapped',
   'test_dmamem_udmabuf',
   'test_vfio_map_region_at',

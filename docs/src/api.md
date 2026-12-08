@@ -79,6 +79,11 @@ Doxygen and Breathe. For a narrative overview of what each header is for, see
 ```{doxygenfile} upcie/upcie_aspace.h
 ```
 
+### upcie_hotplug.h
+
+```{doxygenfile} upcie/upcie_hotplug.h
+```
+
 ## NVMe
 
 The NVMe headers are deprecated and will be removed from uPCIe in a later
