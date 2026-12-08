@@ -2936,11 +2936,159 @@ out:
 
 
 
+static int
+early_open(void *UPCIE_UNUSED(arg), struct upcie_server_channel *UPCIE_UNUSED(ch),
+	   struct upcie_ipc_channel_info *UPCIE_UNUSED(msg), size_t UPCIE_UNUSED(room))
+{
+	return 0;
+}
 
+static int
+early_close(void *UPCIE_UNUSED(arg), struct upcie_server_channel *UPCIE_UNUSED(ch))
+{
+	return 0;
+}
 
+static int
+early_release(void *UPCIE_UNUSED(arg), struct upcie_server_conn *UPCIE_UNUSED(conn))
+{
+	return 0;
+}
 
+/**
+ * A domain that releases a client while a request holds one of its regions
+ * breaks its contract; the base keeps the mapping and the channel, and the
+ * late put and completion land in memory that is still theirs, not in the
+ * next client's
+ */
+static int
+test_a_late_put_outlives_the_client(void)
+{
+	static struct upcie_server srv;
+	struct upcie_ipc_channel_info cmd = {.hdr = {.op = UPCIE_IPC_OP_CHANNEL_CREATE}};
+	struct upcie_server_channel *ch = NULL;
+	struct cpl cpl = {.hdr = {.tag = 7}};
+	int reply_fds[UPCIE_IPC_FDS_MAX];
+	uint32_t reply_nfds = 0;
+	const struct upcie_ipc_ring_buf buf = {.offset = 0, .nbytes = 512};
+	struct upcie_ipc_ring_buf named = buf;
+	struct upcie_server_conn *conn, *next;
+	struct upcie_server_map *map, *held = NULL;
+	uint64_t iova;
+	int sv[2], sv2[2], ret = -1;
 
+	if (upcie_server_init(&srv) || socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) ||
+	    upcie_server_adopt(&srv, sv[0])) {
+		return -1;
+	}
+	srv.aspaces[0].kind = UPCIE_IPC_ASPACE_KIND_IOMMUFD;
+	srv.ops.dma_unmap = failing_dma_unmap;
+	g_failed_unmaps = 0;
+	srv.domain = (struct upcie_server_domain){
+		.release = early_release,
+		.sq_slot_nbytes = sizeof(struct req),
+		.cq_slot_nbytes = sizeof(struct cpl),
+		.channel_open = early_open,
+		.channel_close = early_close,
+	};
+	conn = &srv.conns[0];
+	conn->fds_max = UPCIE_IPC_FDS_MAX;
+	if (upcie_server_channel_create(&srv, conn, &cmd, sizeof(cmd), reply_fds, &reply_nfds) <
+	    0) {
+		goto out;
+	}
+	ch = conn->channels[0];
+	map = upcie_server_map_add(conn, UPCIE_IPC_MAP_KIND_HOST_FD, 0x100000, 4096);
+	if (!map) {
+		goto out;
+	}
+	named.region = upcie_server_region_set(conn, map, UPCIE_IPC_DMA_MAP_FLAG_WRITE);
+	if (upcie_server_region_get(conn, &named, UPCIE_IPC_DMA_MAP_FLAG_WRITE, &iova, &held) ||
+	    (held != map)) {
+		printf("# FAILED: get\n");
+		goto out;
+	}
 
+	upcie_server_release(&srv, conn);
+	if ((conn->sock != -1) || !conn->kept || g_failed_unmaps || !map->used) {
+		printf("# FAILED: the connection was not ended, or its slot or mapping not "
+		       "kept\n");
+		goto out;
+	}
+	if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv2) || upcie_server_adopt(&srv, sv2[0])) {
+		goto out;
+	}
+	next = &srv.conns[1];
+	map = upcie_server_map_add(next, UPCIE_IPC_MAP_KIND_HOST_FD, 0xdead0000, 4096);
+	if ((next->sock != sv2[0]) || !map ||
+	    (upcie_server_region_set(next, map, UPCIE_IPC_DMA_MAP_FLAG_WRITE) != named.region)) {
+		printf("# FAILED: the next client's slot or handle\n");
+		goto out;
+	}
+	ch->inflight = 1;
+	upcie_server_region_put(held);
+	upcie_server_channel_complete(ch, &cpl);
+	upcie_server_channel_publish(ch);
+	if ((__atomic_load_n(&held->region_state, __ATOMIC_ACQUIRE) &
+	     UPCIE_SERVER_REGION_HELD_MASK) ||
+	    (held->status.iova != 0x100000) || (ch->conn != conn) || (ch->cq->prod.tail != 1)) {
+		printf("# FAILED: the put or the completion reached the wrong memory\n");
+		goto out;
+	}
+	// A later request of the kept channel, with the same handle as the next
+	// client's mapping
+	if (upcie_server_region_get(ch->conn, &named, UPCIE_IPC_DMA_MAP_FLAG_WRITE, &iova,
+				    &held) != -ESTALE) {
+		printf("# FAILED: a later request of the departed client's channel\n");
+		goto out;
+	}
+	// A second put of the one hold takes nothing from the state
+	{
+		uint64_t state = __atomic_load_n(&held->region_state, __ATOMIC_ACQUIRE);
+
+		upcie_server_region_put(held);
+		if (__atomic_load_n(&held->region_state, __ATOMIC_ACQUIRE) != state) {
+			printf("# FAILED: a put without a hold changed the state\n");
+			goto out;
+		}
+	}
+	// The domain let go of the memory: the rest of the release follows
+	if ((upcie_server_reclaim(&srv) != 1) || conn->kept || conn->maps ||
+	    (g_failed_unmaps != 1) || (upcie_server_reclaim(&srv) != 0)) {
+		printf("# FAILED: reclaim; kept(%d) unmaps(%u)\n", conn->kept, g_failed_unmaps);
+		goto out;
+	}
+	ch = NULL;
+	close(sv2[1]);
+	ret = 0;
+out:
+	close(sv[1]);
+	upcie_server_term(&srv);
+	// What the base kept for the late put and completion
+	if (srv.conns[0].kept) {
+		free(srv.conns[0].maps);
+		if (ch) {
+			munmap(ch->mem, ch->mem_nbytes);
+			if (ch->memfd >= 0) {
+				close(ch->memfd);
+			}
+			free(ch);
+		}
+	}
+	return ret;
+}
+
+static int g_term_peer = -1;   ///< The client's end, which term_release() reads
+static int g_term_saw_eof;     ///< term_release() found the client's end at its end
+
+static int
+term_release(void *UPCIE_UNUSED(arg), struct upcie_server_conn *UPCIE_UNUSED(conn))
+{
+	char byte;
+
+	g_term_saw_eof = recv(g_term_peer, &byte, 1, MSG_DONTWAIT) == 0;
+	return 0;
+}
 
 struct done_later {
 	struct upcie_server *srv;
@@ -2948,7 +3096,63 @@ struct done_later {
 	int err;
 };
 
+static void *
+done_main(void *arg)
+{
+	struct done_later *d = arg;
 
+	usleep(20000);
+	d->err = upcie_server_done(d->srv, d->conn, 0);
+	return NULL;
+}
+
+/**
+ * The server's end shuts down every client's socket before the domain
+ * releases the client, so the client fails its work before its queues go. A
+ * second client, owed an answer, sees its connection end and not the answer
+ */
+static int
+test_term_tells_clients_before_release(void)
+{
+	static struct upcie_server srv;
+	struct done_later d = {.srv = &srv};
+	struct upcie_ipc_hdr hdr;
+	pthread_t thr;
+	int sv[2], sv2[2];
+	ssize_t got;
+
+	if (upcie_server_init(&srv) || socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) ||
+	    upcie_server_adopt(&srv, sv[0]) || socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv2) ||
+	    upcie_server_adopt(&srv, sv2[0])) {
+		return -1;
+	}
+	srv.domain.release = term_release;
+	g_term_peer = sv[1];
+	g_term_saw_eof = 0;
+	d.conn = &srv.conns[1];
+	d.conn->owed = 1;
+	d.conn->owed_cmd = (struct upcie_ipc_hdr){.op = UPCIE_IPC_OP_DEVICE_GET_INFO,
+						  .msg_id = 7,
+						  .nbytes = sizeof(struct upcie_ipc_hdr)};
+	if (pthread_create(&thr, NULL, done_main, &d)) {
+		return -1;
+	}
+	upcie_server_term(&srv);
+	pthread_join(thr, NULL);
+	got = recv(sv2[1], &hdr, sizeof(hdr), MSG_DONTWAIT);
+	close(sv[1]);
+	close(sv2[1]);
+	if (!g_term_saw_eof) {
+		printf("# FAILED: the client was released before it saw the end\n");
+		return -1;
+	}
+	if ((d.err != -EPIPE) || (got != 0)) {
+		printf("# FAILED: the owed client; done(%d) recv(%zd)\n", d.err, got);
+		return -1;
+	}
+
+	return 0;
+}
 
 
 
@@ -3133,25 +3337,678 @@ out:
  */
 #define LINGER_SECONDS 3
 
+static int
+lingering_socket(int *listener, int *accepted)
+{
+	struct sockaddr_in addr = {.sin_family = AF_INET,
+				   .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+	struct linger lg = {.l_onoff = 1, .l_linger = LINGER_SECONDS};
+	socklen_t addrlen = sizeof(addr);
+	static char buf[65536];
+	int rcvbuf = 4096, sock;
 
+	*listener = socket(AF_INET, SOCK_STREAM, 0);
+	if ((*listener < 0) ||
+	    setsockopt(*listener, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf)) ||
+	    bind(*listener, (struct sockaddr *)&addr, sizeof(addr)) || listen(*listener, 1) ||
+	    getsockname(*listener, (struct sockaddr *)&addr, &addrlen)) {
+		return -1;
+	}
+	sock = socket(AF_INET, SOCK_STREAM, 0);
+	if ((sock < 0) || connect(sock, (struct sockaddr *)&addr, sizeof(addr))) {
+		return -1;
+	}
+	*accepted = accept(*listener, NULL, NULL);
+	if ((*accepted < 0) || fcntl(sock, F_SETFL, O_NONBLOCK)) {
+		return -1;
+	}
+	while (write(sock, buf, sizeof(buf)) > 0) {
+	}
+	if (setsockopt(sock, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg))) {
+		return -1;
+	}
 
+	return sock;
+}
 
+static int g_closed[UPCIE_SERVER_PARKED_MAX];
+static uint32_t g_nclosed;
+static uint32_t g_close_owners_wrong; ///< Closes whose owner was not the peer's uid
 
+/** The server's fd_close; the test closes them, once it no longer waits */
+static void
+record_close(void *UPCIE_UNUSED(arg), int fd, uid_t owner)
+{
+	g_closed[g_nclosed++] = fd;
+	g_close_owners_wrong += (owner != getuid()) ? 1 : 0;
+}
 
+/** The uid whose closes are at the bound, for full_closes() */
+static uid_t g_full_owner = (uid_t)-1;
 
+static int
+full_closes(void *UPCIE_UNUSED(arg), uid_t owner)
+{
+	return owner == g_full_owner;
+}
 
+/**
+ * The base reads no connection whose owner's closes are at the bound, and
+ * reads the others; it reads none while what it keeps of owners at their
+ * bound could fill with one message
+ */
+static int
+test_an_owner_at_its_close_bound_is_not_read(void)
+{
+	static struct upcie_server srv;
+	struct pollfd pfds[UPCIE_SERVER_CONNS_MAX + 2];
+	struct upcie_ipc_hdr msg = {.op = UPCIE_IPC_OP_STATUS, .nbytes = sizeof(msg)};
+	struct pollfd left;
+	int sv[2] = {-1, -1}, sv2[2] = {-1, -1}, n, ret = -1;
+	short events[2] = {0, 0};
 
+	if (upcie_server_init(&srv) || socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) ||
+	    upcie_server_adopt(&srv, sv[0]) || socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv2) ||
+	    upcie_server_adopt(&srv, sv2[0])) {
+		return -1;
+	}
+	srv.fd_close_full = full_closes;
+	srv.conns[1].cred.uid = 4243;
+	g_full_owner = 4243;
+	n = upcie_server_pollfds(&srv, pfds, UPCIE_SERVER_CONNS_MAX + 2);
+	for (int i = 0; i < n; ++i) {
+		events[0] |= (pfds[i].fd == sv[0]) ? pfds[i].events : 0;
+		events[1] |= (pfds[i].fd == sv2[0]) ? pfds[i].events : 0;
+	}
+	if (!(events[0] & POLLIN) || (events[1] & POLLIN)) {
+		printf("# FAILED: polled for reading; 0x%x 0x%x\n", events[0], events[1]);
+		goto out;
+	}
+	if (upcie_ipc_send(sv2[1], &msg, NULL, 0) || upcie_server_step(&srv, sv2[0], POLLIN)) {
+		goto out;
+	}
+	left = (struct pollfd){.fd = sv2[0], .events = POLLIN};
+	if ((poll(&left, 1, 0) != 1) || !(left.revents & POLLIN)) {
+		printf("# FAILED: the server read an owner at its bound\n");
+		goto out;
+	}
 
+	g_full_owner = (uid_t)-1;
+	srv.nparked = UPCIE_SERVER_PARKED_MAX - UPCIE_SERVER_CONNS_MAX - UPCIE_IPC_RECV_FDS_MAX;
+	for (uint32_t i = 0; i < srv.nparked; ++i) {
+		srv.parked[i].fd = -1;
+	}
+	events[0] = 0;
+	n = upcie_server_pollfds(&srv, pfds, UPCIE_SERVER_CONNS_MAX + 2);
+	for (int i = 0; i < n; ++i) {
+		events[0] |= (pfds[i].fd == sv[0]) ? pfds[i].events : 0;
+	}
+	if ((events[0] & POLLIN) || upcie_ipc_send(sv[1], &msg, NULL, 0) ||
+	    upcie_server_step(&srv, sv[0], POLLIN)) {
+		printf("# FAILED: polled for reading with the parked nearly full; 0x%x\n",
+		       events[0]);
+		goto out;
+	}
+	left = (struct pollfd){.fd = sv[0], .events = POLLIN};
+	if ((poll(&left, 1, 0) != 1) || !(left.revents & POLLIN)) {
+		printf("# FAILED: the server read with the parked nearly full\n");
+		goto out;
+	}
+	srv.nparked -= 1;
+	if (upcie_server_step(&srv, sv[0], POLLIN) ||
+	    (recv(sv[1], &msg, sizeof(msg), MSG_DONTWAIT) <= 0)) {
+		printf("# FAILED: the server did not read with room in the parked\n");
+		goto out;
+	}
+	ret = 0;
+out:
+	srv.nparked = 0;
+	g_full_owner = (uid_t)-1;
+	close(sv[1]);
+	close(sv2[1]);
+	upcie_server_term(&srv);
+	return ret;
+}
 
+/**
+ * What an owner at its close bound closes stays with the base until the owner
+ * is below it, and the base accepts no connection while what it keeps could
+ * fill
+ */
+static int
+test_the_base_keeps_what_an_owner_at_its_bound_closes(void)
+{
+	static struct upcie_server srv;
+	char path[108];
+	struct pollfd pfds[UPCIE_SERVER_CONNS_MAX + 2];
+	uid_t owner = 4244;
+	int sv[2] = {-1, -1}, n, listening, ret = -1;
 
+	g_nclosed = 0;
+	g_close_owners_wrong = 0;
+	snprintf(path, sizeof(path), "/tmp/upcie-test-parked-%d.sock", (int)getpid());
+	if (upcie_server_init(&srv) || upcie_server_listen(&srv, path)) {
+		return -1;
+	}
+	srv.fd_close = record_close;
+	srv.fd_close_full = full_closes;
+	g_full_owner = owner;
+	if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv)) {
+		goto out;
+	}
+	upcie_server_fd_close(&srv, sv[0], owner);
+	sv[0] = -1;
+	if (g_nclosed || (srv.nparked != 1)) {
+		printf("# FAILED: a close past the bound; nclosed(%u) nparked(%u)\n", g_nclosed,
+		       srv.nparked);
+		goto out;
+	}
+	// Fill what the base keeps, up to where accepting would overflow it
+	while (upcie_server_parking_room(&srv)) {
+		int fd = open("/dev/null", O_RDONLY);
 
+		if (fd < 0) {
+			goto out;
+		}
+		upcie_server_fd_close(&srv, fd, owner);
+	}
+	n = upcie_server_pollfds(&srv, pfds, UPCIE_SERVER_CONNS_MAX + 2);
+	listening = 0;
+	for (int i = 0; i < n; ++i) {
+		listening |= (pfds[i].fd == srv.sock);
+	}
+	if (listening) {
+		printf("# FAILED: the base accepts with %u descriptors kept\n", srv.nparked);
+		goto out;
+	}
+	// The owner's closes are done: the base hands over what it kept
+	g_full_owner = (uid_t)-1;
+	upcie_server_wake(&srv);
+	if (upcie_server_step(&srv, srv.wake[0], POLLIN) || srv.nparked ||
+	    !upcie_server_parking_room(&srv)) {
+		printf("# FAILED: after the owner's closes; nparked(%u)\n", srv.nparked);
+		goto out;
+	}
+	ret = 0;
+out:
+	g_full_owner = (uid_t)-1;
+	upcie_server_term(&srv);
+	if (sv[1] >= 0) {
+		close(sv[1]);
+	}
+	for (uint32_t i = 0; i < g_nclosed; ++i) {
+		close(g_closed[i]);
+	}
+	g_nclosed = 0;
+	g_close_owners_wrong = 0;
+	return ret;
+}
 
+/**
+ * Send a message of the given type with nfds descriptors attached, bypassing
+ * the cap of upcie_ipc_send(), as a hostile peer would
+ */
+static int
+send_with_fds(int sock, uint32_t type, const int *fds, uint32_t nfds)
+{
+	char control[CMSG_SPACE(sizeof(int) * UPCIE_IPC_RECV_FDS_MAX)] = {0};
+	struct upcie_ipc_hdr msg = {
+		.op = UPCIE_IPC_OP_STATUS, .nbytes = sizeof(msg), .flags = type, .nfds = nfds};
+	struct iovec iov = {.iov_base = &msg, .iov_len = sizeof(msg)};
+	struct msghdr hdr = {.msg_iov = &iov, .msg_iovlen = 1};
+	struct cmsghdr *cmsg;
 
+	if (nfds) {
+		hdr.msg_control = control;
+		hdr.msg_controllen = CMSG_SPACE(sizeof(int) * nfds);
+		cmsg = CMSG_FIRSTHDR(&hdr);
+		cmsg->cmsg_level = SOL_SOCKET;
+		cmsg->cmsg_type = SCM_RIGHTS;
+		cmsg->cmsg_len = CMSG_LEN(sizeof(int) * nfds);
+		memcpy(CMSG_DATA(cmsg), fds, sizeof(int) * nfds);
+	}
 
+	return (sendmsg(sock, &hdr, 0) == (ssize_t)sizeof(msg)) ? 0 : -errno;
+}
 
+/**
+ * A message with more descriptors than agreed ends the connection unanswered,
+ * as one with more than the protocol allows does
+ */
+static int
+test_more_descriptors_than_agreed_end_the_connection(void)
+{
+	static struct upcie_server srv;
+	uint8_t reply[UPCIE_IPC_MSG_NBYTES_BASE];
+	struct upcie_server_conn *conn;
+	int fds[2] = {-1, -1}, sv[2] = {-1, -1};
+	int ret = -1;
 
+	fds[0] = open("/dev/null", O_RDONLY);
+	fds[1] = open("/dev/null", O_RDONLY);
+	if ((fds[0] < 0) || (fds[1] < 0) || upcie_server_init(&srv) ||
+	    socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) || upcie_server_adopt(&srv, sv[0])) {
+		goto out;
+	}
+	conn = &srv.conns[0];
+	conn->version_done = 1;
+	conn->fds_max = 1;
+	if (send_with_fds(sv[1], UPCIE_IPC_HDR_TYPE_COMMAND, fds, 1)) {
+		goto out;
+	}
+	upcie_server_step(&srv, sv[0], POLLIN);
+	if ((conn->sock < 0) || (recv(sv[1], reply, sizeof(reply), MSG_DONTWAIT) <= 0)) {
+		printf("# FAILED: a message with the agreed descriptors\n");
+		goto out;
+	}
+	if (send_with_fds(sv[1], UPCIE_IPC_HDR_TYPE_COMMAND, fds, 2)) {
+		goto out;
+	}
+	upcie_server_step(&srv, sv[0], POLLIN);
+	if ((conn->sock >= 0) || (recv(sv[1], reply, sizeof(reply), MSG_DONTWAIT) > 0)) {
+		printf("# FAILED: a message with more descriptors than agreed\n");
+		goto out;
+	}
+	ret = 0;
+out:
+	for (int i = 0; i < 2; ++i) {
+		if (fds[i] >= 0) {
+			close(fds[i]);
+		}
+	}
+	if (sv[1] >= 0) {
+		close(sv[1]);
+	}
+	upcie_server_term(&srv);
+	return ret;
+}
 
+/**
+ * Send cmd on sock, step the server once, and receive its reply into reply
+ */
+static ssize_t
+step_reply(struct upcie_server *srv, int server_end, int sock, const void *cmd, size_t cmd_nbytes,
+	   void *reply, size_t reply_nbytes)
+{
+	if (send(sock, cmd, cmd_nbytes, 0) != (ssize_t)cmd_nbytes) {
+		return -1;
+	}
+	upcie_server_step(srv, server_end, POLLIN);
 
+	return recv(sock, reply, reply_nbytes, MSG_DONTWAIT);
+}
+
+/**
+ * A failed VERSION carries the server's version and limits, whether the
+ * command was short or came after the first
+ */
+static int
+test_a_failed_version_carries_the_servers_limits(void)
+{
+	static struct upcie_server srv;
+	uint8_t reply[UPCIE_IPC_MSG_NBYTES_BASE];
+	const struct upcie_ipc_version *got = (void *)reply;
+	struct upcie_ipc_version version = {.hdr = {.op = UPCIE_IPC_OP_VERSION,
+						    .nbytes = sizeof(version),
+						    .flags = UPCIE_IPC_HDR_TYPE_COMMAND},
+					    .major = UPCIE_IPC_VERSION_MAJOR,
+					    .minor = UPCIE_IPC_VERSION_MINOR,
+					    .msg_nbytes_max = UPCIE_IPC_MSG_NBYTES_MAX,
+					    .fds_max = UPCIE_IPC_FDS_MAX};
+	struct upcie_ipc_hdr hdr = version.hdr;
+	int sv[2] = {-1, -1}, ret = -1;
+	ssize_t n;
+
+	hdr.nbytes = sizeof(hdr);
+	if (upcie_server_init(&srv)) {
+		return -1;
+	}
+	for (int i = 0; i < 2; ++i) {
+		const uint32_t want = i ? EPROTO : EINVAL;
+
+		if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) ||
+		    upcie_server_adopt(&srv, sv[0])) {
+			goto out;
+		}
+		if (i && (step_reply(&srv, sv[0], sv[1], &version, sizeof(version), reply,
+				     sizeof(reply)) < (ssize_t)sizeof(*got))) {
+			goto out;
+		}
+		n = i ? step_reply(&srv, sv[0], sv[1], &version, sizeof(version), reply,
+				   sizeof(reply))
+		      : step_reply(&srv, sv[0], sv[1], &hdr, sizeof(hdr), reply, sizeof(reply));
+		if ((n < (ssize_t)sizeof(*got)) || !(got->hdr.flags & UPCIE_IPC_HDR_FLAG_ERROR) ||
+		    (got->hdr.error != want) || (got->major != UPCIE_IPC_VERSION_MAJOR) ||
+		    !got->msg_nbytes_max || !got->fds_max) {
+			printf("# FAILED: a VERSION failed with %u; n(%zd) error(%u)\n", want, n,
+			       (n >= (ssize_t)sizeof(hdr)) ? got->hdr.error : 0);
+			goto out;
+		}
+		close(sv[1]);
+		sv[1] = -1;
+	}
+	ret = 0;
+out:
+	if (sv[1] >= 0) {
+		close(sv[1]);
+	}
+	upcie_server_term(&srv);
+	return ret;
+}
+
+static enum upcie_server_admit
+refuse_all(void *UPCIE_UNUSED(arg), const struct ucred *UPCIE_UNUSED(cred))
+{
+	return UPCIE_SERVER_ADMIT_REFUSE;
+}
+
+/**
+ * Step the server on fd and return the milliseconds it took
+ */
+static long
+timed_step(struct upcie_server *srv, int fd)
+{
+	long start = ms_now();
+
+	upcie_server_step(srv, fd, POLLIN);
+
+	return ms_now() - start;
+}
+
+/**
+ * Nothing a peer sends is closed on the thread that steps: a received socket
+ * stops lingering and goes to fd_close, so do the descriptors of a message
+ * refused for carrying too many, and a connection's socket, whose unreceived
+ * messages can carry a lingering socket, also when admit refuses the peer
+ */
+static int
+test_a_peers_descriptors_go_to_fd_close(void)
+{
+	static struct upcie_server srv;
+	const long slow = LINGER_SECONDS * 1000 / 2;
+	struct sockaddr_un addr = {.sun_family = AF_UNIX};
+	int fds[UPCIE_IPC_FDS_MAX + 1];
+	int sv[2] = {-1, -1}, listener = -1, accepted = -1, peer = -1, sock;
+	struct linger lg = {0};
+	socklen_t lg_nbytes = sizeof(lg);
+	long elapsed;
+	int ret = -1;
+
+	g_nclosed = 0;
+	snprintf(addr.sun_path, sizeof(addr.sun_path), "/tmp/upcie-test-fdclose-%d.sock",
+		 (int)getpid());
+	if (upcie_server_init(&srv)) {
+		return -1;
+	}
+	srv.fd_close = record_close;
+
+	// A lingering socket the server receives
+	sock = lingering_socket(&listener, &accepted);
+	if ((sock < 0) || socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) ||
+	    upcie_server_adopt(&srv, sv[0]) ||
+	    send_with_fds(sv[1], UPCIE_IPC_HDR_TYPE_COMMAND, &sock, 1)) {
+		printf("# FAILED: setup\n");
+		goto out;
+	}
+	close(sock);
+	elapsed = timed_step(&srv, sv[0]);
+	if ((elapsed >= slow) || (g_nclosed < 1) ||
+	    getsockopt(g_closed[0], SOL_SOCKET, SO_LINGER, &lg, &lg_nbytes) || lg.l_onoff) {
+		printf("# FAILED: a received socket; %ld ms, nclosed(%u) linger(%d)\n", elapsed,
+		       g_nclosed, lg.l_onoff);
+		goto out;
+	}
+	close(accepted);
+	close(listener);
+	close(sv[1]);
+	sv[1] = -1;
+
+	// Too many descriptors
+	g_nclosed = 0;
+	for (int i = 0; i < UPCIE_IPC_FDS_MAX + 1; ++i) {
+		fds[i] = open("/dev/null", O_RDONLY);
+	}
+	if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) || upcie_server_adopt(&srv, sv[0]) ||
+	    send_with_fds(sv[1], UPCIE_IPC_HDR_TYPE_COMMAND, fds, UPCIE_IPC_FDS_MAX + 1)) {
+		printf("# FAILED: setup of too many\n");
+		goto out;
+	}
+	for (int i = 0; i < UPCIE_IPC_FDS_MAX + 1; ++i) {
+		close(fds[i]);
+	}
+	timed_step(&srv, sv[0]);
+	// And the connection's socket
+	if ((g_nclosed != UPCIE_IPC_FDS_MAX + 2) || g_close_owners_wrong) {
+		printf("# FAILED: too many descriptors; nclosed(%u)\n", g_nclosed);
+		goto out;
+	}
+	close(sv[1]);
+	sv[1] = -1;
+
+	// An admitted client's refused message, then one the server never receives
+	sock = lingering_socket(&listener, &accepted);
+	if ((sock < 0) || socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) ||
+	    upcie_server_adopt(&srv, sv[0]) ||
+	    send_with_fds(sv[1], UPCIE_IPC_HDR_TYPE_REPLY, NULL, 0) ||
+	    send_with_fds(sv[1], UPCIE_IPC_HDR_TYPE_COMMAND, &sock, 1)) {
+		printf("# FAILED: setup of an unreceived message\n");
+		goto out;
+	}
+	close(sock);
+	elapsed = timed_step(&srv, sv[0]);
+	if (elapsed >= slow) {
+		printf("# FAILED: closing a client's socket took %ld ms\n", elapsed);
+		goto out;
+	}
+	close(accepted);
+	close(listener);
+	listener = accepted = -1;
+
+	// A peer that admit refuses, with a message waiting before it is accepted
+	srv.admit = refuse_all;
+	sock = lingering_socket(&listener, &accepted);
+	peer = socket(AF_UNIX, SOCK_SEQPACKET, 0);
+	if ((sock < 0) || upcie_server_listen(&srv, addr.sun_path) || (peer < 0) ||
+	    connect(peer, (struct sockaddr *)&addr, sizeof(addr)) ||
+	    send_with_fds(peer, UPCIE_IPC_HDR_TYPE_COMMAND, &sock, 1)) {
+		printf("# FAILED: setup of a refused peer\n");
+		goto out;
+	}
+	close(sock);
+	elapsed = timed_step(&srv, srv.sock);
+	if (elapsed >= slow) {
+		printf("# FAILED: closing a refused peer's socket took %ld ms\n", elapsed);
+		goto out;
+	}
+	ret = 0;
+out:
+	// A lingering socket's peer goes first, so that closing it does not wait
+	close(accepted);
+	close(listener);
+	for (uint32_t i = 0; i < g_nclosed; ++i) {
+		close(g_closed[i]);
+	}
+	close(peer);
+	close(sv[1]);
+	upcie_server_term(&srv);
+	unlink(addr.sun_path);
+	return ret;
+}
+
+static int
+failing_close(void *UPCIE_UNUSED(arg), struct upcie_server_channel *UPCIE_UNUSED(ch))
+{
+	return -EBUSY;
+}
+
+/**
+ * A domain that fails to close a channel may still take from it, so the
+ * channel stays until the client is released
+ */
+static int
+test_a_channel_the_domain_did_not_close_stays(void)
+{
+	static struct upcie_server srv;
+	struct upcie_ipc_channel_info cmd = {.hdr = {.op = UPCIE_IPC_OP_CHANNEL_CREATE}};
+	struct upcie_ipc_channel_info destroy = {.hdr = {.op = UPCIE_IPC_OP_CHANNEL_DESTROY,
+							 .nbytes = sizeof(destroy),
+							 .flags = UPCIE_IPC_HDR_TYPE_COMMAND}};
+	int reply_fds[UPCIE_IPC_FDS_MAX];
+	uint32_t reply_nfds = 0;
+	struct upcie_server_conn *conn;
+	int sv[2], n, ret = -1;
+
+	if (upcie_server_init(&srv) || socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) ||
+	    upcie_server_adopt(&srv, sv[0])) {
+		return -1;
+	}
+	srv.aspaces[0].kind = UPCIE_IPC_ASPACE_KIND_IOMMUFD;
+	srv.domain = (struct upcie_server_domain){
+		.release = early_release,
+		.sq_slot_nbytes = sizeof(struct req),
+		.cq_slot_nbytes = sizeof(struct cpl),
+		.channel_open = early_open,
+		.channel_close = failing_close,
+	};
+	conn = &srv.conns[0];
+	// A client that agreed to one descriptor gets no channel, and none is opened
+	if ((upcie_server_channel_create(&srv, conn, &cmd, sizeof(cmd), reply_fds, &reply_nfds) !=
+	     -EMSGSIZE) ||
+	    conn->channels[0] || reply_nfds) {
+		printf("# FAILED: a channel for a client that agreed to one descriptor\n");
+		goto out;
+	}
+	conn->fds_max = UPCIE_IPC_FDS_MAX;
+	if (upcie_server_channel_create(&srv, conn, &cmd, sizeof(cmd), reply_fds, &reply_nfds) <
+	    0) {
+		goto out;
+	}
+	for (uint32_t i = 0; i < reply_nfds; ++i) {
+		close(reply_fds[i]);
+	}
+	reply_nfds = 0;
+	destroy.channel_id = conn->channels[0]->id;
+	n = upcie_server_dispatch(&srv, conn, &destroy.hdr, NULL, 0, reply_fds, &reply_nfds);
+	if ((n != -EBUSY) || !conn->channels[0]) {
+		printf("# FAILED: destroy gave n(%d), channel(%p)\n", n, (void *)conn->channels[0]);
+		goto out;
+	}
+	ret = 0;
+out:
+	// The release frees the channel; the leak check of ASan sees one it did not
+	upcie_server_release(&srv, conn);
+	close(sv[1]);
+	upcie_server_term(&srv);
+	return ret;
+}
+
+static int
+later_close(void *UPCIE_UNUSED(arg), struct upcie_server_channel *UPCIE_UNUSED(ch))
+{
+	return -EINPROGRESS;
+}
+
+static int
+later_reset(void *UPCIE_UNUSED(arg), uint32_t UPCIE_UNUSED(dev_index))
+{
+	return -EINPROGRESS;
+}
+
+/** Dispatch cmd as a step does, owing the answer when the domain gives it later */
+static int
+dispatch_owed(struct upcie_server *srv, struct upcie_server_conn *conn, struct upcie_ipc_hdr *cmd)
+{
+	int reply_fds[UPCIE_IPC_FDS_MAX];
+	uint32_t reply_nfds = 0;
+	int n;
+
+	n = upcie_server_dispatch(srv, conn, cmd, NULL, 0, reply_fds, &reply_nfds);
+	if (n == -EINPROGRESS) {
+		conn->owed = 1;
+		conn->owed_cmd = *cmd;
+	}
+	return n;
+}
+
+/**
+ * A domain that answers a reset or a channel's destroy later has the same
+ * effect as one that answers at once: a failed destroy keeps the channel, and
+ * a reset that succeeded clears the device's failure
+ */
+static int
+test_an_answer_given_later_acts_as_one_given_at_once(void)
+{
+	static struct upcie_server srv;
+	struct upcie_ipc_channel_info cmd = {.hdr = {.op = UPCIE_IPC_OP_CHANNEL_CREATE}};
+	struct upcie_ipc_channel_info destroy = {.hdr = {.op = UPCIE_IPC_OP_CHANNEL_DESTROY,
+							 .nbytes = sizeof(destroy),
+							 .flags = UPCIE_IPC_HDR_TYPE_COMMAND}};
+	struct upcie_ipc_hdr reset = {.op = UPCIE_IPC_OP_DEVICE_RESET,
+				      .nbytes = sizeof(reset),
+				      .flags = UPCIE_IPC_HDR_TYPE_COMMAND};
+	int reply_fds[UPCIE_IPC_FDS_MAX];
+	uint32_t reply_nfds = 0;
+	struct upcie_server_conn *conn;
+	int sv[2], n, ret = -1;
+
+	if (upcie_server_init(&srv) || socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) ||
+	    upcie_server_adopt(&srv, sv[0])) {
+		return -1;
+	}
+	srv.aspaces[0].kind = UPCIE_IPC_ASPACE_KIND_IOMMUFD;
+	srv.ndevs = 1;
+	srv.domain = (struct upcie_server_domain){
+		.release = early_release,
+		.reset = later_reset,
+		.sq_slot_nbytes = sizeof(struct req),
+		.cq_slot_nbytes = sizeof(struct cpl),
+		.channel_open = early_open,
+		.channel_close = later_close,
+	};
+	conn = &srv.conns[0];
+	conn->fds_max = UPCIE_IPC_FDS_MAX;
+	conn->devs = 1;
+	if (upcie_server_channel_create(&srv, conn, &cmd, sizeof(cmd), reply_fds, &reply_nfds) <
+	    0) {
+		goto out;
+	}
+	for (uint32_t i = 0; i < reply_nfds; ++i) {
+		close(reply_fds[i]);
+	}
+	destroy.channel_id = conn->channels[0]->id;
+
+	n = dispatch_owed(&srv, conn, &destroy.hdr);
+	if ((n != -EINPROGRESS) || upcie_server_done(&srv, conn, -EIO) || !conn->channels[0]) {
+		printf("# FAILED: a destroy that failed later; n(%d) channel(%p)\n", n,
+		       (void *)conn->channels[0]);
+		goto out;
+	}
+	n = dispatch_owed(&srv, conn, &destroy.hdr);
+	if ((n != -EINPROGRESS) || upcie_server_done(&srv, conn, 0) || conn->channels[0]) {
+		printf("# FAILED: a destroy that succeeded later; n(%d)\n", n);
+		goto out;
+	}
+
+	srv.devs[0].status.flags |= UPCIE_IPC_DEV_FLAG_FAILED;
+	n = dispatch_owed(&srv, conn, &reset);
+	if ((n != -EINPROGRESS) || upcie_server_done(&srv, conn, -EIO) ||
+	    !(srv.devs[0].status.flags & UPCIE_IPC_DEV_FLAG_FAILED)) {
+		printf("# FAILED: a reset that failed later; n(%d)\n", n);
+		goto out;
+	}
+	n = dispatch_owed(&srv, conn, &reset);
+	if ((n != -EINPROGRESS) || upcie_server_done(&srv, conn, 0) ||
+	    (srv.devs[0].status.flags & UPCIE_IPC_DEV_FLAG_FAILED)) {
+		printf("# FAILED: a reset that succeeded later; n(%d)\n", n);
+		goto out;
+	}
+	ret = 0;
+out:
+	upcie_server_release(&srv, conn);
+	close(sv[1]);
+	upcie_server_term(&srv);
+	return ret;
+}
 
 #define BLOB_NBYTES 64
 
@@ -3446,6 +4303,11 @@ main(void)
 		{"a_client_has_32_channels", test_a_client_has_32_channels},
 		{"channels_leave_descriptors_for_others",
 		 test_channels_leave_descriptors_for_others},
+		{"the_base_keeps_what_an_owner_at_its_bound_closes",
+		 test_the_base_keeps_what_an_owner_at_its_bound_closes},
+		{"term_tells_clients_before_release", test_term_tells_clients_before_release},
+		{"an_owner_at_its_close_bound_is_not_read",
+		 test_an_owner_at_its_close_bound_is_not_read},
 		{"a_mediated_client_gets_no_physical_address",
 		 test_a_mediated_client_gets_no_physical_address},
 		{"dma_map_needs_the_device_and_its_policy",
@@ -3491,12 +4353,22 @@ main(void)
 		{"mediated_needs_a_pin_limit", test_mediated_needs_a_pin_limit},
 		{"a_delegated_client_lets_the_server_choose",
 		 test_a_delegated_client_lets_the_server_choose},
+		{"a_late_put_outlives_the_client", test_a_late_put_outlives_the_client},
+		{"a_peers_descriptors_go_to_fd_close", test_a_peers_descriptors_go_to_fd_close},
+		{"more_descriptors_than_agreed_end_the_connection",
+		 test_more_descriptors_than_agreed_end_the_connection},
+		{"a_failed_version_carries_the_servers_limits",
+		 test_a_failed_version_carries_the_servers_limits},
 		{"maps_give_way_to_the_domains_blob", test_maps_give_way_to_the_domains_blob},
 		{"a_device_the_server_opened_serves_itself",
 		 test_a_device_the_server_opened_serves_itself},
 		{"the_mappers_of_an_address_space", test_the_mappers_of_an_address_space},
 		{"a_waiting_client_is_woken_once", test_a_waiting_client_is_woken_once},
 		{"dma_map_arguments_are_checked", test_dma_map_arguments_are_checked},
+		{"an_answer_given_later_acts_as_one_given_at_once",
+		 test_an_answer_given_later_acts_as_one_given_at_once},
+		{"a_channel_the_domain_did_not_close_stays",
+		 test_a_channel_the_domain_did_not_close_stays},
 	};
 	char dir[] = "/tmp/upcie-test-channel-XXXXXX";
 	int nfailed = 0, status = 0;
