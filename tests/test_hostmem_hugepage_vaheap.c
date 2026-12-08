@@ -68,6 +68,7 @@ test_vaheap(struct hostmem_config *config)
 	CHECK(vaheap.memory.virt && (vaheap.memory.size == NPAGES * page));
 	// No physical address, whether or not the process may read them
 	CHECK(!vaheap.memory.phys_lut && !vaheap.memory.nphys && !vaheap.memory.phys);
+	CHECK(!hostmem_hugepage_vaheap_used(&vaheap) && !hostmem_hugepage_vaheap_used(NULL));
 
 	// Invalid arguments
 	errno = 0;
@@ -102,6 +103,7 @@ test_vaheap(struct hostmem_config *config)
 	memset(a, 0xA5, page);
 	memset(b, 0x5A, 2 * page);
 	CHECK((a[0] == 0xA5) && (a[page - 1] == 0xA5) && (b[0] == 0x5A));
+	CHECK(hostmem_hugepage_vaheap_used(&vaheap) == 3 * page);
 
 	// An array has the size of its elements, and the next allocation follows it
 	arr = hostmem_hugepage_vaheap_alloc_array(&vaheap, 3, 100);
@@ -151,8 +153,10 @@ test_vaheap(struct hostmem_config *config)
 	for (int i = 1; i < NPAGES; i += 2) {
 		hostmem_hugepage_vaheap_free(&vaheap, buf[i]);
 	}
+	CHECK(!hostmem_hugepage_vaheap_used(&vaheap));
 	a = hostmem_hugepage_vaheap_alloc(&vaheap, NPAGES * page);
 	CHECK(a == vaheap.memory.virt);
+	CHECK(hostmem_hugepage_vaheap_used(&vaheap) == NPAGES * page);
 	errno = 0;
 	CHECK(!hostmem_hugepage_vaheap_alloc(&vaheap, NPAGES * page + 1) && (errno == ENOMEM));
 

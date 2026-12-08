@@ -207,6 +207,19 @@ dmamem_heap_free(struct dmamem_heap *heap, size_t offset)
 }
 
 /**
+ * Return the sum of the sizes of the heap's allocations
+ *
+ * For an allocation requested as a number of bytes, the sum holds that number rounded up to a
+ * multiple of the heap's default alignment. For an array, the sum holds elem_count * elem_size.
+ * The gap that an alignment leaves in front of an allocation is a free block and is not counted.
+ */
+static inline size_t
+dmamem_heap_used(const struct dmamem_heap *heap)
+{
+	return heap ? upcie_heap_used(&heap->uheap) : 0;
+}
+
+/**
  * Return the address of an allocation in the space the dmamem describes.
  *
  * A CPU pointer for host-backed dmamems, a device pointer for GPU-backed
