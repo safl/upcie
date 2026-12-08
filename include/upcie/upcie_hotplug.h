@@ -15,6 +15,13 @@
  * function stops serving it. Any user may read the socket, and a message that
  * the kernel did not send is skipped.
  *
+ * While a server holds a function open through vfio-pci, the kernel's unbind
+ * or removal of the function waits until the server closes it, and the kernel
+ * sends the UPCIE_HOTPLUG_REMOVED event only after that close. Such a server
+ * learns of the unbind or removal from the eventfd of
+ * upcie_device_irq_eventfd() with VFIO_PCI_REQ_IRQ_INDEX, and closes the
+ * function when the kernel signals it.
+ *
  * @file upcie_hotplug.h
  * @version 0.13.1
  */
