@@ -35,6 +35,7 @@ endif
 	@sed -i "s/^\([[:space:]]*version: '\)[^']*'/\1$(NEW_VERSION)'/" meson.build
 	@python3 -c "import sys, re, pathlib; [p.write_text(re.sub(r'(@version)\s+.*', rf'\1 {sys.argv[1]}', p.read_text()), encoding='utf-8') for p in pathlib.Path('.').rglob('*.h') if '@version' in p.read_text()]" $(NEW_VERSION)
 	@sed -i "s/MODULE_VERSION(\"[^\"]*\")/MODULE_VERSION(\"$(NEW_VERSION)\")/" experimental/*/module/*.c
+	@sed -i "s/^  version: '[^']*'$$/  version: '$(NEW_VERSION)'/" docs/src/upcie-command.md
 	@if ! head -1 experimental/debian/changelog | grep -q "^upcie-experimental ($(NEW_VERSION))"; then \
 		{ \
 			echo "upcie-experimental ($(NEW_VERSION)) unstable; urgency=medium"; \
