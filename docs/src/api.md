@@ -83,33 +83,3 @@ Doxygen and Breathe. For a narrative overview of what each header is for, see
 
 ```{doxygenfile} upcie/upcie_hotplug.h
 ```
-
-## NVMe
-
-The NVMe headers are deprecated and will be removed from uPCIe in a later
-release; see {doc}`libraries`.
-
-### nvme_controller.h
-
-```{doxygenfile} upcie/nvme/nvme_controller.h
-```
-
-### nvme_qpair.h
-
-```{doxygenfile} upcie/nvme/nvme_qpair.h
-```
-
-### nvme_command.h
-
-```{doxygenfile} upcie/nvme/nvme_command.h
-```
-
-### nvme_request.h
-
-```{doxygenfile} upcie/nvme/nvme_request.h
-```
-
-### nvme_cplane.h
-
-```{doxygenfile} upcie/nvme/nvme_cplane.h
-```

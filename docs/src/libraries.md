@@ -10,9 +10,9 @@ The descriptions below follow the bottom-up layering.
   and printing of fields packed within integers or registers.
 
 `barriers.h`
-: Compiler and memory barriers for ordering loads and stores. The NVMe queue
-  pair uses `dma_wmb()` ahead of the SQ tail doorbell and `dma_rmb()` after the
-  phase check of a completion; the MMIO accessors themselves emit none.
+: Compiler and memory barriers for ordering loads and stores. A driver uses
+  `dma_wmb()` ahead of a doorbell write and `dma_rmb()` after it sees that a
+  completion has arrived; the MMIO accessors themselves emit none.
 
 `debug.h`
 : Conditional debug logging behind a single `UPCIE_DEBUG` macro. Enabled for
@@ -187,56 +187,4 @@ They can still be loaded by hand with `modprobe dmabuf_import` and
 ## Umbrella
 
 `upcie.h`
-: Includes all non-NVMe, non-CUDA components for convenient, all-in-one access.
-
-## NVMe driver components
-
-Enabled by defining `_UPCIE_WITH_NVME` before including the umbrella header.
-These form a minimal user-space NVMe driver and are intentionally limited to
-basic NVMe over PCIe.
-
-```{note}
-The NVMe driver components are deprecated and will be removed from uPCIe in a
-later release. xNVMe maintains the driver in its upcie backend, and the device
-server protocol of [upcie-ipc](https://github.com/safl/upcie-ipc) replaces
-`nvme_cplane.h`.
-```
-
-`nvme_mmio.h`
-: Accessors and structured views for the NVMe controller registers (CAP, VS, CC,
-  CSTS, AQA, DB).
-
-`nvme_controller.h`
-: The `struct nvme_controller` the driver is built around: the PCIe function
-  and its mapped BAR0, the admin queue pair, the queue-identifier bitmap and
-  the register values read at open.
-
-`nvme_controller_dmamem_vfio.h`, `nvme_controller_dmamem_uio.h`,
-`nvme_controller_dmamem_type1.h`
-: Opening and closing a controller with its queues on a `dmamem_heap`, one per
-  way of reaching the device: a vfio device file with iommufd, `resource0`
-  under `uio_pci_generic` with physical addresses, and a vfio type1 container.
-  The first also holds what all three share once BAR0 is mapped: the admin
-  queue, `nvme_admin_sync_dmamem()`, and creating and deleting I/O queue pairs.
-
-`nvme_controller_vfio_pci.h`
-: The bring-up and shutdown the vfio and uio paths share once they have
-  BAR0: acquiring it from a vfio device descriptor, the CC.EN and CSTS.RDY
-  enable sequence, and the CC.SHN and CSTS.SHST shutdown sequence that
-  every path runs before it clears CC.EN.
-
-`nvme_qpair.h`
-: A `struct nvme_qpair` for a submission and completion queue pair: enqueue,
-  doorbell update, reaping completions and synchronous submission. Its memory
-  comes from `nvme_qpair_dmamem_init()`.
-
-`nvme_command.h`
-: The NVMe command format and helpers for initializing common admin and I/O
-  commands.
-
-`nvme_request.h`
-: A `struct nvme_request` tracking the lifecycle of a single command, and the
-  PRP builders that describe a payload in a `dmamem` to the controller.
-
-`nvme_qid.h`
-: An abstraction for queue identifiers, tracking queue type, index, and role.
+: Includes all components for convenient, all-in-one access.

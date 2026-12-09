@@ -20,20 +20,6 @@
  * required by your driver. This pattern is intentional: the bundle is a convenience, not a
  * requirement.
  *
- * Extension: NVMe
- * ---------------
- *
- * The NVMe extension provides data structures and helpers for building an NVMe driver using uPCIe.
- * It builds on uPCIe's libraries for bitfield manipulation, memory-mapped I/O (MMIO), and direct
- * memory access (DMA). To enable it, define the following before including this bundle:
- *
- *   #define _UPCIE_WITH_NVME
- *   #include <upcie/upcie.h>
- *
- * The NVMe extension is deprecated and will be removed from uPCIe in a later release. xNVMe
- * maintains the NVMe driver in its upcie backend, and the device server protocol of upcie-ipc,
- * https://github.com/safl/upcie-ipc, replaces the control plane of nvme_cplane.h.
- *
  * @file upcie.h
  * @version 0.13.1
  */
@@ -108,21 +94,6 @@ extern "C" {
 #include <upcie/dmamem_vaddr.h>
 #include <upcie/dmamem_hostmem.h>
 #include <upcie/dmamem_heap.h>
-
-// uPCIe NVMe libraries
-#ifdef _UPCIE_WITH_NVME
-#include <upcie/nvme/nvme_command.h>
-#include <upcie/nvme/nvme_request.h>
-#include <upcie/nvme/nvme_mmio.h>
-#include <upcie/nvme/nvme_qid.h>
-#include <upcie/nvme/nvme_qpair.h>
-#include <upcie/nvme/nvme_controller.h>
-#include <upcie/nvme/nvme_cplane.h>
-#include <upcie/nvme/nvme_controller_vfio_pci.h>
-#include <upcie/nvme/nvme_controller_dmamem_vfio.h>
-#include <upcie/nvme/nvme_controller_dmamem_uio.h>
-#include <upcie/nvme/nvme_controller_dmamem_type1.h>
-#endif
 #include <upcie/upcie_mem.h>
 /* EXPERIMENTAL: needs the out-of-tree dmabuf-import DKMS module. Must follow
  * <upcie/upcie_mem.h> and <upcie/dmamem_iommu_map_pa.h>. */

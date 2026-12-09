@@ -193,8 +193,6 @@ jobs:
         meson compile -C builddir
 
     - name: Test
-      env:
-        TSAN_OPTIONS: suppressions=${{ github.workspace }}/tests/tsan.supp
       run: meson test -C builddir --print-errorlogs
 
   #

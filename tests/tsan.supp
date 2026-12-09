@@ -1,8 +1,0 @@
-# ThreadSanitizer suppressions for the concurrency job in CI
-#
-# These test threads stand in for a device: emu_run() writes the controller's
-# registers and post_late() writes a completion, as the device would by DMA.
-# The library's side of both is unsynchronised by design, as its other end is
-# a device, not a thread.
-race:emu_run
-race:post_late

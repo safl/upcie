@@ -8,8 +8,8 @@ uPCIe: user-space PCIe libraries
 
 uPCIe is a set of header-only C libraries for user-space PCIe device interaction
 on Linux. It provides hugepage-backed DMA, MMIO accessors, PCI discovery and BAR
-mapping, VFIO wrappers, dma-buf helpers, and a minimalist NVMe driver, with no
-dependencies beyond the Linux UAPI headers. A Rust crate in ``rust/`` covers
+mapping, VFIO wrappers, dma-buf helpers, and the handles a device server keeps
+for its devices, with no dependencies beyond the Linux UAPI headers. A Rust crate in ``rust/`` covers
 PCI discovery, MMIO, VFIO, iommufd, DMA memory and barriers, with no
 dependencies either.
 
