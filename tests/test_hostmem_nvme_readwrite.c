@@ -5,15 +5,13 @@
  * ============================================================================
  *
  * Writes LBA 0 of namespace 1 and reads it back; fails when the bytes differ. The PRPs are
- * physical addresses, so this needs iommu=pt or no IOMMU. A command submitted and never reaped
- * keeps its request, since the controller still owns the identifier.
+ * physical addresses, so this needs iommu=pt or no IOMMU.
  *
  * Usage:
  *   test_hostmem_nvme_readwrite <PCI-BDF>
  */
 
-#define _UPCIE_WITH_NVME
-#include <upcie/upcie.h>
+#include "nvme_min.h"
 
 #define HEAP_NBYTES (16ULL * 1024 * 1024)
 
@@ -22,22 +20,19 @@ struct rte {
 	struct hostmem_hugepage hp;
 	struct dmamem dmem;
 	struct dmamem_heap heap;
-	struct nvme_controller ctrlr;
-	struct nvme_dmamem_uio_ctx ctx;
-	struct nvme_qpair ioq;
-	size_t ioq_sq, ioq_cq, ioq_prp;
-	int hp_alive, dmem_alive, heap_alive, ctrlr_alive, ioq_alive;
+	struct upcie_device dev;
+	struct nvme_min ctrlr;
+	int hp_alive, dmem_alive, heap_alive, dev_alive, ctrlr_alive;
 };
 
 static void
 rte_term(struct rte *rte)
 {
-	if (rte->ioq_alive) {
-		nvme_controller_delete_io_qpair_dmamem(&rte->ctrlr, &rte->ioq, &rte->heap,
-						       rte->ioq_sq, rte->ioq_cq, rte->ioq_prp);
-	}
 	if (rte->ctrlr_alive) {
-		nvme_controller_close_dmamem_uio(&rte->ctrlr, &rte->ctx, &rte->heap);
+		nvme_min_close(&rte->ctrlr);
+	}
+	if (rte->dev_alive) {
+		upcie_device_close(&rte->dev);
 	}
 	if (rte->heap_alive) {
 		dmamem_heap_term(&rte->heap);
@@ -84,21 +79,19 @@ rte_init(struct rte *rte, const char *bdf)
 	}
 	rte->heap_alive = 1;
 
-	nvme_dmamem_uio_ctx_init(&rte->ctx);
-	err = nvme_controller_open_dmamem_uio(&rte->ctrlr, &rte->ctx, &rte->heap, bdf);
+	err = upcie_device_open_uio(&rte->dev, bdf);
 	if (err) {
-		printf("FAILED: nvme_controller_open_dmamem_uio(%s); err(%d)\n", bdf, err);
+		printf("FAILED: upcie_device_open_uio(%s); err(%d)\n", bdf, err);
+		return err;
+	}
+	rte->dev_alive = 1;
+
+	err = nvme_min_open(&rte->ctrlr, &rte->dev, &rte->heap);
+	if (err) {
+		printf("FAILED: nvme_min_open(%s); err(%d)\n", bdf, err);
 		return err;
 	}
 	rte->ctrlr_alive = 1;
-
-	err = nvme_controller_create_io_qpair_dmamem(&rte->ctrlr, &rte->ioq, 32, &rte->heap,
-						     &rte->ioq_sq, &rte->ioq_cq, &rte->ioq_prp);
-	if (err) {
-		printf("FAILED: nvme_controller_create_io_qpair_dmamem(); err(%d)\n", err);
-		return err;
-	}
-	rte->ioq_alive = 1;
 
 	return 0;
 }
@@ -106,56 +99,15 @@ rte_init(struct rte *rte, const char *bdf)
 static int
 nvme_io(struct rte *rte, uint8_t opc, void *buffer, size_t buffer_size)
 {
-	struct nvme_completion cpl = {0};
-	struct nvme_command cmd = {0};
-	struct nvme_request *req;
-	uint8_t sc, sct;
 	int err;
 
-	req = nvme_request_alloc(rte->ioq.rpool);
-	if (!req) {
-		printf("FAILED: nvme_request_alloc(); errno(%d)\n", errno);
-		return -errno;
-	}
-	cmd.cid = req->cid;
-	cmd.nsid = 1;
-	cmd.opc = opc;
-	cmd.cdw10 = 0; ///< SLBA == 0
-	cmd.cdw12 = 0; ///< NLB == 0
-
-	err = nvme_request_prep_command_prps_contig_dmamem(req, &rte->dmem, buffer, buffer_size,
-							   &cmd);
+	err = nvme_min_rw(&rte->ctrlr, opc, 1, 0, 1, dmamem_va_to_iova(&rte->dmem, buffer),
+			  buffer_size);
 	if (err) {
-		printf("FAILED: nvme_request_prep_command_prps_contig_dmamem(); err(%d)\n", err);
-		nvme_request_free(rte->ioq.rpool, req->cid);
-		return err;
+		printf("FAILED: nvme_min_rw(opc(0x%x)); err(%d)\n", opc, err);
 	}
 
-	err = nvme_qpair_enqueue(&rte->ioq, &cmd);
-	if (err) {
-		printf("FAILED: nvme_qpair_enqueue(); err(%d)\n", err);
-		nvme_request_free(rte->ioq.rpool, req->cid);
-		return err;
-	}
-
-	nvme_qpair_sqdb_update(&rte->ioq);
-
-	err = nvme_qpair_reap_cpl(&rte->ioq, rte->ctrlr.base.timeout_ms, &cpl);
-	if (err) {
-		printf("FAILED: nvme_qpair_reap_cpl(); err(%d)\n", err);
-		return err;
-	}
-
-	nvme_request_free(rte->ioq.rpool, cpl.cid);
-
-	sc = (cpl.status & 0x1FE) >> 1;
-	sct = (cpl.status & 0xE00) >> 9;
-	if (sc) {
-		printf("FAILED: Status Code Type(0x%x), Status Code(0x%x)\n", sct, sc);
-		return -EIO;
-	}
-
-	return 0;
+	return err;
 }
 
 int
