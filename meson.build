@@ -27,9 +27,12 @@ conf = configure_file(
 add_project_arguments(['-include', 'upcie_config.h'], language: 'c')
 
 # For other Meson projects: dependency('upcie') finds this one when it is a
-# wrap or subproject, and an installed uPCIe through upcie.pc otherwise
+# wrap or subproject, and an installed uPCIe through upcie.pc otherwise. The
+# variable 'includedir' names the headers' directory either way, for a project
+# that runs a compiler of its own on them
 upcie_dep = declare_dependency(
-  include_directories: include_directories('include')
+  include_directories: include_directories('include'),
+  variables: {'includedir': meson.current_source_dir() / 'include'},
 )
 meson.override_dependency('upcie', upcie_dep)
 
