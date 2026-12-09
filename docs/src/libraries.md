@@ -218,6 +218,14 @@ Enabled by defining `_UPCIE_WITH_NVME` before including the umbrella header.
 These form a minimal user-space NVMe driver and are intentionally limited to
 basic NVMe over PCIe.
 
+```{note}
+The NVMe driver components are deprecated. The NVMe driver is moving into the
+upcie backend of xNVMe; uPCIe removes the components once xNVMe contains the
+driver. The device server protocol of
+[upcie-ipc](https://github.com/safl/upcie-ipc) replaces
+`nvme_cplane.h`.
+```
+
 `nvme_mmio.h`
 : Accessors and structured views for the NVMe controller registers (CAP, VS, CC,
   CSTS, AQA, DB).
