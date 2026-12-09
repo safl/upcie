@@ -76,6 +76,9 @@ Doxygen and Breathe. For a narrative overview of what each header is for, see
 
 ## NVMe
 
+The NVMe headers are deprecated and will be removed from uPCIe in a later
+release; see {doc}`libraries`.
+
 ### nvme_controller.h
 
 ```{doxygenfile} upcie/nvme/nvme_controller.h

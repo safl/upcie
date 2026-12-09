@@ -8,6 +8,9 @@
  * This header defines basic structures and access patterns for working with an NVMe controller,
  * including BAR-space mappings, controller registers, and values derived from register content.
  *
+ * Deprecated: xNVMe maintains the NVMe driver in its upcie backend, and uPCIe will remove the
+ * headers of include/upcie/nvme/ in a later release.
+ *
  * @file nvme_controller.h
  * @version 0.13.1
  */
