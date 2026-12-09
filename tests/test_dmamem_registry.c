@@ -12,7 +12,6 @@
  */
 // The checks are assert()s, which NDEBUG removes, so the test undefines NDEBUG
 #undef NDEBUG
-#define _UPCIE_WITH_NVME
 #include <upcie/upcie.h>
 
 #define GRAN (2UL * 1024 * 1024)

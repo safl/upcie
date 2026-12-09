@@ -109,7 +109,6 @@ fake_ioctl(int fd, unsigned long request, ...)
 #define free counted_free
 #define ioctl fake_ioctl
 
-#define _UPCIE_WITH_NVME
 #include <upcie/upcie.h>
 
 #define GRAN 4096UL
