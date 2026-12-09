@@ -96,10 +96,7 @@ cijoe tasks/dmamem_nvme_vram_smoketest.yaml $CONFIGS # NVMe I/O on the GPU's BAR
 ```
 
 Provisioning pulls a multi-gigabyte guest image and requires `/dev/kvm` and
-docker or podman (`DEVENV_ENGINE=podman`) on the host. `make deploy` also builds
-the Rust NVMe example there, so the host needs cargo, Rust 1.85 or later, and
-the `x86_64-unknown-linux-musl` target (`rustup target add
-x86_64-unknown-linux-musl`); see [Rust](rust.md).
+docker or podman (`DEVENV_ENGINE=podman`) on the host.
 
 ## Retargeting
 
