@@ -1,5 +1,11 @@
 # Control plane
 
+```{note}
+The control plane of `nvme_cplane.h` is deprecated and will be removed from
+uPCIe in a later release. The device server protocol of
+[upcie-ipc](https://github.com/safl/upcie-ipc) replaces it.
+```
+
 A vfio device file cannot be bound twice. So a process that wants a controller
 another process already has open cannot open it again; it has to be handed the
 descriptor. A shared memory segment cannot carry one. A unix socket can, and
