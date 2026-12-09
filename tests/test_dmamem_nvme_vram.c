@@ -11,8 +11,7 @@
  * CONTROLLER whose PRP1 points into that VRAM IOVA range. The controller
  * DMAs the 4 KiB identify response directly into GPU memory; we then peek
  * at that VRAM offset by mmap-ing the GPU BAR through the vfio device fd
- * and checking that the controller SN prefix landed at the expected byte
- * position of the identify structure.
+ * and compare the 4 KiB with an IDENTIFY CONTROLLER into host memory.
  *
  * On top of that IDENTIFY proof, an IO-queue-pair WRITE exercises the
  * fragile peer direction: the controller *reads* GPU VRAM over PCIe
@@ -24,58 +23,25 @@
  *   e.g.
  *   test_dmamem_nvme_vram /dev/vfio/devices/vfio0 /dev/vfio/devices/vfio1 0 0x400000000
  */
-#define _UPCIE_WITH_NVME
-#include <upcie/upcie.h>
+#include "nvme_min.h"
 
 #define IDENTIFY_OFFSET 0x2000 /* 8 KiB into VRAM, arbitrary */
 #define WRITE_NBYTES 4096u
 
-/**
- * Read the LBA size of namespace `nsid`, so a transfer is expressed in its blocks.
- */
-static int
-read_lba_bytes(struct nvme_controller *ctrlr, struct dmamem_heap *heap, uint32_t nsid,
-	       uint32_t *lba_bytes)
+static uint8_t
+pattern_at(size_t i)
 {
-	struct nvme_completion cpl = {0};
-	struct nvme_command cmd = {0};
-	size_t off = 0;
-	uint8_t *buf;
-	uint32_t lbaf, lbads;
-	int err;
+	return (uint8_t)(0xA5 ^ (i & 0xFF));
+}
 
-	err = dmamem_heap_alloc_aligned(heap, 4096, 4096, &off);
-	if (err) {
-		fprintf(stderr, "FAIL: dmamem_heap_alloc_aligned(identify) err(%d)\n", err);
-		return err;
-	}
-	buf = dmamem_heap_at_va(heap, off);
-	memset(buf, 0, 4096);
-
-	cmd.opc = 0x06; /* IDENTIFY */
-	cmd.nsid = nsid;
-	cmd.prp1 = dmamem_heap_at_iova(heap, off);
-	cmd.cdw10 = 0; /* CNS=0: Identify Namespace */
-	err = nvme_qpair_submit_sync(&ctrlr->aq, &cmd, ctrlr->base.admin_timeout_ms, &cpl);
-	if (err) {
-		fprintf(stderr, "FAIL: IDENTIFY NAMESPACE err(%d)\n", err);
-		/* Not freed after a timeout: the controller may still write to it. */
-		if (err == -EIO) {
-			dmamem_heap_free(heap, off);
+static int
+pattern_differs(const uint8_t *buf, size_t nbytes)
+{
+	for (size_t i = 0; i < nbytes; i++) {
+		if (buf[i] != pattern_at(i)) {
+			return 1;
 		}
-		return err;
 	}
-
-	/* FLBAS[3:0] indexes the LBA format table at byte 128. LBADS, byte 2 of
-	 * a 4-byte entry, is log2 of the LBA size. */
-	memcpy(&lbaf, &buf[128 + (buf[26] & 0xF) * 4], sizeof(lbaf));
-	lbads = (lbaf >> 16) & 0xFF;
-	dmamem_heap_free(heap, off);
-	if (lbads < 9 || lbads > 12) {
-		fprintf(stderr, "FAIL: LBADS(%u) outside 9..12\n", lbads);
-		return -ENOTSUP;
-	}
-	*lba_bytes = 1u << lbads;
 
 	return 0;
 }
@@ -158,10 +124,8 @@ main(int argc, char *argv[])
 	struct dmamem gpu_bar_dmem = {0};
 	struct dmamem admin_dmem = {0};
 	struct dmamem_heap admin_heap = {0};
-	struct nvme_controller ctrlr = {0};
-	struct nvme_dmamem_vfio_ctx nvme_ctx = {0};
-	struct nvme_command cmd = {0};
-	struct nvme_completion cpl = {0};
+	struct upcie_device dev = {0};
+	struct nvme_min ctrlr = {0};
 	void *gpu_bar_va = NULL;
 	size_t gpu_bar_va_size = 0;
 	uint32_t gpu_bar_index;
@@ -199,8 +163,7 @@ main(int argc, char *argv[])
 	       ", cpu bar view=%p size=%zu\n",
 	       gpu_bar_dmem.base_iova, (uint64_t)gpu_bar_dmem.size, gpu_bar_va, gpu_bar_va_size);
 
-	/* Hugepage-backed dmamem for the NVMe admin queue backing; the per-request
-	 * PRP scratch alone is NVME_REQUEST_POOL_LEN pages. */
+	/* Hugepage-backed dmamem for the NVMe queues and the readback buffer. */
 	err = dmamem_from_memfd(&admin_dmem, &iommufd, 16ULL * 1024 * 1024, 2ULL * 1024 * 1024);
 	if (err) {
 		fprintf(stderr, "FAIL: dmamem_from_memfd(admin) err(%d)\n", err);
@@ -212,10 +175,15 @@ main(int argc, char *argv[])
 		goto out_admin_dmem;
 	}
 
-	err = nvme_controller_open_dmamem_vfio(&ctrlr, &nvme_ctx, &iommufd, &admin_heap, argv[1]);
+	err = upcie_device_open_vfio_cdev(&dev, argv[1], &iommufd);
 	if (err) {
-		fprintf(stderr, "FAIL: nvme_controller_open_dmamem_vfio err(%d)\n", err);
+		fprintf(stderr, "FAIL: upcie_device_open_vfio_cdev err(%d)\n", err);
 		goto out_admin_heap;
+	}
+	err = nvme_min_open(&ctrlr, &dev, &admin_heap);
+	if (err) {
+		fprintf(stderr, "FAIL: nvme_min_open err(%d)\n", err);
+		goto out_dev;
 	}
 
 	/* Prime the GPU-side target region so we can distinguish DMA'd bytes from
@@ -225,53 +193,47 @@ main(int argc, char *argv[])
 
 	identify_iova = gpu_bar_dmem.base_iova + IDENTIFY_OFFSET;
 
-	cmd.opc = 0x06; /* IDENTIFY */
-	cmd.cid = 1;
-	cmd.prp1 = identify_iova;
-	cmd.cdw10 = 1; /* CNS=1: Identify Controller */
-
 	printf("issue: IDENTIFY CONTROLLER, PRP1=0x%" PRIx64 " (gpu VRAM IOVA base 0x%" PRIx64
 	       " + offset 0x%x)\n",
 	       identify_iova, gpu_bar_dmem.base_iova, IDENTIFY_OFFSET);
 
-	err = nvme_qpair_enqueue(&ctrlr.aq, &cmd);
+	err = nvme_min_identify(&ctrlr, 0, 1, identify_iova);
 	if (err) {
-		fprintf(stderr, "FAIL: nvme_qpair_enqueue err(%d)\n", err);
-		goto out_ctrlr;
-	}
-	nvme_qpair_sqdb_update(&ctrlr.aq);
-
-	err = nvme_qpair_reap_cpl(&ctrlr.aq, ctrlr.base.admin_timeout_ms, &cpl);
-	if (err) {
-		fprintf(stderr, "FAIL: nvme_qpair_reap_cpl err(%d)\n", err);
-		goto out_ctrlr;
-	}
-	if ((cpl.status >> 1) & 0x7FF) {
-		fprintf(stderr, "FAIL: IDENTIFY CQE status=0x%x\n", cpl.status);
-		err = -EIO;
+		fprintf(stderr, "FAIL: nvme_min_identify err(%d)\n", err);
 		goto out_ctrlr;
 	}
 
-	/* Peek at the VRAM at IDENTIFY_OFFSET via the BAR mmap and confirm the
-	 * identify data landed. The identify buffer layout:
-	 *   [4..23]  SN  (20 bytes)
-	 *   [24..63] MN  (40 bytes)
-	 *   [64..71] FR  (8 bytes)
+	/*
+	 * The identify data in VRAM must equal an identify of the same controller
+	 * into host memory. A BAR that is no plain window onto VRAM reads back
+	 * something else, and a check of a single byte would not see it.
 	 */
 	{
 		uint8_t *view = (uint8_t *)gpu_bar_va + IDENTIFY_OFFSET;
-		char sn[21] = {0}, mn[41] = {0}, fr[9] = {0};
+		size_t host_off = 0;
+		uint8_t *host;
 
-		memcpy(sn, view + 4, 20);
-		memcpy(mn, view + 24, 40);
-		memcpy(fr, view + 64, 8);
-		printf("VRAM peek: SN='%.20s' MN='%.40s' FR='%.8s'\n", sn, mn, fr);
-
-		if (sn[0] == 0 || (sn[0] == (char)0x00 && sn[1] == 0)) {
-			fprintf(stderr, "FAIL: VRAM at IDENTIFY_OFFSET still zeroed after DMA\n");
+		err = dmamem_heap_alloc_aligned(&admin_heap, 4096, 4096, &host_off);
+		if (err) {
+			fprintf(stderr, "FAIL: dmamem_heap_alloc_aligned(identify) err(%d)\n",
+				err);
+			goto out_ctrlr;
+		}
+		host = dmamem_heap_at_va(&admin_heap, host_off);
+		err = nvme_min_identify(&ctrlr, 0, 1, dmamem_heap_at_iova(&admin_heap, host_off));
+		if (err) {
+			fprintf(stderr, "FAIL: nvme_min_identify(host) err(%d)\n", err);
+			goto out_ctrlr;
+		}
+		printf("VRAM peek: SN='%.20s' host SN='%.20s'\n", (char *)view + 4,
+		       (char *)host + 4);
+		if (memcmp(view, host, 4096)) {
+			fprintf(stderr,
+				"FAIL: the identify data in VRAM differs from the host's\n");
 			err = -EIO;
 			goto out_ctrlr;
 		}
+		dmamem_heap_free(&admin_heap, host_off);
 	}
 
 	printf("OK: NVMe DMAed IDENTIFY response into GPU VRAM through iommufd IOAS\n");
@@ -279,14 +241,11 @@ main(int argc, char *argv[])
 	/*
 	 * WRITE from VRAM through an IO queue pair: the controller must *read*
 	 * GPU memory over PCIe (PRP1 in VRAM, data flowing device-inbound), the
-	 * more fragile peer direction. Create an IO qpair on the dmamem path,
-	 * prime a VRAM offset with a known pattern, WRITE it to LBA 0, then read
-	 * LBA 0 back into host memory and confirm the pattern round-tripped.
-	 * This overwrites LBA 0 on the DUT.
+	 * more fragile peer direction. Prime a VRAM offset with a known pattern,
+	 * WRITE it to LBA 0, then read LBA 0 back into host memory and confirm
+	 * the pattern round-tripped. This overwrites LBA 0 on the DUT.
 	 */
 	{
-		struct nvme_qpair ioq = {0};
-		size_t ioq_sq = 0, ioq_cq = 0, ioq_prp = 0;
 		const uint32_t NSID = 1;
 		const size_t WRITE_OFFSET = 0x4000;
 		uint8_t *vram = (uint8_t *)gpu_bar_va + WRITE_OFFSET;
@@ -294,10 +253,11 @@ main(int argc, char *argv[])
 		size_t verify_off = 0;
 		uint8_t *verify_va;
 		uint32_t lba_bytes = 0;
-		uint32_t nblocks_m1;
+		uint16_t nblocks;
 
-		err = read_lba_bytes(&ctrlr, &admin_heap, NSID, &lba_bytes);
+		err = nvme_min_lba_nbytes(&ctrlr, NSID, &lba_bytes);
 		if (err) {
+			fprintf(stderr, "FAIL: nvme_min_lba_nbytes err(%d)\n", err);
 			goto out_ctrlr;
 		}
 		if (lba_bytes > WRITE_NBYTES || WRITE_NBYTES % lba_bytes) {
@@ -307,75 +267,50 @@ main(int argc, char *argv[])
 			err = -ENOTSUP;
 			goto out_ctrlr;
 		}
-		nblocks_m1 = WRITE_NBYTES / lba_bytes - 1;
-
-		err = nvme_controller_create_io_qpair_dmamem(&ctrlr, &ioq, 32, &admin_heap,
-							     &ioq_sq, &ioq_cq, &ioq_prp);
-		if (err) {
-			fprintf(stderr, "FAIL: nvme_controller_create_io_qpair_dmamem err(%d)\n",
-				err);
-			goto out_ctrlr;
-		}
+		nblocks = WRITE_NBYTES / lba_bytes;
 
 		err = dmamem_heap_alloc_aligned(&admin_heap, WRITE_NBYTES, 4096, &verify_off);
 		if (err) {
 			fprintf(stderr, "FAIL: dmamem_heap_alloc_aligned(verify buf) err(%d)\n",
 				err);
-			goto io_done;
+			goto out_ctrlr;
 		}
 		verify_va = dmamem_heap_at_va(&admin_heap, verify_off);
 
 		/* Prime the VRAM source with a recognizable pattern. */
 		for (size_t i = 0; i < WRITE_NBYTES; i++) {
-			vram[i] = (uint8_t)(0xA5 ^ (i & 0xFF));
+			vram[i] = pattern_at(i);
 		}
 
 		/* WRITE LBA 0 from VRAM: the controller reads GPU memory. */
-		memset(&cmd, 0, sizeof(cmd));
-		cmd.opc = 0x01; /* NVMe WRITE */
-		cmd.cid = 1;
-		cmd.nsid = NSID;
-		cmd.prp1 = write_iova;
-		cmd.cdw12 = nblocks_m1;
 		printf("issue: NVMe WRITE LBA 0..%u <- PRP1=0x%" PRIx64
 		       " (VRAM IOVA base 0x%" PRIx64 " + offset 0x%zx)\n",
-		       nblocks_m1, write_iova, gpu_bar_dmem.base_iova, WRITE_OFFSET);
-		err = nvme_qpair_submit_sync(&ioq, &cmd, ctrlr.base.timeout_ms, &cpl);
+		       nblocks - 1U, write_iova, gpu_bar_dmem.base_iova, WRITE_OFFSET);
+		err = nvme_min_rw(&ctrlr, NVME_MIN_OPC_WRITE, NSID, 0, nblocks, write_iova,
+				  WRITE_NBYTES);
 		if (err) {
 			fprintf(stderr, "FAIL: WRITE from VRAM err(%d)\n", err);
-			goto io_done;
+			goto out_ctrlr;
 		}
 
 		/* Read LBA 0 back to host memory and confirm the pattern. */
-		memset(&cmd, 0, sizeof(cmd));
-		cmd.opc = 0x02; /* NVMe READ */
-		cmd.cid = 1;
-		cmd.nsid = NSID;
-		cmd.prp1 = dmamem_heap_at_iova(&admin_heap, verify_off);
-		cmd.cdw12 = nblocks_m1;
-		err = nvme_qpair_submit_sync(&ioq, &cmd, ctrlr.base.timeout_ms, &cpl);
+		err = nvme_min_rw(&ctrlr, NVME_MIN_OPC_READ, NSID, 0, nblocks,
+				  dmamem_heap_at_iova(&admin_heap, verify_off), WRITE_NBYTES);
 		if (err) {
 			fprintf(stderr, "FAIL: verify READ LBA 0 err(%d)\n", err);
-		} else if (memcmp(verify_va, vram, WRITE_NBYTES) == 0) {
+		} else if (pattern_differs(verify_va, WRITE_NBYTES) == 0) {
 			printf("OK: NVMe WRITE from VRAM round-tripped through LBA 0"
 			       " (device read GPU memory over PCIe)\n");
 		} else {
 			fprintf(stderr, "FAIL: LBA 0 readback does not match the VRAM pattern\n");
 			err = -EIO;
 		}
-
-io_done:
-		{
-			int derr = nvme_controller_delete_io_qpair_dmamem(
-				&ctrlr, &ioq, &admin_heap, ioq_sq, ioq_cq, ioq_prp);
-			if (derr && !err) {
-				err = derr;
-			}
-		}
 	}
 
 out_ctrlr:
-	nvme_controller_close_dmamem_vfio(&ctrlr, &nvme_ctx, &admin_heap);
+	nvme_min_close(&ctrlr);
+out_dev:
+	upcie_device_close(&dev);
 out_admin_heap:
 	dmamem_heap_term(&admin_heap);
 out_admin_dmem:
