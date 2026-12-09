@@ -30,6 +30,10 @@
  *   #define _UPCIE_WITH_NVME
  *   #include <upcie/upcie.h>
  *
+ * The NVMe extension is deprecated. xNVMe is taking over the NVMe driver in its upcie backend;
+ * uPCIe removes the headers of include/upcie/nvme/ once it has. The device server protocol of
+ * upcie-ipc replaces the control plane of nvme_cplane.h.
+ *
  * @file upcie.h
  * @version 0.13.1
  */
