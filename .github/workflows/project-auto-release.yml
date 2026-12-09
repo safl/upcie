@@ -3,9 +3,9 @@ name: project-auto-release
 
 # A commit on main with the subject 'ver: bump to vX.Y.Z' releases X.Y.Z, once
 # the pull request that merged it passed verify and upcie-experimental-dkms on
-# the same tree. The release dispatches both on the tag, as a tag created with
-# the workflow token triggers no push event: verify publishes the crate and
-# upcie-experimental-dkms attaches the deb.
+# the same tree. The release dispatches upcie-experimental-dkms on the tag, as a
+# tag created with the workflow token triggers no push event, and it attaches
+# the deb.
 on:
   push:
     branches: [main]
@@ -40,5 +40,4 @@ jobs:
         version: ${{ steps.check.outputs.version }}
         notes-file: ${{ steps.check.outputs.notes-file }}
         dispatch: |
-          verify.yml
           upcie-experimental-dkms.yml
