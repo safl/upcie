@@ -17,6 +17,9 @@
  * socket, one message per packet, so a message and the descriptors it carries
  * arrive together or not at all. None of it is on the I/O path.
  *
+ * Deprecated: the device server protocol of upcie-ipc replaces this control plane, and uPCIe
+ * will remove nvme_cplane.h in a later release.
+ *
  * @file nvme_cplane.h
  * @version 0.13.1
  */
