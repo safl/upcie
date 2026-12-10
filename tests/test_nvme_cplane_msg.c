@@ -283,6 +283,32 @@ test_recv_sees_the_peer_go(void)
 	return 0;
 }
 
+static int
+test_peer_cred_names_this_process(void)
+{
+	struct ucred cred = {0};
+	int sv[2], err;
+
+	assert(!socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv));
+
+	err = nvme_cplane_peer_cred(sv[0], &cred);
+	close(sv[0]);
+	close(sv[1]);
+	if (err) {
+		printf("FAILED: nvme_cplane_peer_cred(); err(%d)\n", err);
+		return 1;
+	}
+	if ((cred.pid != getpid()) || (cred.uid != getuid()) || (cred.gid != getgid())) {
+		printf("FAILED: peer pid(%d) uid(%u) gid(%u), expected pid(%d) uid(%u) gid(%u)\n",
+		       (int)cred.pid, (unsigned)cred.uid, (unsigned)cred.gid, (int)getpid(),
+		       (unsigned)getuid(), (unsigned)getgid());
+		return 1;
+	}
+
+	printf("PASSED: the peer's credentials name this process\n");
+	return 0;
+}
+
 int
 main(void)
 {
@@ -295,6 +321,7 @@ main(void)
 	failed += test_recv_returns_on_timeout();
 	failed += test_wrong_sized_packets_are_refused();
 	failed += test_recv_sees_the_peer_go();
+	failed += test_peer_cred_names_this_process();
 
 	return failed ? EXIT_FAILURE : EXIT_SUCCESS;
 }
