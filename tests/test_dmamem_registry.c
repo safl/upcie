@@ -281,6 +281,86 @@ test_populate_is_given_the_registered_address(void)
 	return 0;
 }
 
+/**
+ * A failed dmamem_from_hostmem_registry() sets dmem.fd to -1, not to a value
+ * that dmamem_destroy() or a caller would close as an open descriptor.
+ */
+static int
+test_failed_hostmem_registry_leaves_no_fd(void)
+{
+	struct hostmem_config config = {.hugepgsz = GRAN};
+	uint64_t lut[1] = {0xCCCC000000ULL};
+	struct hostmem_hugepage hp = {
+		.virt = (void *)BASE,
+		.size = GRAN,
+		.config = &config,
+		.phys_lut = lut,
+	};
+	struct dmamem dmem;
+
+	if (!dmamem_from_hostmem_registry(&dmem, &hp, 65)) {
+		printf("FAILED: dmamem_from_hostmem_registry() with va_bits 65 succeeded\n");
+		return 1;
+	}
+	if (dmem.fd != -1) {
+		printf("FAILED: a failed registry init left fd(%d)\n", dmem.fd);
+		return 1;
+	}
+
+	hp.virt = (void *)(BASE + 4096);
+	if (!dmamem_from_hostmem_registry(&dmem, &hp, 0)) {
+		printf("FAILED: dmamem_from_hostmem_registry() of an unaligned hugepage "
+		       "succeeded\n");
+		return 1;
+	}
+	if (dmem.fd != -1) {
+		printf("FAILED: a failed dmamem_registry_adopt() left fd(%d)\n", dmem.fd);
+		return 1;
+	}
+
+	printf("PASSED: a failed dmamem_from_hostmem_registry() leaves fd -1\n");
+	return 0;
+}
+
+/**
+ * A failed dmamem_from_shared_hostmem() also sets dmem.fd to -1.
+ */
+static int
+test_failed_shared_lut_leaves_no_fd(void)
+{
+	uint64_t buf[(sizeof(struct hostmem_shared_desc) / sizeof(uint64_t)) + 1] = {0};
+	struct hostmem_shared_desc *desc = (struct hostmem_shared_desc *)buf;
+	struct dmamem dmem;
+
+	desc->version = HOSTMEM_SHARED_DESC_VERSION;
+	desc->kind = HOSTMEM_SHARED_LUT;
+	desc->nbytes = GRAN;
+	desc->nphys = 1;
+	desc->gran_shift = GRAN_SHIFT;
+	desc->phys[0] = 0xCCCC000000ULL;
+
+	if (!dmamem_from_shared_hostmem(&dmem, (void *)BASE, desc, 65)) {
+		printf("FAILED: dmamem_from_shared_hostmem() with va_bits 65 succeeded\n");
+		return 1;
+	}
+	if (dmem.fd != -1) {
+		printf("FAILED: a failed registry init left fd(%d)\n", dmem.fd);
+		return 1;
+	}
+
+	if (!dmamem_from_shared_hostmem(&dmem, (void *)(BASE + 4096), desc, 0)) {
+		printf("FAILED: dmamem_from_shared_hostmem() of an unaligned base succeeded\n");
+		return 1;
+	}
+	if (dmem.fd != -1) {
+		printf("FAILED: a failed dmamem_registry_adopt() left fd(%d)\n", dmem.fd);
+		return 1;
+	}
+
+	printf("PASSED: a failed dmamem_from_shared_hostmem() leaves fd -1\n");
+	return 0;
+}
+
 int
 main(void)
 {
@@ -300,6 +380,12 @@ main(void)
 		return 1;
 	}
 	if (test_populate_is_given_the_registered_address()) {
+		return 1;
+	}
+	if (test_failed_hostmem_registry_leaves_no_fd()) {
+		return 1;
+	}
+	if (test_failed_shared_lut_leaves_no_fd()) {
 		return 1;
 	}
 

@@ -321,6 +321,30 @@ test_attach_unwinds(void)
 	return 0;
 }
 
+static int
+test_failed_init_leaves_no_fd(void)
+{
+	struct dmamem_iommu_map_pa imp;
+	struct dmamem dmem = {0};
+	int err;
+
+	imp_init(&imp);
+	imp.populate = NULL;
+
+	err = dmamem_from_iommu_map_pa(&dmem, &imp, GRAN, 65, NULL, inner_populate, NULL, NULL);
+	if (!err) {
+		fprintf(stderr, "FAIL: dmamem_from_iommu_map_pa() with va_bits 65 succeeded\n");
+		return 1;
+	}
+	if (dmem.fd != -1) {
+		fprintf(stderr, "FAIL: a failed registry init left fd(%d)\n", dmem.fd);
+		return 1;
+	}
+
+	printf("OK: a failed dmamem_from_iommu_map_pa() leaves fd -1\n");
+	return 0;
+}
+
 int
 main(void)
 {
@@ -330,6 +354,7 @@ main(void)
 	nerr += test_populate_first_in_use();
 	nerr += test_populate_second_in_use();
 	nerr += test_attach_unwinds();
+	nerr += test_failed_init_leaves_no_fd();
 
 	return nerr ? 1 : 0;
 }
