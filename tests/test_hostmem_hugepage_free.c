@@ -464,6 +464,12 @@ import_and_free(const char *dir, off_t size, int expected)
 		unlink(path);
 		return 1;
 	}
+	if (!err && !(fcntl(hp.fd, F_GETFD) & FD_CLOEXEC)) {
+		printf("FAILED: the file of an import is open without FD_CLOEXEC\n");
+		hostmem_hugepage_free(&hp);
+		unlink(path);
+		return 1;
+	}
 	virt = hp.virt;
 	fd = hp.fd;
 	hostmem_hugepage_free(&hp);
@@ -505,6 +511,34 @@ test_free_of_an_import_leaves_the_file(void)
 	return failed;
 }
 
+static int
+test_config_memfd_is_cloexec(void)
+{
+	struct hostmem_config config = {0};
+	int fd;
+
+	if (hostmem_config_init(&config)) {
+		printf("SKIPPED: hostmem_config_init() found no supported hugepage size\n");
+		return 0;
+	}
+	fd = hostmem_internal_memfd_create("probe", config.memfd_flags);
+	if (fd < 0) {
+		printf("SKIPPED: memfd_create(0x%x); errno(%d)\n", config.memfd_flags, errno);
+		return 0;
+	}
+	if (!(fcntl(fd, F_GETFD) & FD_CLOEXEC)) {
+		printf("FAILED: a memfd with the memfd_flags of hostmem_config_init() is open "
+		       "without "
+		       "FD_CLOEXEC\n");
+		close(fd);
+		return 1;
+	}
+	close(fd);
+
+	printf("PASSED: hostmem_config_init() sets MFD_CLOEXEC\n");
+	return 0;
+}
+
 int
 main(void)
 {
@@ -519,6 +553,7 @@ main(void)
 	failed += test_free_of_a_zeroed_descriptor();
 	failed += test_alloc_with_an_unknown_backend();
 	failed += test_zeroed_config();
+	failed += test_config_memfd_is_cloexec();
 
 	return failed ? EXIT_FAILURE : EXIT_SUCCESS;
 }

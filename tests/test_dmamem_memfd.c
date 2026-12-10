@@ -51,6 +51,11 @@ smoketest(struct iommufd *iommufd, size_t hugepgsz, size_t nhugepages, int at_va
 		err = -EINVAL;
 		goto out;
 	}
+	if (!(fcntl(dmem.fd, F_GETFD) & FD_CLOEXEC)) {
+		fprintf(stderr, "FAIL: the memfd is open without FD_CLOEXEC\n");
+		err = -EINVAL;
+		goto out;
+	}
 	if (dmem.size != heap_size) {
 		fprintf(stderr, "FAIL: dmem.size(%zu) != heap_size(%zu)\n", dmem.size, heap_size);
 		err = -EINVAL;
