@@ -91,9 +91,11 @@ jobs:
     - name: Install build requirements (alpine)
       if: matrix.container.os == 'alpine'
       run: |
-        # gcompat lets the glibc actions/checkout node run on musl; the rest
-        # is the header-only build's toolchain plus the Linux UAPI headers.
-        apk add --no-cache gcompat meson ninja gcc git musl-dev linux-headers
+        # gcompat lets the glibc actions/checkout node run on musl; zig builds
+        # test_musl_headers with clang's warnings, which gcc does not report
+        # for musl's macros; the rest is the header-only build's toolchain
+        # plus the Linux UAPI headers.
+        apk add --no-cache gcompat meson ninja gcc git musl-dev linux-headers zig
 
     - name: Grab source
       uses: actions/checkout@v7.0.1
