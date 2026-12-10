@@ -13,8 +13,8 @@
  *
  * - Does BAR region mapping via /sys/bus/pci/devices/<PCI_ADDR>/resourceX
  *
- * - Provides MMIO accessor functions: pci_region_read32, pci_region_read64, pci_region_write32,
- *   and pci_region_write64
+ * - Provides no MMIO accessors; mmio.h provides mmio_read32(), mmio_read64(), mmio_write32()
+ *   and mmio_write64()
  *
  * - Sets and clears Bus Master via /sys/bus/pci/devices/<PCI_ADDR>/config
  *

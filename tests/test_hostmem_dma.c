@@ -18,7 +18,7 @@ main(void)
 
 	err = hostmem_heap_init(&heap, HOSTMEM_HEAP_SIZE, &config);
 	if (err) {
-		printf("hostmem_dma_init(); err(%d)\n", -err);
+		printf("hostmem_heap_init(); err(%d)\n", -err);
 		printf("Check status: hugepages info\n");
 		printf("Reserve 2G: hugepages setup --count 1024\n");
 		return -err;
