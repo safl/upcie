@@ -264,6 +264,7 @@ dmamem_from_hip_registry(struct dmamem *dmem, struct hipmem_heap *heap, int va_b
 	}
 
 	memset(dmem, 0, sizeof(*dmem));
+	dmem->fd = -1;
 
 	err = dmamem_registry_init(&dmem->registry, DMAMEM_HIP_REGISTRY_GRANULARITY, va_bits,
 				   dmamem_hip_registry_range, dmamem_hip_registry_populate,
@@ -281,7 +282,6 @@ dmamem_from_hip_registry(struct dmamem *dmem, struct hipmem_heap *heap, int va_b
 		return err;
 	}
 
-	dmem->fd = -1;
 	dmem->base_va = (void *)(uintptr_t)heap->vaddr;
 	dmem->cpu_va = NULL;
 	dmem->size = heap->size;
