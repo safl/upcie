@@ -350,6 +350,7 @@ test_retry_after_a_failed_alloc(const char *dir)
 		printf("FAILED: alloc after a failed alloc; err(%d)\n", err);
 		return 1;
 	}
+	hostmem_hugepage_free(&failed);
 	memset(retried.virt, 0xAB, retried.size);
 	if (in_child(import_and_write, &retried)) {
 		printf("FAILED: after freeing a failed alloc, the import of the next alloc "

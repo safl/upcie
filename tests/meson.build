@@ -25,6 +25,7 @@ test_sources = files(
   'test_nvme_cplane_msg.c',
   'test_dmamem_iommu_map_pa_unwind.c',
   'test_nvme_fatal.c',
+  'test_hostmem_hugepage_free.c',
   'test_hostmem_hugepage_hugetlbfs.c',
 )
 
@@ -40,6 +41,7 @@ hwfree_tests = [
   'test_nvme_cplane_msg',
   'test_dmamem_iommu_map_pa_unwind',
   'test_nvme_fatal',
+  'test_hostmem_hugepage_free',
   'test_hostmem_hugepage_hugetlbfs',
 ]
 

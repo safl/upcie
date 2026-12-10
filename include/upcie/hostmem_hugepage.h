@@ -108,11 +108,9 @@ hostmem_hugepage_free(struct hostmem_hugepage *hugepage)
 		hugepage->phys_lut = NULL;
 	}
 
-	if (hugepage->virt && hugepage->size) {
+	// alloc and import leave virt NULL unless fd is open and mapped at virt
+	if (hugepage->virt) {
 		munmap(hugepage->virt, hugepage->size);
-	}
-
-	if (hugepage->fd >= 0) {
 		close(hugepage->fd);
 	}
 
@@ -153,6 +151,9 @@ hostmem_hugepage_alloc(size_t size, struct hostmem_hugepage *hugepage,
 		       struct hostmem_config *config)
 {
 	int err;
+
+	hugepage->virt = NULL;
+	hugepage->phys_lut = NULL;
 
 	if (size % (config->hugepgsz) != 0) {
 		UPCIE_DEBUG("FAILED: size must be multiple of hugepgsz(%d)", config->hugepgsz);
@@ -202,6 +203,7 @@ hostmem_hugepage_alloc(size_t size, struct hostmem_hugepage *hugepage,
 		mmap(NULL, hugepage->size, PROT_READ | PROT_WRITE, MAP_SHARED, hugepage->fd, 0);
 	if (hugepage->virt == MAP_FAILED) {
 		UPCIE_DEBUG("FAILED: mmap(hugepage)");
+		hugepage->virt = NULL;
 		hostmem_internal_hugepage_discard(hugepage);
 		return -ENOMEM;
 	}
@@ -216,6 +218,7 @@ hostmem_hugepage_alloc(size_t size, struct hostmem_hugepage *hugepage,
 	if (err) {
 		UPCIE_DEBUG("FAILED: mlock(hugepage); err(%d)", err);
 		munmap(hugepage->virt, hugepage->size);
+		hugepage->virt = NULL;
 		close(hugepage->fd);
 		return -ENOMEM;
 	}
@@ -240,6 +243,7 @@ hostmem_hugepage_alloc(size_t size, struct hostmem_hugepage *hugepage,
 	if (err && err != -EPERM) {
 		UPCIE_DEBUG("FAILED: hostmem_pagemap_virt_to_phys(hugepage); err(%d)", err);
 		munmap(hugepage->virt, hugepage->size);
+		hugepage->virt = NULL;
 		close(hugepage->fd);
 		return -ENOMEM;
 	}
@@ -249,6 +253,7 @@ hostmem_hugepage_alloc(size_t size, struct hostmem_hugepage *hugepage,
 		hugepage->phys_lut = calloc(hugepage->nphys, sizeof(uint64_t));
 		if (!hugepage->phys_lut) {
 			munmap(hugepage->virt, hugepage->size);
+			hugepage->virt = NULL;
 			close(hugepage->fd);
 			return -ENOMEM;
 		}
@@ -263,6 +268,7 @@ hostmem_hugepage_alloc(size_t size, struct hostmem_hugepage *hugepage,
 				hugepage->phys_lut = NULL;
 				hugepage->nphys = 0;
 				munmap(hugepage->virt, hugepage->size);
+				hugepage->virt = NULL;
 				close(hugepage->fd);
 				return lerr;
 			}
@@ -291,7 +297,13 @@ hostmem_hugepage_import(const char *path, struct hostmem_hugepage *hugepage,
 	struct stat st;
 	int err;
 
-	if (!path || !hugepage) {
+	if (!hugepage) {
+		return -EINVAL;
+	}
+	hugepage->virt = NULL;
+	hugepage->phys_lut = NULL;
+
+	if (!path) {
 		return -EINVAL;
 	}
 
@@ -322,6 +334,7 @@ hostmem_hugepage_import(const char *path, struct hostmem_hugepage *hugepage,
 		mmap(NULL, hugepage->size, PROT_READ | PROT_WRITE, MAP_SHARED, hugepage->fd, 0);
 	if (hugepage->virt == MAP_FAILED) {
 		UPCIE_DEBUG("FAILED: mmap(import); errno(%d)", errno);
+		hugepage->virt = NULL;
 		close(hugepage->fd);
 		return -errno;
 	}
@@ -342,6 +355,7 @@ hostmem_hugepage_import(const char *path, struct hostmem_hugepage *hugepage,
 	if (err) {
 		UPCIE_DEBUG("FAILED: hostmem_pagemap_virt_to_phys(); err(%d)", err);
 		munmap(hugepage->virt, st.st_size);
+		hugepage->virt = NULL;
 		close(hugepage->fd);
 		return -ENOMEM;
 	}
