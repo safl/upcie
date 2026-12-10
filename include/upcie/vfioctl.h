@@ -84,7 +84,7 @@ static inline int
 vfio_container_open(struct vfio_container *container)
 {
 
-	container->fd = open("/dev/vfio/vfio", O_RDWR);
+	container->fd = open("/dev/vfio/vfio", O_RDWR | O_CLOEXEC);
 	if (container->fd == -1) {
 		return -errno;
 	}
@@ -175,7 +175,7 @@ vfio_group_open(int id, struct vfio_group *group)
 
 	snprintf(path, sizeof(path), "/dev/vfio/%d", id);
 
-	group->fd = open(path, O_RDWR);
+	group->fd = open(path, O_RDWR | O_CLOEXEC);
 	if (group->fd == -1) {
 		return -errno;
 	}
