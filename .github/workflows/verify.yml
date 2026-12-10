@@ -113,7 +113,8 @@ jobs:
 
     - name: Build a translation unit through the umbrella header
       run: |
-        gcc -std=c11 -Wall -Wextra -Werror -Iinclude -c tests/test_vfioctl.c -o /tmp/test_vfioctl.o
+        gcc -std=c11 -Wall -Wextra -Wpedantic -Werror -Iinclude -c tests/test_vfioctl.c -o /tmp/test_vfioctl.o
+        gcc -std=c11 -Wall -Wextra -Wpedantic -Werror -D_UPCIE_WITH_NVME -Iinclude -c tests/test_vfioctl.c -o /tmp/test_vfioctl_nvme.o
 
     # Compiling against the source tree says nothing about what is installed.
     - name: Build a translation unit through the installed headers

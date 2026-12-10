@@ -93,7 +93,7 @@ hostmem_hugepage_pp(struct hostmem_hugepage *hugepage)
 	wrtn += printf("  path: '%.*s'\n", 256, hugepage->path);
 
 	return wrtn;
-};
+}
 
 /**
  * Deallocate a hugepage allocation
