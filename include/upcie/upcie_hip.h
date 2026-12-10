@@ -37,7 +37,6 @@ extern "C" {
 #include <upcie/hipmem_config.h>
 #include <upcie/hipmem_heap.h>
 #include <upcie/hipmem_dma.h>
-#include <upcie/hipmem_mapping.h>
 #include <upcie/dmamem_hip.h>
 
 #ifdef __cplusplus
