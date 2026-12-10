@@ -444,7 +444,7 @@ hipmem_heap_block_virt_to_phys(struct hipmem_heap *heap, void *virt, uint64_t *p
 /**
  * Calculate the physical address of a block on the given heap
  *
- * Same as hipmem_buffer_virt_to_phys() but without any error-handling, thus return the phys
+ * Same as hipmem_heap_block_virt_to_phys() but without any error-handling, thus return the phys
  * address instead of error
  */
 static inline uint64_t
