@@ -62,7 +62,7 @@ hostmem_config_get_hugepgsz(int *hugepgsz)
 
 	fp = fopen("/proc/meminfo", "r");
 	if (!fp) {
-		UPCIE_DEBUG("FAIELD: fopen(meminfo); errno(%d)", errno);
+		UPCIE_DEBUG("FAILED: fopen(meminfo); errno(%d)", errno);
 		return -errno;
 	}
 
