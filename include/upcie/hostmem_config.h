@@ -52,7 +52,7 @@ hostmem_config_pp(struct hostmem_config *config)
 	wrtn += printf("  hugepgsz_shift: %d\n", config->hugepgsz_shift);
 
 	return wrtn;
-};
+}
 
 static inline int
 hostmem_config_get_hugepgsz(int *hugepgsz)
