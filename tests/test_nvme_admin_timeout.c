@@ -20,6 +20,8 @@
  *
  * No device is needed: the queues and the registers are host memory.
  */
+// The checks are assert()s, which NDEBUG removes, so the test undefines NDEBUG
+#undef NDEBUG
 #define _UPCIE_WITH_NVME
 #include <upcie/upcie.h>
 #include <pthread.h>

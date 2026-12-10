@@ -57,6 +57,18 @@ foreach src : test_sources
   )
   if hwfree_tests.contains(bin_name)
     test(bin_name, exe)
+
+    # Each test runs a second time built with -DNDEBUG, as zig cc defines NDEBUG
+    # from -O1 up, and a build with -Db_ndebug=true defines NDEBUG too.
+    test(
+      bin_name + '_ndebug',
+      executable(
+        bin_name + '_ndebug',
+        src,
+        include_directories: incdir,
+        c_args: ['-DNDEBUG'],
+      ),
+    )
   endif
 endforeach
 
@@ -86,7 +98,25 @@ foreach src : thread_test_sources
     install: true,
   )
   test(fs.stem(src), exe)
+  test(
+    fs.stem(src) + '_ndebug',
+    executable(
+      fs.stem(src) + '_ndebug',
+      src,
+      include_directories: incdir,
+      dependencies: dependency('threads'),
+      c_args: ['-DNDEBUG'],
+    ),
+  )
 endforeach
+
+# The _ndebug tests of the two sources above pass without '#undef NDEBUG', so
+# test_undef_ndebug checks for that line.
+test(
+  'test_undef_ndebug',
+  find_program('sh'),
+  args: [files('test_undef_ndebug.sh'), meson.project_source_root()],
+)
 
 # Tests depending on linking with CUDA
 cutest_sources = files(
