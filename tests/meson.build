@@ -165,3 +165,21 @@ if hip_lib.found() and hip_hdr
     )
   endforeach
 endif
+
+# The headers against musl, built with zig, without and with the NVMe extension
+zig = find_program('zig', required: false)
+if zig.found()
+  foreach variant : [['test_musl_headers', []], ['test_musl_headers_nvme', ['-D_UPCIE_WITH_NVME']]]
+    test(
+      variant[0],
+      zig,
+      args: [
+        'cc', '-target', 'x86_64-linux-musl', '-Wall', '-Wextra', '-Wsign-compare', '-Werror',
+        '-c', '-o', meson.current_build_dir() / variant[0] + '.o',
+        '-I', meson.project_source_root() / 'include',
+      ] + variant[1] + [
+        meson.current_source_dir() / 'test_musl_headers.c',
+      ],
+    )
+  endforeach
+endif
