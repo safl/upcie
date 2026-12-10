@@ -97,7 +97,7 @@ hostmem_config_init(struct hostmem_config *config)
 	}
 	config->hugepgsz_shift = upcie_util_shift_from_size(config->hugepgsz);
 
-	config->memfd_flags = MFD_HUGETLB;
+	config->memfd_flags = MFD_HUGETLB | MFD_CLOEXEC;
 	if (config->hugepgsz == 2 * 1024 * 1024) {
 		config->memfd_flags |= MFD_HUGE_2MB;
 	} else if (config->hugepgsz == 1 * 1024 * 1024 * 1024) {
