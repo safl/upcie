@@ -115,15 +115,30 @@ hostmem_hugepage_free(struct hostmem_hugepage *hugepage)
 		close(hugepage->fd);
 	}
 
-	if (hugepage->config && (HOSTMEM_BACKEND_HUGETLBFS == hugepage->config->backend)) {
-		unlink(hugepage->path);
-	}
-
 	memset(hugepage, 0, sizeof(*hugepage));
 }
 
 /**
+ * Close the file of a hostmem_hugepage_alloc() that failed before mapping it, and unlink it when
+ * on hugetlbfs, as it still has its name there
+ */
+static inline void
+hostmem_internal_hugepage_discard(struct hostmem_hugepage *hugepage)
+{
+	close(hugepage->fd);
+	if (HOSTMEM_BACKEND_HUGETLBFS == hugepage->config->backend) {
+		unlink(hugepage->path);
+	}
+}
+
+/**
  * Allocate a hugepage of the given 'size'
+ *
+ * With HOSTMEM_BACKEND_HUGETLBFS, the file is created as `<hugetlb_path>/upcie-<pid>-<count>`, and
+ * the error is -EEXIST when a file or a symbolic link already has that name. Once the file is
+ * mapped, it is unlinked, so nothing is left on the mount when the process exits, and
+ * hugepage->path is `/proc/<pid>/fd/<fd>`, as with HOSTMEM_BACKEND_MEMFD, for
+ * hostmem_hugepage_import() in another process.
  *
  * @param size Must be a multiple of 2M
  * @param hugepage Pointer to a pre-allocated hugepage-descriptor
@@ -162,13 +177,16 @@ hostmem_hugepage_alloc(size_t size, struct hostmem_hugepage *hugepage,
 		break;
 
 	case HOSTMEM_BACKEND_HUGETLBFS:
-		snprintf(hugepage->path, sizeof(hugepage->path), "%s/%d",
-			 hugepage->config->hugetlb_path, hugepage->config->count);
+		// Processes share the mount, and a file or link at the name may be planted
+		snprintf(hugepage->path, sizeof(hugepage->path), "%s/upcie-%d-%d",
+			 hugepage->config->hugetlb_path, getpid(), hugepage->config->count);
 
-		hugepage->fd = open(hugepage->path, O_CREAT | O_RDWR, 0600);
+		hugepage->fd = open(hugepage->path,
+				    O_CREAT | O_EXCL | O_NOFOLLOW | O_RDWR | O_CLOEXEC, 0600);
 		if (hugepage->fd < 0) {
-			UPCIE_DEBUG("FAILED: open(hugepage); ");
-			return -errno;
+			err = errno;
+			UPCIE_DEBUG("FAILED: open(%s); errno(%d)", hugepage->path, err);
+			return -err;
 		}
 
 		break;
@@ -176,7 +194,7 @@ hostmem_hugepage_alloc(size_t size, struct hostmem_hugepage *hugepage,
 
 	if (ftruncate(hugepage->fd, hugepage->size) != 0) {
 		UPCIE_DEBUG("FAILED: ftruncate(hugepage)");
-		close(hugepage->fd);
+		hostmem_internal_hugepage_discard(hugepage);
 		return -ENOMEM;
 	}
 
@@ -185,8 +203,14 @@ hostmem_hugepage_alloc(size_t size, struct hostmem_hugepage *hugepage,
 	if (hugepage->virt == MAP_FAILED) {
 		UPCIE_DEBUG("FAILED: mmap(hugepage)");
 		hugepage->virt = NULL;
-		close(hugepage->fd);
+		hostmem_internal_hugepage_discard(hugepage);
 		return -ENOMEM;
+	}
+
+	if (HOSTMEM_BACKEND_HUGETLBFS == hugepage->config->backend) {
+		unlink(hugepage->path);
+		snprintf(hugepage->path, sizeof(hugepage->path), "/proc/%d/fd/%d", getpid(),
+			 hugepage->fd);
 	}
 
 	err = mlock(hugepage->virt, hugepage->size);

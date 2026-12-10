@@ -10,7 +10,8 @@
  * truncation, by lowering RLIMIT_FSIZE below the size of its hugetlbfs file,
  * and on mapping, by asking for a terabyte of hugepages.
  * hostmem_hugepage_import() fails on open() of a missing path, and on mmap() of
- * an empty file. The descriptors start out holding a live page and a table the
+ * an empty file. Freeing an import, failed or not, must not unlink the file
+ * that was imported. The descriptors start out holding a live page and a table the
  * caller owns, as a reused one would, so freeing them must touch neither.
  */
 #include <upcie/upcie.h>
@@ -333,6 +334,78 @@ test_free_after_a_failed_import_mmap(void)
 	return 0;
 }
 
+/**
+ * Import a file of the given size, check the result against 'expected', free the
+ * import, and check that the file is still there
+ */
+static int
+import_and_free(const char *dir, off_t size, int expected)
+{
+	struct hostmem_config config = {
+		.backend = HOSTMEM_BACKEND_HUGETLBFS, .pagesize = 4096, .hugepgsz = 4096};
+	struct hostmem_hugepage hp = {0};
+	char path[sizeof(hp.path)];
+	void *virt;
+	int err, fd;
+
+	snprintf(config.hugetlb_path, sizeof(config.hugetlb_path), "%s", dir);
+	snprintf(path, sizeof(path), "%s/exported", dir);
+	fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
+	if ((fd < 0) || ftruncate(fd, size)) {
+		printf("FAILED: creating %s; errno(%d)\n", path, errno);
+		return 1;
+	}
+	close(fd);
+
+	err = hostmem_hugepage_import(path, &hp, &config);
+	if ((err != expected) || (!err && !hp.virt)) {
+		printf("FAILED: import of %jd bytes returned err(%d), expected(%d)\n",
+		       (intmax_t)size, err, expected);
+		hostmem_hugepage_free(&hp);
+		unlink(path);
+		return 1;
+	}
+	virt = hp.virt;
+	fd = hp.fd;
+	hostmem_hugepage_free(&hp);
+	if (!err && (is_open(fd) || is_mapped(virt))) {
+		printf("FAILED: freeing the import of %jd bytes left fd(%d) %s and the mapping "
+		       "%s\n",
+		       (intmax_t)size, fd, is_open(fd) ? "open" : "closed",
+		       is_mapped(virt) ? "mapped" : "unmapped");
+		unlink(path);
+		return 1;
+	}
+
+	if (access(path, F_OK)) {
+		printf("FAILED: freeing the import of %jd bytes unlinked the file\n",
+		       (intmax_t)size);
+		return 1;
+	}
+	unlink(path);
+
+	printf("PASSED: freeing the import of %jd bytes leaves the file\n", (intmax_t)size);
+	return 0;
+}
+
+static int
+test_free_of_an_import_leaves_the_file(void)
+{
+	char dir[] = "/tmp/upcie-hugepage-import-XXXXXX";
+	int failed = 0;
+
+	if (!mkdtemp(dir)) {
+		printf("FAILED: mkdtemp(); errno(%d)\n", errno);
+		return 1;
+	}
+
+	failed += import_and_free(dir, 4096, 0);
+	failed += import_and_free(dir, 1000, -EINVAL);
+	rmdir(dir);
+
+	return failed;
+}
+
 int
 main(void)
 {
@@ -343,6 +416,7 @@ main(void)
 	failed += test_free_after_a_failed_mmap();
 	failed += test_free_after_a_failed_import_open();
 	failed += test_free_after_a_failed_import_mmap();
+	failed += test_free_of_an_import_leaves_the_file();
 	failed += test_free_of_a_zeroed_descriptor();
 
 	return failed ? EXIT_FAILURE : EXIT_SUCCESS;
