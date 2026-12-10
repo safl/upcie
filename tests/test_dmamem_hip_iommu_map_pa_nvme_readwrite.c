@@ -339,6 +339,10 @@ rte_init(struct rte *rte, const char *bdf, const char *cdev)
 		return err;
 	}
 	rte->imp_alive = 1;
+	if (!(fcntl(rte->imp.fd, F_GETFD) & FD_CLOEXEC)) {
+		printf("FAILED: the fd of iommu_map_pa_open() is open without FD_CLOEXEC\n");
+		return -EINVAL;
+	}
 
 	err = dmamem_iommu_map_pa_reserve_window(&rte->imp, &rte->iommufd);
 	if (err) {
