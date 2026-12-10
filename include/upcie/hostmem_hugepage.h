@@ -155,8 +155,12 @@ hostmem_hugepage_alloc(size_t size, struct hostmem_hugepage *hugepage,
 	hugepage->virt = NULL;
 	hugepage->phys_lut = NULL;
 
-	if (size % (config->hugepgsz) != 0) {
+	if (!config->hugepgsz || (size % config->hugepgsz != 0)) {
 		UPCIE_DEBUG("FAILED: size must be multiple of hugepgsz(%d)", config->hugepgsz);
+		return -EINVAL;
+	}
+	if (config->pagesize <= 0) {
+		UPCIE_DEBUG("FAILED: pagesize(%d)", config->pagesize);
 		return -EINVAL;
 	}
 
@@ -191,6 +195,10 @@ hostmem_hugepage_alloc(size_t size, struct hostmem_hugepage *hugepage,
 		}
 
 		break;
+
+	default:
+		UPCIE_DEBUG("FAILED: unknown backend(%d)", hugepage->config->backend);
+		return -EINVAL;
 	}
 
 	if (ftruncate(hugepage->fd, hugepage->size) != 0) {
@@ -304,6 +312,9 @@ hostmem_hugepage_import(const char *path, struct hostmem_hugepage *hugepage,
 	hugepage->phys_lut = NULL;
 
 	if (!path) {
+		return -EINVAL;
+	}
+	if (!config->hugepgsz || (config->pagesize <= 0)) {
 		return -EINVAL;
 	}
 
