@@ -54,6 +54,18 @@ foreach src : test_sources
   endif
 endforeach
 
+# test_libc_header_first includes a libc header before the uPCIe headers,
+# without defining _GNU_SOURCE, as a consumer can.
+test(
+  'test_libc_header_first',
+  executable(
+    'test_libc_header_first',
+    'test_libc_header_first.c',
+    include_directories: incdir,
+    override_options: ['c_std=gnu11'],
+  ),
+)
+
 # Pure host-memory tests needing threads
 thread_test_sources = files(
   'test_nvme_admin_timeout.c',
