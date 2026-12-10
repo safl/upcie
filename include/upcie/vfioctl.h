@@ -164,6 +164,9 @@ vfio_device_get_iommu_group_id(const char *bdf, int *group_id)
  * Open the group with the given 'id'
  *
  * @param id Numerical identifier of the given group
+ * @param group Assigns the file-descriptor to group.fd
+ *
+ * @return 0 on success, negative errno on error
  */
 static inline int
 vfio_group_open(int id, struct vfio_group *group)
@@ -174,7 +177,7 @@ vfio_group_open(int id, struct vfio_group *group)
 
 	group->fd = open(path, O_RDWR);
 	if (group->fd == -1) {
-		return -EIO;
+		return -errno;
 	}
 
 	return 0;
