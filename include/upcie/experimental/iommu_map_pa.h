@@ -50,7 +50,7 @@
 static inline int
 iommu_map_pa_open(void)
 {
-	int fd = open(IOMMU_MAP_PA_DEVPATH, O_RDWR);
+	int fd = open(IOMMU_MAP_PA_DEVPATH, O_RDWR | O_CLOEXEC);
 
 	return fd < 0 ? -errno : fd;
 }

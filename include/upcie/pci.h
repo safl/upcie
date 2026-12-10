@@ -341,7 +341,7 @@ pci_bar_map(const char *bdf, uint8_t id, struct pci_func_bar *bar)
 		return -errno;
 	}
 
-	bar->fd = open(path, O_RDWR);
+	bar->fd = open(path, O_RDWR | O_CLOEXEC);
 	if (bar->fd == -1) {
 		return -errno;
 	}
@@ -424,7 +424,7 @@ pci_config_open(const char *bdf)
 
 	snprintf(path, sizeof(path), "/sys/bus/pci/devices/%.*s/config", PCI_BDF_LEN, bdf);
 
-	fd = open(path, O_RDWR);
+	fd = open(path, O_RDWR | O_CLOEXEC);
 	if (fd < 0) {
 		return -errno;
 	}

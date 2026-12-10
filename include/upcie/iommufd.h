@@ -84,7 +84,7 @@ struct iommufd {
 static inline int
 iommufd_open(struct iommufd *ctx)
 {
-	ctx->fd = open("/dev/iommu", O_RDWR);
+	ctx->fd = open("/dev/iommu", O_RDWR | O_CLOEXEC);
 	if (ctx->fd == -1) {
 		return -errno;
 	}
