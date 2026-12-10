@@ -9,16 +9,15 @@
  * construction and NVMe alignment) and the GPU device page size (the dma-buf
  * page granularity for memory allocated via hipMalloc).
  *
- * It also stashes the total device memory and BAR1 size, both used by
- * downstream consumers: device_memsize sizes the hipmem_mapping_registry
- * LUT, and bar1_size is verified to be at least as large as device_memsize at
- * init time (a precondition for PCIe P2P DMA against arbitrary device pages).
+ * It also stashes the total device memory and BAR1 size: bar1_size is
+ * verified to be at least as large as device_memsize at init time (a
+ * precondition for PCIe P2P DMA against arbitrary device pages).
  *
  * Caveat: Single-GPU usage
  * ------------------------
  *
  * One config describes one device. Process-wide multi-GPU usage requires one
- * hipmem_config (and one hipmem_mapping_registry, one hipmem_heap) per GPU.
+ * hipmem_config (and one hipmem_heap) per GPU.
  *
  * @file hipmem_config.h
  * @version 0.13.1
@@ -37,8 +36,8 @@ struct hipmem_config {
 				   ///< device_pagesize_shift
 	size_t device_memsize;     ///< Total GPU device memory in bytes (hipDeviceTotalMem)
 	size_t bar1_size;          ///< Size of the GPU's BAR1 region in bytes
-	size_t alloc_granularity;  ///< Allocation and BAR1 mapping granularity; on AMD equal
-				  ///< to the device page size
+	size_t alloc_granularity;  ///< Allocation granularity; on AMD equal to the device
+				  ///< page size
 	int alloc_granularity_shift; ///< alloc_granularity expressed as a power of two:
 				     ///< alloc_granularity == 1 << alloc_granularity_shift
 };
@@ -76,12 +75,9 @@ hipmem_config_pp(struct hipmem_config *config)
  * behind the resizable BAR, which is also the dma-buf page granularity for
  * hipMalloc-backed memory.
  *
- * `alloc_granularity` is set to the device page size. Unlike NVIDIA, AMD does
- * not coalesce VRAM into larger BAR1 pages, so the allocation and mapping
- * granularity is simply the device page and each mapped chunk occupies a
- * contiguous IOVA window of that size. The contiguity check in
- * hipmem_mapping_chunk_populate (returning -EOPNOTSUPP when violated) catches a
- * hardware/driver mismatch at runtime.
+ * `alloc_granularity` is set to the device page size. It is the allocation
+ * granularity only; a HIP-backed dmamem_registry translates at
+ * DMAMEM_HIP_REGISTRY_GRANULARITY instead, see <upcie/dmamem_hip.h>.
  *
  * The framebuffer aperture size is read via pci_bar_largest_size(bdf, ...),
  * where <bdf> is obtained from hipDeviceGetPCIBusId(); the largest BAR is the

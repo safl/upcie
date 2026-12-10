@@ -75,8 +75,8 @@ The descriptions below follow the bottom-up layering.
   it; the module must also be loaded at runtime for the import to succeed.
 
   The GPU memory helpers (`cudamem_heap.h`, `cudamem_mapping.h`,
-  `hipmem_heap.h`, `hipmem_mapping.h`) all reach their physical addresses
-  through this path, so they carry the same dependency.
+  `hipmem_heap.h`) all reach their physical addresses through this path, so
+  they carry the same dependency.
 
 ## DMA memory
 

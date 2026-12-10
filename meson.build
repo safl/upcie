@@ -66,7 +66,6 @@ if not get_option('skip-install')
       'include/upcie/hipmem_config.h',
       'include/upcie/hipmem_dma.h',
       'include/upcie/hipmem_heap.h',
-      'include/upcie/hipmem_mapping.h',
       'include/upcie/pci.h',
       'include/upcie/upcie.h',
       'include/upcie/upcie_cuda.h',
