@@ -68,6 +68,7 @@ jobs:
       matrix:
         container:
         - {os: 'debian', image: 'debian:trixie'}
+        - {os: 'ubuntu', image: 'ubuntu:24.04'}
         - {os: 'ubuntu', image: 'ubuntu:26.04'}
         - {os: 'ubuntu', image: 'ubuntu:26.10'}
         - {os: 'fedora', image: 'fedora:44'}
