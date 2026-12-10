@@ -539,6 +539,8 @@ nvme_cplane_request(int sock, struct nvme_cplane_msg *msg, int *recv_fds, uint32
 	return nvme_cplane_request_with(sock, msg, NULL, 0, recv_fds, recv_nfds);
 }
 
+struct ucred;
+
 /**
  * Who is on the other end of a connection
  *
@@ -553,15 +555,23 @@ nvme_cplane_request(int sock, struct nvme_cplane_msg *msg, int *recv_fds, uint32
 static inline int
 nvme_cplane_peer_cred(int sock, struct ucred *cred)
 {
-	socklen_t nbytes = sizeof(*cred);
+	/* The kernel's struct ucred; libc defines it only with _GNU_SOURCE, which a
+	 * consumer including a libc header before this one may not have */
+	struct {
+		pid_t pid;
+		uid_t uid;
+		gid_t gid;
+	} peer;
+	socklen_t nbytes = sizeof(peer);
 
 	if ((sock < 0) || !cred) {
 		return -EINVAL;
 	}
 
-	if (getsockopt(sock, SOL_SOCKET, SO_PEERCRED, cred, &nbytes)) {
+	if (getsockopt(sock, SOL_SOCKET, SO_PEERCRED, &peer, &nbytes)) {
 		return -errno;
 	}
+	memcpy(cred, &peer, sizeof(peer));
 
 	return 0;
 }
