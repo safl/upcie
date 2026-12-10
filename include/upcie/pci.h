@@ -131,7 +131,7 @@ pci_func_pr(struct pci_func *func)
 static inline int
 pci_addr_from_text(const char *text, struct pci_addr *addr)
 {
-	int domain, bus, device, function;
+	unsigned int domain, bus, device, function;
 	int fields;
 
 	fields = sscanf(text, "%4x:%2x:%2x.%1x", &domain, &bus, &device, &function);
