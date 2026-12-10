@@ -85,6 +85,105 @@ test_free_of_a_zeroed_descriptor(void)
 }
 
 static int
+test_alloc_with_an_unknown_backend(void)
+{
+	struct hostmem_config config = {.pagesize = 4096, .hugepgsz = 4096};
+	struct hostmem_hugepage hp = {0};
+	int err, fd;
+
+	fd = open("/dev/null", O_RDONLY);
+	if ((fd < 0) || (dup2(fd, 0) != 0)) {
+		printf("FAILED: could not put /dev/null at fd 0; errno(%d)\n", errno);
+		return 1;
+	}
+	close(fd);
+
+	err = hostmem_hugepage_alloc(4096, &hp, &config);
+	hostmem_hugepage_free(&hp);
+	if ((err != -EINVAL) || !is_open(0)) {
+		printf("FAILED: alloc with backend(%d) returned err(%d); fd 0 is %s\n",
+		       config.backend, err, is_open(0) ? "open" : "closed");
+		return 1;
+	}
+
+	printf("PASSED: alloc with an unknown backend returns -EINVAL and closes nothing\n");
+	return 0;
+}
+
+static int
+test_zeroed_config(void)
+{
+	struct hostmem_config config = {0};
+	struct hostmem_hugepage hp = {0};
+	int err;
+
+	err = hostmem_hugepage_alloc(4096, &hp, &config);
+	hostmem_hugepage_free(&hp);
+	if (err != -EINVAL) {
+		printf("FAILED: alloc with a zeroed config returned err(%d)\n", err);
+		return 1;
+	}
+
+	config.backend = HOSTMEM_BACKEND_MEMFD;
+	err = hostmem_hugepage_alloc(4096, &hp, &config);
+	hostmem_hugepage_free(&hp);
+	config.backend = 0;
+	if (err != -EINVAL) {
+		printf("FAILED: alloc with a memfd backend and hugepgsz 0 returned err(%d)\n",
+		       err);
+		return 1;
+	}
+
+	err = hostmem_hugepage_import("/dev/null", &hp, &config);
+	hostmem_hugepage_free(&hp);
+	if (err != -EINVAL) {
+		printf("FAILED: import with a zeroed config returned err(%d)\n", err);
+		return 1;
+	}
+
+	// The pages are touched in steps of pagesize, which must then be above 0; the import is of
+	// a memfd of 4096 bytes, so that only the sizes make it fail
+	{
+		struct {
+			int hugepgsz;
+			int pagesize;
+			int alloc;
+		} cases[] = {
+			{4096, 0, 1}, {4096, -1, 1}, {0, 4096, 0}, {4096, 0, 0}, {4096, -1, 0},
+		};
+		char path[64];
+		int fd = memfd_create("upcie-sizes", MFD_CLOEXEC);
+
+		if ((fd < 0) || ftruncate(fd, 4096)) {
+			printf("FAILED: memfd_create() or ftruncate(); errno(%d)\n", errno);
+			return 1;
+		}
+		snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+		config.backend = HOSTMEM_BACKEND_MEMFD;
+		for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+			config.hugepgsz = cases[i].hugepgsz;
+			config.pagesize = cases[i].pagesize;
+			err = cases[i].alloc ? hostmem_hugepage_alloc(4096, &hp, &config)
+					     : hostmem_hugepage_import(path, &hp, &config);
+			hostmem_hugepage_free(&hp);
+			if (err != -EINVAL) {
+				printf("FAILED: %s with hugepgsz(%d) pagesize(%d) returned "
+				       "err(%d)\n",
+				       cases[i].alloc ? "alloc" : "import", cases[i].hugepgsz,
+				       cases[i].pagesize, err);
+				close(fd);
+				return 1;
+			}
+		}
+		close(fd);
+	}
+
+	printf("PASSED: alloc and import with a zeroed config, hugepgsz 0 or pagesize 0 or less "
+	       "return -EINVAL\n");
+	return 0;
+}
+
+static int
 test_free_after_a_failed_alloc(void)
 {
 	struct hostmem_config config = {0};
@@ -418,6 +517,8 @@ main(void)
 	failed += test_free_after_a_failed_import_mmap();
 	failed += test_free_of_an_import_leaves_the_file();
 	failed += test_free_of_a_zeroed_descriptor();
+	failed += test_alloc_with_an_unknown_backend();
+	failed += test_zeroed_config();
 
 	return failed ? EXIT_FAILURE : EXIT_SUCCESS;
 }
