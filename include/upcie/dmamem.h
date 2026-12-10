@@ -53,7 +53,7 @@
  *   Wrapping constructors install a mapping (or install a translator
  *   without a mapping, for the LUT case) over memory the caller already
  *   owns; they set owned=0 so dmamem_destroy() only removes the mapping.
- *   dmamem_from_hostmem_iommufd(), _type1(), and _lut() live in
+ *   dmamem_from_hostmem_iommufd(), _type1(), and _registry() live in
  *   dmamem_hostmem.h and wrap an existing hostmem_hugepage.
  *
  * @file dmamem.h
