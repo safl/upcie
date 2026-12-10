@@ -27,6 +27,7 @@ test_sources = files(
   'test_nvme_fatal.c',
   'test_hostmem_hugepage_free.c',
   'test_hostmem_hugepage_hugetlbfs.c',
+  'test_vfio_open.c',
 )
 
 incdir = include_directories('../include')
@@ -43,6 +44,7 @@ hwfree_tests = [
   'test_nvme_fatal',
   'test_hostmem_hugepage_free',
   'test_hostmem_hugepage_hugetlbfs',
+  'test_vfio_open',
 ]
 
 foreach src : test_sources
