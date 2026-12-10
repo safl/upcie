@@ -635,6 +635,7 @@ dmamem_from_iommu_map_pa(struct dmamem *dmem, struct dmamem_iommu_map_pa *imp, s
 	}
 
 	memset(dmem, 0, sizeof(*dmem));
+	dmem->fd = -1;
 
 	err = dmamem_registry_init(&dmem->registry, granularity, va_bits,
 				   dmamem_iommu_map_pa_range, dmamem_iommu_map_pa_populate,
@@ -649,7 +650,6 @@ dmamem_from_iommu_map_pa(struct dmamem *dmem, struct dmamem_iommu_map_pa *imp, s
 	imp->release = release;
 	imp->ctx = ctx;
 
-	dmem->fd = -1;
 	dmem->cpu_va = NULL;
 	dmem->translator = DMAMEM_XLATE_LUT;
 	dmem->owned = 0;
