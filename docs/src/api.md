@@ -93,3 +93,20 @@ Doxygen and Breathe. For a narrative overview of what each header is for, see
 
 ```{doxygenfile} upcie/nvme/nvme_cplane.h
 ```
+
+## Experimental modules
+
+These headers wrap the UAPI of the out-of-tree kernel modules under
+`experimental/`. Where a module's UAPI header is not installed, the functions
+are stubs that return -ENOTSUP; the reference documents the functions as they
+are compiled with the UAPI header.
+
+### dmabuf_import.h
+
+```{doxygenfile} upcie/experimental/dmabuf_import.h
+```
+
+### iommu_map_pa.h
+
+```{doxygenfile} upcie/experimental/iommu_map_pa.h
+```
