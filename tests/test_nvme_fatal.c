@@ -28,6 +28,8 @@
  * No device is needed, and no thread plays the controller: the registers do not change during a
  * case.
  */
+// The checks are assert()s, so a build with NDEBUG must not compile them out
+#undef NDEBUG
 #define _UPCIE_WITH_NVME
 #include <upcie/upcie.h>
 #include <stdarg.h>
