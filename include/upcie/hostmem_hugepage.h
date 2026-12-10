@@ -19,7 +19,7 @@
  *  API: Hugepages
  *  --------------
  *
- * - hostmem_hugepage_init()
+ * - hostmem_config_init(), in hostmem_config.h
  *   - Checks environment variables and sets up config
  *
  * - hostmem_hugepage_alloc()
@@ -212,7 +212,7 @@ hostmem_hugepage_alloc(size_t size, struct hostmem_hugepage *hugepage,
 	 */
 	err = hostmem_pagemap_virt_to_phys(hugepage->virt, &hugepage->phys);
 	if (err && err != -EPERM) {
-		UPCIE_DEBUG("FAILED: hostmem_virt_to_phys(hugepage); err(%d)", err);
+		UPCIE_DEBUG("FAILED: hostmem_pagemap_virt_to_phys(hugepage); err(%d)", err);
 		munmap(hugepage->virt, hugepage->size);
 		close(hugepage->fd);
 		return -ENOMEM;
@@ -230,8 +230,9 @@ hostmem_hugepage_alloc(size_t size, struct hostmem_hugepage *hugepage,
 			void *vaddr = (uint8_t *)hugepage->virt + i * hugepage->config->hugepgsz;
 			int lerr = hostmem_pagemap_virt_to_phys(vaddr, &hugepage->phys_lut[i]);
 			if (lerr) {
-				UPCIE_DEBUG("FAILED: hostmem_virt_to_phys(hp[%zu]); err(%d)", i,
-					    lerr);
+				UPCIE_DEBUG(
+					"FAILED: hostmem_pagemap_virt_to_phys(hp[%zu]); err(%d)",
+					i, lerr);
 				free(hugepage->phys_lut);
 				hugepage->phys_lut = NULL;
 				hugepage->nphys = 0;

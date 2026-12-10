@@ -35,13 +35,13 @@
  * resolves all physical addresses of the backing hugepages, any process that imports the hugepage
  * also gains access to those physical addresses—without needing CAP_SYS_ADMIN.
  *
- * @file hostmem.h
+ * @file hostmem_heap.h
  * @version 0.13.1
  */
 
 /**
  * Representation of a memory-allocation as produced by
- * hostmem_buffer_alloc(...)
+ * hostmem_heap_block_alloc()
  */
 struct hostmem_heap_block {
 	size_t size;
@@ -320,8 +320,8 @@ hostmem_heap_block_virt_to_phys(struct hostmem_heap *heap, void *virt, uint64_t 
 }
 
 /**
- * Same as hostmem_buffer_virt_to_phys() but without any error-handling, thus return the phys
- * address instead of error
+ * Return the physical address of 'virt' as hostmem_heap_block_virt_to_phys() does, but without
+ * error handling.
  */
 static inline uint64_t
 hostmem_heap_block_vtp(struct hostmem_heap *heap, void *virt)
