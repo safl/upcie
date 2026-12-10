@@ -35,7 +35,7 @@
  * That number describes allocation, not physical layout: no run in a measured
  * export was shorter than 4 MiB, so 2 MiB windows never straddle a jump, while
  * sizing the LUT by 4096 would reserve 512 GiB of address space against 1 GiB
- * at 2 MiB. See `tools/upcie_dmabuf_probe_hip`.
+ * at 2 MiB. See experimental/dmabuf_import/dmabuf_import_probe_hip.c.
  */
 #define DMAMEM_HIP_REGISTRY_GRANULARITY (2UL << 20)
 
