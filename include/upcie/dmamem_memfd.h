@@ -32,7 +32,7 @@ dmamem_from_memfd_impl(struct dmamem *dmem, struct iommufd *iommufd, size_t size
 {
 	uint32_t map_flags = IOMMU_IOAS_MAP_READABLE | IOMMU_IOAS_MAP_WRITEABLE;
 
-	unsigned int memfd_flags = MFD_HUGETLB;
+	unsigned int memfd_flags = MFD_HUGETLB | MFD_CLOEXEC;
 	int err;
 
 	if (!dmem || !iommufd || iommufd->fd < 0 || !size) {

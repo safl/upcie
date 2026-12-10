@@ -317,7 +317,7 @@ hostmem_hugepage_import(const char *path, struct hostmem_hugepage *hugepage,
 	snprintf(hugepage->path, sizeof(hugepage->path), "%s", path);
 	hugepage->config = config;
 
-	hugepage->fd = open(hugepage->path, O_RDWR);
+	hugepage->fd = open(hugepage->path, O_RDWR | O_CLOEXEC);
 	if (hugepage->fd < 0) {
 		UPCIE_DEBUG("FAILED: open(hugepage->path); errno(%d)", errno);
 		return -errno;
