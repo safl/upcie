@@ -9,6 +9,8 @@
  * else, so no device is needed. A leaked descriptor is invisible to the
  * caller, so the tests count this process's open descriptors instead.
  */
+// The checks are assert()s, so a build with NDEBUG must not compile them out
+#undef NDEBUG
 #define _GNU_SOURCE
 #define _UPCIE_WITH_NVME
 #include <upcie/upcie.h>

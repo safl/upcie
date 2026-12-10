@@ -8,6 +8,8 @@
  * Pure allocator logic: the dmamem is a descriptor with a size and a
  * translator, and only offsets are checked, so no device is needed.
  */
+// The checks are assert()s, so a build with NDEBUG must not compile them out
+#undef NDEBUG
 #define _UPCIE_WITH_NVME
 #include <upcie/upcie.h>
 

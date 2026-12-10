@@ -55,6 +55,17 @@ foreach src : test_sources
   )
   if hwfree_tests.contains(bin_name)
     test(bin_name, exe)
+
+    # Again with NDEBUG, as zig cc defines it from -O1 up and -Db_ndebug=true does
+    test(
+      bin_name + '_ndebug',
+      executable(
+        bin_name + '_ndebug',
+        src,
+        include_directories: incdir,
+        c_args: ['-DNDEBUG'],
+      ),
+    )
   endif
 endforeach
 
@@ -83,6 +94,16 @@ foreach src : thread_test_sources
     install: true,
   )
   test(fs.stem(src), exe)
+  test(
+    fs.stem(src) + '_ndebug',
+    executable(
+      fs.stem(src) + '_ndebug',
+      src,
+      include_directories: incdir,
+      dependencies: dependency('threads'),
+      c_args: ['-DNDEBUG'],
+    ),
+  )
 endforeach
 
 # Tests depending on linking with CUDA
