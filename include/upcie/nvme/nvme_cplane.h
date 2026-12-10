@@ -395,6 +395,10 @@ nvme_cplane_msg_recv_flags(int sock, struct nvme_cplane_msg *msg, int *fds, uint
 		return -ENOTCONN;
 	}
 
+	/* musl's CMSG_NXTHDR() compares a size_t with a ptrdiff_t, and clang reports
+	 * that in the code expanding the macro */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wsign-compare"
 	for (cmsg = CMSG_FIRSTHDR(&hdr); cmsg; cmsg = CMSG_NXTHDR(&hdr, cmsg)) {
 		size_t n;
 
@@ -414,6 +418,7 @@ nvme_cplane_msg_recv_flags(int sock, struct nvme_cplane_msg *msg, int *fds, uint
 			}
 		}
 	}
+#pragma GCC diagnostic pop
 
 	bad = excess || (hdr.msg_flags & (MSG_CTRUNC | MSG_TRUNC)) ||
 	      (nbytes != (ssize_t)sizeof(*msg));
