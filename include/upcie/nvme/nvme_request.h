@@ -15,9 +15,11 @@
  * Caveat
  * ------
  *
- * assert() is used here. thus instead of a segfault, you will get a nice message like::
+ * The pool functions use assert(), so instead of a segfault the process aborts with a message:
  *
- *   nvme_request_get: Assertion `cid < NVME_REQUEST_POOL_LEN' failed.
+ * @code
+ * nvme_request_get: Assertion `cid < NVME_REQUEST_POOL_LEN' failed.
+ * @endcode
  *
  * Of course, this comes at a cost, so, make sure e.g. meson disables assert on release builds.
  *
