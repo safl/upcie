@@ -1,0 +1,349 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Copyright (c) Simon Andreas Frimann Lund <os@safl.dk>
+
+/**
+ * Free a hugepage descriptor that holds nothing
+ * =============================================
+ *
+ * A caller's cleanup path frees a descriptor whether or not the allocation
+ * succeeded. hostmem_hugepage_alloc() is made to fail without hugepages: on
+ * truncation, by lowering RLIMIT_FSIZE below the size of its hugetlbfs file,
+ * and on mapping, by asking for a terabyte of hugepages.
+ * hostmem_hugepage_import() fails on open() of a missing path, and on mmap() of
+ * an empty file. The descriptors start out holding a live page and a table the
+ * caller owns, as a reused one would, so freeing them must touch neither.
+ */
+#include <upcie/upcie.h>
+#include <signal.h>
+#include <sys/resource.h>
+
+static uint64_t caller_lut[4];
+
+static int
+is_open(int fd)
+{
+	return fcntl(fd, F_GETFD) != -1;
+}
+
+static void *
+map_page(void)
+{
+	void *page = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+	return (page == MAP_FAILED) ? NULL : page;
+}
+
+static int
+is_mapped(void *page)
+{
+	unsigned char vec;
+
+	return !mincore(page, 4096, &vec);
+}
+
+/**
+ * Fill the descriptor as one left over from earlier use: a live page the caller
+ * maps elsewhere, and a table that is not the descriptor's to free
+ */
+static void
+reuse(struct hostmem_hugepage *hp, void *page)
+{
+	memset(hp, 0, sizeof(*hp));
+	hp->virt = page;
+	hp->size = 4096;
+	hp->phys_lut = caller_lut;
+}
+
+static int
+test_free_of_a_zeroed_descriptor(void)
+{
+	struct hostmem_hugepage hp = {0};
+	int fd;
+
+	fd = open("/dev/null", O_RDONLY);
+	if ((fd < 0) || (dup2(fd, 0) != 0)) {
+		printf("FAILED: could not put /dev/null at fd 0; errno(%d)\n", errno);
+		return 1;
+	}
+	close(fd);
+
+	hostmem_hugepage_free(&hp);
+	if (!is_open(0)) {
+		printf("FAILED: freeing a zeroed descriptor closed fd 0\n");
+		return 1;
+	}
+
+	hostmem_hugepage_free(&hp);
+	if (!is_open(0)) {
+		printf("FAILED: freeing a descriptor twice closed fd 0\n");
+		return 1;
+	}
+
+	printf("PASSED: freeing a zeroed descriptor releases nothing\n");
+	return 0;
+}
+
+static int
+test_free_after_a_failed_alloc(void)
+{
+	struct hostmem_config config = {0};
+	struct hostmem_hugepage hp;
+	struct rlimit fsize, low = {0};
+	char dir[] = "/tmp/upcie-hugepage-free-XXXXXX";
+	void *page = map_page();
+	int err, other;
+
+	if (!page || !mkdtemp(dir)) {
+		printf("FAILED: map_page() or mkdtemp(); errno(%d)\n", errno);
+		return 1;
+	}
+	snprintf(config.hugetlb_path, sizeof(config.hugetlb_path), "%s", dir);
+	config.backend = HOSTMEM_BACKEND_HUGETLBFS;
+	config.pagesize = 4096;
+	config.hugepgsz = 4096;
+
+	reuse(&hp, page);
+	if (hostmem_hugepage_alloc(4097, &hp, &config) != -EINVAL) {
+		printf("FAILED: alloc of a size that is not a multiple of hugepgsz\n");
+		return 1;
+	}
+	hostmem_hugepage_free(&hp);
+	if (!is_mapped(page)) {
+		printf("FAILED: freeing an alloc of a bad size unmapped the caller's page\n");
+		return 1;
+	}
+
+	reuse(&hp, page);
+
+	// ftruncate() past RLIMIT_FSIZE fails with EFBIG and raises SIGXFSZ
+	signal(SIGXFSZ, SIG_IGN);
+	getrlimit(RLIMIT_FSIZE, &fsize);
+	low.rlim_max = fsize.rlim_max;
+	setrlimit(RLIMIT_FSIZE, &low);
+	err = hostmem_hugepage_alloc(4096, &hp, &config);
+	setrlimit(RLIMIT_FSIZE, &fsize);
+	if (!err) {
+		printf("FAILED: alloc past RLIMIT_FSIZE succeeded\n");
+		hostmem_hugepage_free(&hp);
+		rmdir(dir);
+		return 1;
+	}
+
+	// Takes the lowest free descriptor, the one the failed alloc opened and closed
+	other = open("/dev/null", O_RDONLY);
+	if (other < 0) {
+		printf("FAILED: open(/dev/null); errno(%d)\n", errno);
+		return 1;
+	}
+
+	hostmem_hugepage_free(&hp);
+	rmdir(dir);
+
+	if (!is_open(other)) {
+		printf("FAILED: freeing a failed alloc closed fd(%d), which it no longer held\n",
+		       other);
+		return 1;
+	}
+	close(other);
+	if (!is_mapped(page)) {
+		printf("FAILED: freeing a failed alloc unmapped the caller's page\n");
+		return 1;
+	}
+	munmap(page, 4096);
+
+	printf("PASSED: freeing a failed alloc releases nothing it no longer holds\n");
+	return 0;
+}
+
+static int
+test_free_of_an_alloc(void)
+{
+	struct hostmem_config config = {0};
+	struct hostmem_hugepage hp = {0};
+	char dir[] = "/tmp/upcie-hugepage-free-XXXXXX";
+	void *virt;
+	int err, fd;
+
+	if (!mkdtemp(dir)) {
+		printf("FAILED: mkdtemp(); errno(%d)\n", errno);
+		return 1;
+	}
+	snprintf(config.hugetlb_path, sizeof(config.hugetlb_path), "%s", dir);
+	config.backend = HOSTMEM_BACKEND_HUGETLBFS;
+	config.pagesize = 4096;
+	config.hugepgsz = 4096;
+
+	err = hostmem_hugepage_alloc(4096, &hp, &config);
+	if (err) {
+		printf("FAILED: alloc in %s returned err(%d)\n", dir, err);
+		rmdir(dir);
+		return 1;
+	}
+	virt = hp.virt;
+	fd = hp.fd;
+	hostmem_hugepage_free(&hp);
+	rmdir(dir);
+
+	if (is_open(fd) || is_mapped(virt)) {
+		printf("FAILED: freeing an alloc left fd(%d) %s and the mapping %s\n", fd,
+		       is_open(fd) ? "open" : "closed", is_mapped(virt) ? "mapped" : "unmapped");
+		return 1;
+	}
+
+	printf("PASSED: freeing an alloc closes its file and unmaps its memory\n");
+	return 0;
+}
+
+static int
+test_free_after_a_failed_mmap(void)
+{
+	struct hostmem_config config = {0};
+	struct hostmem_hugepage hp = {0};
+	size_t size;
+	int err, other, probe;
+
+	config.backend = HOSTMEM_BACKEND_MEMFD;
+	config.memfd_flags = MFD_HUGETLB;
+	config.pagesize = 4096;
+	if (hostmem_config_get_hugepgsz(&config.hugepgsz)) {
+		printf("SKIPPED: no hugepage size in /proc/meminfo\n");
+		return 0;
+	}
+	size = (size_t)config.hugepgsz << 19;
+
+	probe = hostmem_internal_memfd_create("probe", config.memfd_flags);
+	if (probe < 0) {
+		printf("SKIPPED: memfd_create(MFD_HUGETLB); errno(%d)\n", errno);
+		return 0;
+	}
+	err = ftruncate(probe, size);
+	close(probe);
+	if (err) {
+		printf("SKIPPED: ftruncate() of a hugetlb memfd; errno(%d)\n", errno);
+		return 0;
+	}
+
+	err = hostmem_hugepage_alloc(size, &hp, &config);
+	if (!err) {
+		printf("SKIPPED: %zu bytes of hugepages were available\n", size);
+		hostmem_hugepage_free(&hp);
+		return 0;
+	}
+
+	other = open("/dev/null", O_RDONLY);
+	if (other < 0) {
+		printf("FAILED: open(/dev/null); errno(%d)\n", errno);
+		return 1;
+	}
+
+	hostmem_hugepage_free(&hp);
+
+	if (!is_open(other)) {
+		printf("FAILED: freeing a failed mapping closed fd(%d), which it no longer held\n",
+		       other);
+		return 1;
+	}
+	close(other);
+
+	printf("PASSED: freeing a failed mapping releases nothing it no longer holds\n");
+	return 0;
+}
+
+static int
+test_free_after_a_failed_import_open(void)
+{
+	struct hostmem_config config = {
+		.backend = HOSTMEM_BACKEND_MEMFD, .pagesize = 4096, .hugepgsz = 4096};
+	struct hostmem_hugepage hp;
+	void *page = map_page();
+
+	if (!page) {
+		printf("FAILED: map_page(); errno(%d)\n", errno);
+		return 1;
+	}
+	reuse(&hp, page);
+	if (hostmem_hugepage_import(NULL, &hp, &config) != -EINVAL) {
+		printf("FAILED: import of a NULL path\n");
+		return 1;
+	}
+	hostmem_hugepage_free(&hp);
+	if (!is_mapped(page)) {
+		printf("FAILED: freeing an import of a NULL path unmapped the caller's page\n");
+		return 1;
+	}
+
+	reuse(&hp, page);
+	if (!hostmem_hugepage_import("/nonexistent/upcie-hugepage", &hp, &config)) {
+		printf("FAILED: import of a missing path succeeded\n");
+		return 1;
+	}
+	hostmem_hugepage_free(&hp);
+
+	if (!is_mapped(page)) {
+		printf("FAILED: freeing a failed import unmapped the caller's page\n");
+		return 1;
+	}
+	munmap(page, 4096);
+
+	printf("PASSED: freeing a failed import releases nothing it did not take\n");
+	return 0;
+}
+
+static int
+test_free_after_a_failed_import_mmap(void)
+{
+	struct hostmem_config config = {
+		.backend = HOSTMEM_BACKEND_MEMFD, .pagesize = 4096, .hugepgsz = 4096};
+	struct hostmem_hugepage hp = {0};
+	char path[] = "/tmp/upcie-hugepage-import-XXXXXX";
+	int fd, other;
+
+	// An empty file passes the size check, and mmap() of zero bytes fails
+	fd = mkstemp(path);
+	if (fd < 0) {
+		printf("FAILED: mkstemp(); errno(%d)\n", errno);
+		return 1;
+	}
+	close(fd);
+
+	if (!hostmem_hugepage_import(path, &hp, &config)) {
+		printf("FAILED: import of an empty file succeeded\n");
+		hostmem_hugepage_free(&hp);
+		unlink(path);
+		return 1;
+	}
+	unlink(path);
+
+	other = open("/dev/null", O_RDONLY);
+	if (other < 0) {
+		printf("FAILED: open(/dev/null); errno(%d)\n", errno);
+		return 1;
+	}
+
+	hostmem_hugepage_free(&hp);
+
+	if (!is_open(other)) {
+		printf("FAILED: freeing a failed import closed fd(%d), which it no longer held\n",
+		       other);
+		return 1;
+	}
+	close(other);
+
+	printf("PASSED: freeing a failed import mapping releases nothing it no longer holds\n");
+	return 0;
+}
+
+int
+main(void)
+{
+	int failed = 0;
+
+	failed += test_free_after_a_failed_alloc();
+	failed += test_free_of_an_alloc();
+	failed += test_free_after_a_failed_mmap();
+	failed += test_free_after_a_failed_import_open();
+	failed += test_free_after_a_failed_import_mmap();
+	failed += test_free_of_a_zeroed_descriptor();
+
+	return failed ? EXIT_FAILURE : EXIT_SUCCESS;
+}
