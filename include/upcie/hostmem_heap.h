@@ -24,9 +24,9 @@
  * Caveat: CAP_SYS_ADMIN
  * ---------------------
  *
- * Reading /proc/self/pagemap requires CAP_SYS_ADMIN, so hostmem_pagemap_virt_to_phys() cannot be
- * used by non-privileged users. Therefore, any process needing DMA via this allocator must run as
- * root.
+ * Reading physical addresses from /proc/self/pagemap requires CAP_SYS_ADMIN. Without it, the heap
+ * provides hugepage memory without physical addresses; see hostmem_heap_has_phys(). Therefore, any
+ * process needing physical addresses for DMA via this allocator must run as root.
  *
  * Possible Workaround: Since the allocator uses MAP_SHARED, a privileged "allocator-daemon" could
  * handle virt_to_phys translations and share the results via shared memory with unprivileged
@@ -115,7 +115,9 @@ hostmem_heap_term(struct hostmem_heap *heap)
  * Initialize the given heap
  *
  * - Pre-allocate a va-space of 'size' bytes backend by hugepage(s)
- * - Setup the LUT / physical address for hugepage backing the va-space
+ * - Setup the LUT / physical address for hugepage backing the va-space, when the process may read
+ *   physical addresses; without CAP_SYS_ADMIN, the heap has no LUT and hostmem_heap_has_phys()
+ *   returns 0
  *
  * TODO: use the hugepage memory for the heap-description! By doing so, then a helper process can
  *       do all the hugepage lookup-work, and then anybody who imports it, will be able to, as a
@@ -150,8 +152,7 @@ hostmem_heap_init(struct hostmem_heap *heap, size_t size, struct hostmem_config 
 	 * existing hostmem_dma_v2p callers.
 	 */
 	if (!heap->memory.phys_lut) {
-		hostmem_heap_term(heap);
-		return -EPERM;
+		return 0;
 	}
 	heap->nphys = heap->memory.nphys;
 	heap->phys_lut = heap->memory.phys_lut;
@@ -162,6 +163,20 @@ hostmem_heap_init(struct hostmem_heap *heap, size_t size, struct hostmem_config 
 	}
 
 	return 0;
+}
+
+/**
+ * Whether the heap has the physical addresses of its memory
+ *
+ * A heap initialized by a process without CAP_SYS_ADMIN has none, and its memory is usable only
+ * where no physical address is needed.
+ *
+ * @return 1 when it has them, 0 otherwise
+ */
+static inline int
+hostmem_heap_has_phys(const struct hostmem_heap *heap)
+{
+	return heap && heap->phys_lut;
 }
 
 static inline void
@@ -293,8 +308,11 @@ hostmem_heap_block_virt_to_phys(struct hostmem_heap *heap, void *virt, uint64_t 
 {
 	size_t offset, hpage_idx, in_hpage_offset;
 
-	if (!heap || !heap->phys_lut || !virt || !phys) {
+	if (!heap || !virt || !phys) {
 		return -EINVAL;
+	}
+	if (!heap->phys_lut) {
+		return -EPERM;
 	}
 
 	if ((char *)virt < (char *)heap->memory.virt ||
@@ -322,7 +340,7 @@ hostmem_heap_block_virt_to_phys(struct hostmem_heap *heap, void *virt, uint64_t 
 
 /**
  * Same as hostmem_heap_block_virt_to_phys() but without any error-handling, thus return the phys
- * address instead of error
+ * address instead of error. The heap must have physical addresses; see hostmem_heap_has_phys().
  */
 static inline uint64_t
 hostmem_heap_block_vtp(struct hostmem_heap *heap, void *virt)

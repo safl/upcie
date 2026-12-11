@@ -46,9 +46,9 @@
  * Caveat: CAP_SYS_ADMIN
  * ---------------------
  *
- * Reading /proc/self/pagemap requires CAP_SYS_ADMIN, so hostmem_pagemap_virt_to_phys() cannot be
- * used by non-privileged users. Therefore, any process needing DMA via this allocator must run as
- * root.
+ * Reading physical addresses from /proc/self/pagemap requires CAP_SYS_ADMIN. Without it,
+ * hostmem_pagemap_virt_to_phys() returns -EPERM and an allocated hugepage has no phys_lut.
+ * Therefore, any process needing physical addresses for DMA via this allocator must run as root.
  *
  * Possible Workaround: Since the allocator uses MAP_SHARED, a privileged "allocator-daemon" could
  * handle virt_to_phys translations and share the results via shared memory with unprivileged
@@ -243,9 +243,11 @@ hostmem_hugepage_alloc(size_t size, struct hostmem_hugepage *hugepage,
 	/*
 	 * Best-effort pagemap read: without CAP_SYS_ADMIN we cannot get a PA,
 	 * but arithmetic-translator consumers do not need one. Leave
-	 * hugepage->phys and hugepage->phys_lut at zero / NULL on EPERM; the
+	 * hugepage->phys, nphys and phys_lut at zero / NULL on EPERM; the
 	 * LUT constructors validate that phys_lut is populated at their end.
 	 */
+	hugepage->phys = 0;
+	hugepage->nphys = 0;
 	err = hostmem_pagemap_virt_to_phys(hugepage->virt, &hugepage->phys);
 	if (err && err != -EPERM) {
 		UPCIE_DEBUG("FAILED: hostmem_pagemap_virt_to_phys(hugepage); err(%d)", err);
@@ -358,8 +360,11 @@ hostmem_hugepage_import(const char *path, struct hostmem_hugepage *hugepage,
 		}
 	}
 
+	// Without CAP_SYS_ADMIN, pagemap gives no physical address, and phys stays 0
+	hugepage->phys = 0;
+	hugepage->nphys = 0;
 	err = hostmem_pagemap_virt_to_phys(hugepage->virt, &hugepage->phys);
-	if (err) {
+	if (err && err != -EPERM) {
 		UPCIE_DEBUG("FAILED: hostmem_pagemap_virt_to_phys(); err(%d)", err);
 		munmap(hugepage->virt, st.st_size);
 		hugepage->virt = NULL;

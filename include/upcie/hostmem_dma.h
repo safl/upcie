@@ -122,6 +122,8 @@ hostmem_dma_alloc_array(struct hostmem_heap *heap, size_t elem_count, size_t ele
 /**
  * Resolve the physical address of a given virtual address.
  *
+ * The heap must have physical addresses; see hostmem_heap_has_phys().
+ *
  * @param virt Pointer to memory previously allocated by hostmem_dma_malloc().
  * @return Physical address corresponding to the given virtual address.
  */
@@ -129,6 +131,8 @@ static inline uint64_t
 hostmem_dma_v2p(struct hostmem_heap *heap, void *virt)
 {
 	size_t offset, hpage_idx, in_hpage_offset;
+
+	assert(heap->phys_lut);
 
 	// Compute byte offset from base of heap
 	offset = (char *)virt - (char *)heap->memory.virt;
