@@ -31,7 +31,8 @@ hostmem_internal_memfd_create(const char *name, unsigned int flags)
  * @param phys Pointer to where the physical address should be recorded
  *
  * @returns On success, 0 is returned. On error, negative errno is return to
- * indicate the error.
+ * indicate the error: -EPERM when pagemap reports the page with a page frame
+ * number of 0, as the kernel reports to a process without CAP_SYS_ADMIN.
  *
  */
 static inline int
@@ -65,6 +66,12 @@ hostmem_pagemap_virt_to_phys(void *virt, uint64_t *phys)
 	}
 
 	phys_pfn = entry & pfn_mask;
+	if (!phys_pfn) {
+		UPCIE_DEBUG(
+			"FAILED: pagemap reports PFN 0, as for a process without CAP_SYS_ADMIN");
+		close(fd);
+		return -EPERM;
+	}
 	*phys = (phys_pfn * pgsz) + ((uint64_t)virt % pgsz);
 
 	close(fd);
