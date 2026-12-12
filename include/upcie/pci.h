@@ -458,6 +458,11 @@ pci_func_bus_master_set(const char *bdf, int on)
 
 /**
  * Scans /sys/bus/pci/devices for PCI functions and calls the provided callback for each one
+ *
+ * A function that pci_func_open() cannot open is skipped, and does not make the scan fail.
+ *
+ * @return 0 on success, -ENOMEM when a function cannot be allocated, -EIO when the callback
+ * returns an unknown action, or the negative errno of opendir()
  */
 static inline int
 pci_scan(pci_func_callback callback, void *callback_arg)
@@ -486,8 +491,7 @@ pci_scan(pci_func_callback callback, void *callback_arg)
 			goto exit;
 		}
 
-		err = pci_func_open(entry->d_name, func);
-		if (err) {
+		if (pci_func_open(entry->d_name, func)) {
 			free(func);
 			continue;
 		}
