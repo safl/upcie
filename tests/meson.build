@@ -90,6 +90,14 @@ test(
   ),
 )
 
+# Every header in include/upcie/ and include/upcie/experimental/ has an entry
+# in the API reference
+test(
+  'test_docs_api',
+  find_program('sh'),
+  args: [files('test_docs_api.sh'), meson.project_source_root()],
+)
+
 # Pure host-memory tests needing threads
 thread_test_sources = files(
   'test_nvme_admin_timeout.c',
