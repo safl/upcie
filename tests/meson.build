@@ -5,6 +5,7 @@ test_sources = files(
   'test_hostmem_dma.c',
   'test_pci_bars.c',
   'test_pci_scan.c',
+  'test_pci_scan_enomem.c',
   'test_hostmem_dmabuf.c',
   'test_hostmem_nvme_readwrite.c',
   'test_hostmem_nvme_read_offset.c',
@@ -46,6 +47,7 @@ hwfree_tests = [
   'test_hostmem_hugepage_free',
   'test_hostmem_hugepage_hugetlbfs',
   'test_hostmem_pagemap',
+  'test_pci_scan_enomem',
   'test_vfio_open',
 ]
 

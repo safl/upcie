@@ -482,7 +482,8 @@ pci_scan(pci_func_callback callback, void *callback_arg)
 
 		func = calloc(1, sizeof(*func));
 		if (!func) {
-			return -errno;
+			err = -ENOMEM;
+			goto exit;
 		}
 
 		err = pci_func_open(entry->d_name, func);
