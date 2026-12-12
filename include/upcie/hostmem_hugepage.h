@@ -19,7 +19,7 @@
  *  API: Hugepages
  *  --------------
  *
- * - hostmem_hugepage_init()
+ * - hostmem_config_init(), in hostmem_config.h
  *   - Checks environment variables and sets up config
  *
  * - hostmem_hugepage_alloc()
@@ -46,8 +46,9 @@
  * Caveat: CAP_SYS_ADMIN
  * ---------------------
  *
- * Reading /proc/self/pagemap requires CAP_SYS_ADMIN, so hostmem_virt_to_phys() cannot be used by
- * non-privileged users. Therefore, any process needing DMA via this allocator must run as root.
+ * Reading physical addresses from /proc/self/pagemap requires CAP_SYS_ADMIN. Without it,
+ * hostmem_pagemap_virt_to_phys() returns -EPERM and an allocated hugepage has no phys_lut.
+ * Therefore, any process needing physical addresses for DMA via this allocator must run as root.
  *
  * Possible Workaround: Since the allocator uses MAP_SHARED, a privileged "allocator-daemon" could
  * handle virt_to_phys translations and share the results via shared memory with unprivileged
@@ -92,7 +93,7 @@ hostmem_hugepage_pp(struct hostmem_hugepage *hugepage)
 	wrtn += printf("  path: '%.*s'\n", 256, hugepage->path);
 
 	return wrtn;
-};
+}
 
 /**
  * Deallocate a hugepage allocation
@@ -108,23 +109,36 @@ hostmem_hugepage_free(struct hostmem_hugepage *hugepage)
 		hugepage->phys_lut = NULL;
 	}
 
-	if (hugepage->virt && hugepage->size) {
+	// alloc and import set virt only while they hold the mapping and its descriptor
+	if (hugepage->virt) {
 		munmap(hugepage->virt, hugepage->size);
-	}
-
-	if (hugepage->fd >= 0) {
 		close(hugepage->fd);
-	}
-
-	if (HOSTMEM_BACKEND_HUGETLBFS == hugepage->config->backend) {
-		unlink(hugepage->path);
 	}
 
 	memset(hugepage, 0, sizeof(*hugepage));
 }
 
 /**
+ * Close the file of a hostmem_hugepage_alloc() that failed before mapping it, and unlink it when
+ * on hugetlbfs, as it still has its name there
+ */
+static inline void
+hostmem_internal_hugepage_discard(struct hostmem_hugepage *hugepage)
+{
+	close(hugepage->fd);
+	if (HOSTMEM_BACKEND_HUGETLBFS == hugepage->config->backend) {
+		unlink(hugepage->path);
+	}
+}
+
+/**
  * Allocate a hugepage of the given 'size'
+ *
+ * With HOSTMEM_BACKEND_HUGETLBFS, the file is created as `<hugetlb_path>/upcie-<pid>-<count>`, and
+ * the error is -EEXIST when a file or a symbolic link already has that name. Once the file is
+ * mapped, it is unlinked, so nothing is left on the mount when the process exits, and
+ * hugepage->path is `/proc/<pid>/fd/<fd>`, as with HOSTMEM_BACKEND_MEMFD, for
+ * hostmem_hugepage_import() in another process.
  *
  * @param size Must be a multiple of 2M
  * @param hugepage Pointer to a pre-allocated hugepage-descriptor
@@ -138,8 +152,15 @@ hostmem_hugepage_alloc(size_t size, struct hostmem_hugepage *hugepage,
 {
 	int err;
 
-	if (size % (config->hugepgsz) != 0) {
+	hugepage->virt = NULL;
+	hugepage->phys_lut = NULL;
+
+	if (!config->hugepgsz || (size % config->hugepgsz != 0)) {
 		UPCIE_DEBUG("FAILED: size must be multiple of hugepgsz(%d)", config->hugepgsz);
+		return -EINVAL;
+	}
+	if (config->pagesize <= 0) {
+		UPCIE_DEBUG("FAILED: pagesize(%d)", config->pagesize);
 		return -EINVAL;
 	}
 
@@ -160,21 +181,28 @@ hostmem_hugepage_alloc(size_t size, struct hostmem_hugepage *hugepage,
 		break;
 
 	case HOSTMEM_BACKEND_HUGETLBFS:
-		snprintf(hugepage->path, sizeof(hugepage->path), "%s/%d",
-			 hugepage->config->hugetlb_path, hugepage->config->count);
+		// Processes share the mount, and a file or link at the name may be planted
+		snprintf(hugepage->path, sizeof(hugepage->path), "%s/upcie-%d-%d",
+			 hugepage->config->hugetlb_path, getpid(), hugepage->config->count);
 
-		hugepage->fd = open(hugepage->path, O_CREAT | O_RDWR, 0600);
+		hugepage->fd = open(hugepage->path,
+				    O_CREAT | O_EXCL | O_NOFOLLOW | O_RDWR | O_CLOEXEC, 0600);
 		if (hugepage->fd < 0) {
-			UPCIE_DEBUG("FAILED: open(hugepage); ");
-			return -errno;
+			err = errno;
+			UPCIE_DEBUG("FAILED: open(%s); errno(%d)", hugepage->path, err);
+			return -err;
 		}
 
 		break;
+
+	default:
+		UPCIE_DEBUG("FAILED: unknown backend(%d)", hugepage->config->backend);
+		return -EINVAL;
 	}
 
 	if (ftruncate(hugepage->fd, hugepage->size) != 0) {
 		UPCIE_DEBUG("FAILED: ftruncate(hugepage)");
-		close(hugepage->fd);
+		hostmem_internal_hugepage_discard(hugepage);
 		return -ENOMEM;
 	}
 
@@ -182,14 +210,22 @@ hostmem_hugepage_alloc(size_t size, struct hostmem_hugepage *hugepage,
 		mmap(NULL, hugepage->size, PROT_READ | PROT_WRITE, MAP_SHARED, hugepage->fd, 0);
 	if (hugepage->virt == MAP_FAILED) {
 		UPCIE_DEBUG("FAILED: mmap(hugepage)");
-		close(hugepage->fd);
+		hugepage->virt = NULL;
+		hostmem_internal_hugepage_discard(hugepage);
 		return -ENOMEM;
+	}
+
+	if (HOSTMEM_BACKEND_HUGETLBFS == hugepage->config->backend) {
+		unlink(hugepage->path);
+		snprintf(hugepage->path, sizeof(hugepage->path), "/proc/%d/fd/%d", getpid(),
+			 hugepage->fd);
 	}
 
 	err = mlock(hugepage->virt, hugepage->size);
 	if (err) {
 		UPCIE_DEBUG("FAILED: mlock(hugepage); err(%d)", err);
 		munmap(hugepage->virt, hugepage->size);
+		hugepage->virt = NULL;
 		close(hugepage->fd);
 		return -ENOMEM;
 	}
@@ -207,13 +243,16 @@ hostmem_hugepage_alloc(size_t size, struct hostmem_hugepage *hugepage,
 	/*
 	 * Best-effort pagemap read: without CAP_SYS_ADMIN we cannot get a PA,
 	 * but arithmetic-translator consumers do not need one. Leave
-	 * hugepage->phys and hugepage->phys_lut at zero / NULL on EPERM; the
+	 * hugepage->phys, nphys and phys_lut at zero / NULL on EPERM; the
 	 * LUT constructors validate that phys_lut is populated at their end.
 	 */
+	hugepage->phys = 0;
+	hugepage->nphys = 0;
 	err = hostmem_pagemap_virt_to_phys(hugepage->virt, &hugepage->phys);
 	if (err && err != -EPERM) {
-		UPCIE_DEBUG("FAILED: hostmem_virt_to_phys(hugepage); err(%d)", err);
+		UPCIE_DEBUG("FAILED: hostmem_pagemap_virt_to_phys(hugepage); err(%d)", err);
 		munmap(hugepage->virt, hugepage->size);
+		hugepage->virt = NULL;
 		close(hugepage->fd);
 		return -ENOMEM;
 	}
@@ -223,6 +262,7 @@ hostmem_hugepage_alloc(size_t size, struct hostmem_hugepage *hugepage,
 		hugepage->phys_lut = calloc(hugepage->nphys, sizeof(uint64_t));
 		if (!hugepage->phys_lut) {
 			munmap(hugepage->virt, hugepage->size);
+			hugepage->virt = NULL;
 			close(hugepage->fd);
 			return -ENOMEM;
 		}
@@ -230,12 +270,14 @@ hostmem_hugepage_alloc(size_t size, struct hostmem_hugepage *hugepage,
 			void *vaddr = (uint8_t *)hugepage->virt + i * hugepage->config->hugepgsz;
 			int lerr = hostmem_pagemap_virt_to_phys(vaddr, &hugepage->phys_lut[i]);
 			if (lerr) {
-				UPCIE_DEBUG("FAILED: hostmem_virt_to_phys(hp[%zu]); err(%d)", i,
-					    lerr);
+				UPCIE_DEBUG(
+					"FAILED: hostmem_pagemap_virt_to_phys(hp[%zu]); err(%d)",
+					i, lerr);
 				free(hugepage->phys_lut);
 				hugepage->phys_lut = NULL;
 				hugepage->nphys = 0;
 				munmap(hugepage->virt, hugepage->size);
+				hugepage->virt = NULL;
 				close(hugepage->fd);
 				return lerr;
 			}
@@ -264,14 +306,20 @@ hostmem_hugepage_import(const char *path, struct hostmem_hugepage *hugepage,
 	struct stat st;
 	int err;
 
-	if (!path || !hugepage) {
+	if (!hugepage) {
+		return -EINVAL;
+	}
+	hugepage->virt = NULL;
+	hugepage->phys_lut = NULL;
+
+	if (!path || !config->hugepgsz || (config->pagesize <= 0)) {
 		return -EINVAL;
 	}
 
 	snprintf(hugepage->path, sizeof(hugepage->path), "%s", path);
 	hugepage->config = config;
 
-	hugepage->fd = open(hugepage->path, O_RDWR);
+	hugepage->fd = open(hugepage->path, O_RDWR | O_CLOEXEC);
 	if (hugepage->fd < 0) {
 		UPCIE_DEBUG("FAILED: open(hugepage->path); errno(%d)", errno);
 		return -errno;
@@ -295,6 +343,7 @@ hostmem_hugepage_import(const char *path, struct hostmem_hugepage *hugepage,
 		mmap(NULL, hugepage->size, PROT_READ | PROT_WRITE, MAP_SHARED, hugepage->fd, 0);
 	if (hugepage->virt == MAP_FAILED) {
 		UPCIE_DEBUG("FAILED: mmap(import); errno(%d)", errno);
+		hugepage->virt = NULL;
 		close(hugepage->fd);
 		return -errno;
 	}
@@ -311,10 +360,14 @@ hostmem_hugepage_import(const char *path, struct hostmem_hugepage *hugepage,
 		}
 	}
 
+	// Without CAP_SYS_ADMIN, pagemap gives no physical address, and phys stays 0
+	hugepage->phys = 0;
+	hugepage->nphys = 0;
 	err = hostmem_pagemap_virt_to_phys(hugepage->virt, &hugepage->phys);
-	if (err) {
+	if (err && err != -EPERM) {
 		UPCIE_DEBUG("FAILED: hostmem_pagemap_virt_to_phys(); err(%d)", err);
 		munmap(hugepage->virt, st.st_size);
+		hugepage->virt = NULL;
 		close(hugepage->fd);
 		return -ENOMEM;
 	}

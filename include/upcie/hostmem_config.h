@@ -52,7 +52,7 @@ hostmem_config_pp(struct hostmem_config *config)
 	wrtn += printf("  hugepgsz_shift: %d\n", config->hugepgsz_shift);
 
 	return wrtn;
-};
+}
 
 static inline int
 hostmem_config_get_hugepgsz(int *hugepgsz)
@@ -62,7 +62,7 @@ hostmem_config_get_hugepgsz(int *hugepgsz)
 
 	fp = fopen("/proc/meminfo", "r");
 	if (!fp) {
-		UPCIE_DEBUG("FAIELD: fopen(meminfo); errno(%d)", errno);
+		UPCIE_DEBUG("FAILED: fopen(meminfo); errno(%d)", errno);
 		return -errno;
 	}
 
@@ -97,7 +97,8 @@ hostmem_config_init(struct hostmem_config *config)
 	}
 	config->hugepgsz_shift = upcie_util_shift_from_size(config->hugepgsz);
 
-	config->memfd_flags = MFD_HUGETLB;
+	// A process that shares the memfd with another seals its size
+	config->memfd_flags = MFD_HUGETLB | MFD_CLOEXEC | MFD_ALLOW_SEALING;
 	if (config->hugepgsz == 2 * 1024 * 1024) {
 		config->memfd_flags |= MFD_HUGE_2MB;
 	} else if (config->hugepgsz == 1 * 1024 * 1024 * 1024) {

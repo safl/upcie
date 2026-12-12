@@ -13,8 +13,11 @@
  *
  * - Does BAR region mapping via /sys/bus/pci/devices/<PCI_ADDR>/resourceX
  *
- * - Provides MMIO accessor functions: pci_region_read32, pci_region_read64, pci_region_write32,
- *   and pci_region_write64
+ * - Resizes a BAR via /sys/bus/pci/devices/\<PCI_ADDR\>/resourceX_resize, for functions with the
+ *   Resizable BAR capability whose firmware left a BAR smaller than the device offers
+ *
+ * - Provides no MMIO accessors; mmio.h provides mmio_read32(), mmio_read64(), mmio_write32()
+ *   and mmio_write64()
  *
  * - Sets and clears Bus Master via /sys/bus/pci/devices/<PCI_ADDR>/config
  *
@@ -131,7 +134,7 @@ pci_func_pr(struct pci_func *func)
 static inline int
 pci_addr_from_text(const char *text, struct pci_addr *addr)
 {
-	int domain, bus, device, function;
+	unsigned int domain, bus, device, function;
 	int fields;
 
 	fields = sscanf(text, "%4x:%2x:%2x.%1x", &domain, &bus, &device, &function);
@@ -157,6 +160,31 @@ pci_addr_to_text(struct pci_addr *addr, char *text)
 	snprintf(text, PCI_BDF_LEN + 1, "%04" PRIx16 ":%02" PRIx8 ":%02" PRIx8 ".%01" PRIx8,
 		 pci_addr_get_domain(addr->value), pci_addr_get_bus(addr->value),
 		 pci_addr_get_device(addr->value), pci_addr_get_function(addr->value));
+
+	return 0;
+}
+
+/**
+ * The name of the kernel driver bound to the function at bdf, from sysfs
+ *
+ * @return 0 on success, with name empty when no driver is bound; negative errno otherwise
+ */
+static inline int
+pci_func_driver(const char *bdf, char *name, size_t nbytes)
+{
+	char path[256], target[256];
+	const char *base;
+	ssize_t len;
+
+	name[0] = '\0';
+	snprintf(path, sizeof(path), "/sys/bus/pci/devices/%.*s/driver", PCI_BDF_LEN, bdf);
+	len = readlink(path, target, sizeof(target) - 1);
+	if (len < 0) {
+		return (errno == ENOENT) ? 0 : -errno;
+	}
+	target[len] = '\0';
+	base = strrchr(target, '/');
+	snprintf(name, nbytes, "%.31s", base ? base + 1 : target);
 
 	return 0;
 }
@@ -326,6 +354,136 @@ pci_bar_largest_size(const char *bdf, size_t *size)
 	return 0;
 }
 
+/**
+ * Read the sizes PCI BAR `id` of the function at `bdf` can be resized to, from sysfs
+ * resourceN_resize, which the kernel provides for functions with the Resizable BAR capability.
+ *
+ * Bit n of *sizes set means a size of 2^n MiB is supported.
+ *
+ * @return 0 on success with *sizes set, -ENOENT when the BAR is not resizable, negative errno on
+ * other failures.
+ */
+static inline int
+pci_bar_resize_sizes(const char *bdf, uint8_t id, uint64_t *sizes)
+{
+	char path[256] = {0}, buf[32] = {0};
+	ssize_t len;
+	int fd;
+
+	if (!bdf || !sizes) {
+		return -EINVAL;
+	}
+
+	snprintf(path, sizeof(path), "/sys/bus/pci/devices/%.*s/resource%" PRIu8 "_resize",
+		 PCI_BDF_LEN, bdf, id);
+
+	fd = open(path, O_RDONLY);
+	if (fd < 0) {
+		return -errno;
+	}
+	len = read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	if (len <= 0) {
+		return len < 0 ? -errno : -EIO;
+	}
+
+	*sizes = strtoull(buf, NULL, 16);
+	return 0;
+}
+
+/**
+ * Resize PCI BAR `id` of the function at `bdf` to `size` bytes, a power of two from 1 MiB that
+ * pci_bar_resize_sizes() lists.
+ *
+ * The kernel resizes a BAR only while no driver is bound to the function, and reassigns the
+ * bridge windows above it; this fails when they cannot hold the new size, which on many systems
+ * needs "Above 4G Decoding" in the firmware. The function keeps the size until the next reset of
+ * the system, and drivers bound afterwards see the new size.
+ *
+ * @return 0 on success, -EINVAL for a size the BAR does not offer, -EBUSY while a driver is bound,
+ * negative errno on other failures.
+ */
+static inline int
+pci_bar_resize(const char *bdf, uint8_t id, size_t size)
+{
+	char path[256] = {0}, buf[8] = {0};
+	uint64_t sizes = 0;
+	int bit, fd, len, err;
+	ssize_t ret;
+
+	if (!bdf || size < (1ULL << 20) || (size & (size - 1))) {
+		return -EINVAL;
+	}
+	bit = __builtin_ctzll(size) - 20;
+
+	err = pci_bar_resize_sizes(bdf, id, &sizes);
+	if (err) {
+		return err;
+	}
+	if (!(sizes & (1ULL << bit))) {
+		return -EINVAL;
+	}
+
+	snprintf(path, sizeof(path), "/sys/bus/pci/devices/%.*s/resource%" PRIu8 "_resize",
+		 PCI_BDF_LEN, bdf, id);
+	len = snprintf(buf, sizeof(buf), "%d", bit);
+
+	fd = open(path, O_WRONLY);
+	if (fd < 0) {
+		return -errno;
+	}
+	ret = write(fd, buf, len);
+	if (ret != len) {
+		err = (ret < 0) ? -errno : -EIO;
+		close(fd);
+		return err;
+	}
+	close(fd);
+
+	return 0;
+}
+
+/**
+ * Resize PCI BAR `id` of the function at `bdf` to the largest size it offers, unless it already
+ * has that size; see pci_bar_resize() for when the kernel allows it.
+ *
+ * @return 0 on success with *size, when given, set to the BAR's size afterwards, -ENOENT when the
+ * BAR is not resizable, negative errno on other failures.
+ */
+static inline int
+pci_bar_resize_largest(const char *bdf, uint8_t id, size_t *size)
+{
+	uint64_t sizes = 0;
+	size_t now = 0, largest;
+	int err;
+
+	err = pci_bar_resize_sizes(bdf, id, &sizes);
+	if (err) {
+		return err;
+	}
+	if (!sizes) {
+		return -ENOENT;
+	}
+	largest = (size_t)1 << (63 - __builtin_clzll(sizes) + 20);
+
+	err = pci_bar_size(bdf, id, &now);
+	if (err) {
+		return err;
+	}
+	if (now != largest) {
+		err = pci_bar_resize(bdf, id, largest);
+		if (err) {
+			return err;
+		}
+		now = largest;
+	}
+
+	if (size) {
+		*size = now;
+	}
+	return 0;
+}
+
 static inline int
 pci_bar_map(const char *bdf, uint8_t id, struct pci_func_bar *bar)
 {
@@ -341,7 +499,7 @@ pci_bar_map(const char *bdf, uint8_t id, struct pci_func_bar *bar)
 		return -errno;
 	}
 
-	bar->fd = open(path, O_RDWR);
+	bar->fd = open(path, O_RDWR | O_CLOEXEC);
 	if (bar->fd == -1) {
 		return -errno;
 	}
@@ -424,7 +582,7 @@ pci_config_open(const char *bdf)
 
 	snprintf(path, sizeof(path), "/sys/bus/pci/devices/%.*s/config", PCI_BDF_LEN, bdf);
 
-	fd = open(path, O_RDWR);
+	fd = open(path, O_RDWR | O_CLOEXEC);
 	if (fd < 0) {
 		return -errno;
 	}
@@ -458,6 +616,11 @@ pci_func_bus_master_set(const char *bdf, int on)
 
 /**
  * Scans /sys/bus/pci/devices for PCI functions and calls the provided callback for each one
+ *
+ * A function that pci_func_open() cannot open is skipped, and does not make the scan fail.
+ *
+ * @return 0 on success, -ENOMEM when a function cannot be allocated, -EIO when the callback
+ * returns an unknown action, or the negative errno of opendir()
  */
 static inline int
 pci_scan(pci_func_callback callback, void *callback_arg)
@@ -482,11 +645,11 @@ pci_scan(pci_func_callback callback, void *callback_arg)
 
 		func = calloc(1, sizeof(*func));
 		if (!func) {
-			return -errno;
+			err = -ENOMEM;
+			goto exit;
 		}
 
-		err = pci_func_open(entry->d_name, func);
-		if (err) {
+		if (pci_func_open(entry->d_name, func)) {
 			free(func);
 			continue;
 		}

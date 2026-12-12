@@ -67,7 +67,7 @@ void destroy_amd_dmabuf_fd(struct gpu_dmabuf_info *gdi) {
 }
 
 int main(int argc, char *argv[]) {
-  struct dmabuf_import_attach *attach;
+  struct dmabuf_import_attach_bdf *attach;
   struct dmabuf_import_get_map *map;
   struct gpu_dmabuf_info gpu_dmabuf_info;
   /* AMD's dma-buf export wants the range 2 MiB aligned and sized. */
@@ -91,7 +91,7 @@ int main(int argc, char *argv[]) {
 
   printf("DMABUF FD: %d\n", dmabuf_fd);
 
-  attach = malloc(sizeof(struct dmabuf_import_attach));
+  attach = malloc(sizeof(struct dmabuf_import_attach_bdf));
   if (!attach) {
     err = errno;
     printf("Failed to alloc attach struct, errno: %d\n", err);
@@ -100,10 +100,10 @@ int main(int argc, char *argv[]) {
   memset(attach, 0, sizeof(*attach));
   attach->fd = dmabuf_fd;
 
-  err = ioctl(import_fd, DMABUF_IMPORT_ATTACH, attach);
+  err = ioctl(import_fd, DMABUF_IMPORT_ATTACH_BDF, attach);
   if (err) {
     err = errno;
-    printf("IOCTL DMABUF_IMPORT_ATTACH failed, errno: %d\n", err);
+    printf("IOCTL DMABUF_IMPORT_ATTACH_BDF failed, errno: %d\n", err);
     return err;
   }
 

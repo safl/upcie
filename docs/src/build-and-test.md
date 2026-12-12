@@ -46,11 +46,13 @@ The guest is booted by the rig scripts of
 [systems-devenv](https://github.com/refenv/systems-devenv), whose host container
 carries QEMU, cijoe and those scripts; CI runs the guest jobs in it. A rig is a
 cijoe config giving the guest's PCIe topology and devices. uPCIe's own,
-`upcie-nvme`, has the one NVMe controller the tests drive, at `0000:01:00.0`;
-systems-devenv's, under `/opt/systems-devenv/rigs` in the container, add PCIe
-switches, an emulated GPU and NIC, and more controllers. The default guest image
-is a [nosi](https://github.com/refenv/nosi) build, which already ships the
-`devbind`, `hugepages`, and `iommu` tools the test-suite uses.
+`upcie-nvme`, has the NVMe controller the tests drive, at `0000:01:00.0`, and a
+second at `0000:02:00.0` with a 64 MiB controller memory buffer, which
+`test_dmamem_vfio_bar.py` maps as device memory; systems-devenv's, under
+`/opt/systems-devenv/rigs` in the container, add PCIe switches, an emulated GPU
+and NIC, and more controllers. The default guest image is a
+[nosi](https://github.com/refenv/nosi) build, which already ships the `devbind`,
+`hugepages`, and `iommu` tools the test-suite uses.
 
 `make guest` brings the guest up, `make deploy` builds and installs uPCIe on it,
 and `make test` runs the suite. `make verify` chains all three across both IOMMU
@@ -76,13 +78,15 @@ passes against one guest. CI runs both on every push and pull request.
 `RIG` the rig, and `RELEASE` the Ubuntu release the guest runs.
 
 The nosi guests have no ROCm, so the CI job `verify-rocm` builds and runs the
-HIP tests in systems-devenv's own guest, which has ROCm. The job boots that
-guest on systems-devenv's `compute-node-emulated` rig, where rocjitsu emulates
-an AMD MI455X behind the PCIe switch that the NVMe controller is on. The guest
-has QEMU's intel-iommu and its kernel boots with `iommu=pt`, so the controller
-reaches VRAM by physical address while bound to `uio_pci_generic` and by IOVA
-while bound to `vfio-pci`. The last task unbinds the GPU from amdgpu, so the
-HIP tasks do not pass after it in the same guest boot. In the host container,
+HIP tests in systems-devenv's own guest, which has ROCm, and there builds and
+loads this tree's experimental modules for the tests that need them. The job
+boots that guest on systems-devenv's `compute-node-emulated` rig, where
+rocjitsu emulates an AMD MI455X behind the PCIe switch that the NVMe controller
+is on. The guest has QEMU's intel-iommu and its kernel boots with `iommu=pt`,
+so the controller reaches VRAM and a registered dma-buf by physical address
+while bound to `uio_pci_generic` and by IOVA while bound to `vfio-pci`. The
+last task unbinds the GPU from amdgpu, so the HIP tasks do not pass after it
+in the same guest boot. In the host container,
 the job runs:
 
 ```bash
@@ -91,15 +95,14 @@ CONFIGS="--config configs/iommu_enabled.toml --config configs/ubuntu-2610-rocm.t
 cijoe tasks/guest_setup.yaml $CONFIGS   # boot the guest on the rig
 cijoe tasks/deploy_rocm.yaml $CONFIGS   # plug the GPU, build and load the modules, build uPCIe
 cijoe tasks/hipmem_nvme.yaml $CONFIGS   # export VRAM as a dma-buf, then NVMe I/O from and into VRAM
+cijoe tasks/dmabuf_registry_nvme.yaml $CONFIGS   # NVMe I/O on a registered dma-buf, by physical address
 cijoe tasks/hipmem_nvme_iommu_map_pa.yaml $CONFIGS   # NVMe I/O on VRAM that iommu_map_pa maps into the controller's IOMMU domain
+cijoe tasks/dmabuf_registry_nvme_iommu_map_pa.yaml $CONFIGS   # the same, mapped into the controller's IOMMU domain by iommu_map_pa
 cijoe tasks/dmamem_nvme_vram_smoketest.yaml $CONFIGS # NVMe I/O on the GPU's BAR0, imported into an iommufd IOAS through vfio-pci
 ```
 
 Provisioning pulls a multi-gigabyte guest image and requires `/dev/kvm` and
-docker or podman (`DEVENV_ENGINE=podman`) on the host. `make deploy` also builds
-the Rust NVMe example there, so the host needs cargo, Rust 1.85 or later, and
-the `x86_64-unknown-linux-musl` target (`rustup target add
-x86_64-unknown-linux-musl`); see [Rust](rust.md).
+docker or podman (`DEVENV_ENGINE=podman`) on the host.
 
 ## Retargeting
 

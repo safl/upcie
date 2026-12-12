@@ -30,6 +30,10 @@
  *   #define _UPCIE_WITH_NVME
  *   #include <upcie/upcie.h>
  *
+ * The NVMe extension is deprecated and will be removed from uPCIe in a later release. xNVMe
+ * maintains the NVMe driver in its upcie backend, and the device server protocol of upcie-ipc
+ * replaces the control plane of nvme_cplane.h.
+ *
  * @file upcie.h
  * @version 0.13.1
  */
@@ -56,6 +60,7 @@ extern "C" {
 #include <stdlib.h>
 #include <string.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -67,6 +72,7 @@ extern "C" {
 // Linux UAPI
 #include <linux/memfd.h>
 #include <linux/pci_regs.h>
+#include <linux/udmabuf.h>
 #include <linux/vfio.h>
 
 // uPCIe libraries
@@ -98,6 +104,8 @@ extern "C" {
 #include <upcie/dmamem_iommu_map_pa.h>
 #include <upcie/dmamem_memfd.h>
 #include <upcie/dmamem_dmabuf.h>
+#include <upcie/dmamem_udmabuf.h>
+#include <upcie/dmamem_vaddr.h>
 #include <upcie/dmamem_hostmem.h>
 #include <upcie/dmamem_heap.h>
 
@@ -115,6 +123,13 @@ extern "C" {
 #include <upcie/nvme/nvme_controller_dmamem_uio.h>
 #include <upcie/nvme/nvme_controller_dmamem_type1.h>
 #endif
+#include <upcie/upcie_mem.h>
+/* EXPERIMENTAL: needs the out-of-tree dmabuf-import DKMS module. Must follow
+ * <upcie/upcie_mem.h>, <upcie/dmamem.h> and <upcie/experimental/dmabuf_import.h>. */
+#include <upcie/dmamem_dmabuf_registry.h>
+#include <upcie/upcie_device.h>
+#include <upcie/upcie_aspace.h>
+#include <upcie/upcie_hotplug.h>
 
 #ifdef __cplusplus
 }

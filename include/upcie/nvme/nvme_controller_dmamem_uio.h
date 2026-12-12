@@ -335,7 +335,7 @@ nvme_controller_close_dmamem_uio(struct nvme_controller *ctrlr, struct nvme_dmam
 
 /*
  * IO qpair create/delete and the admin-sync helper are the vfio-cdev
- * variants from nvme_controller_dmamem.h; they touch only nvme_qpair
+ * variants from nvme_controller_dmamem_vfio.h; they touch only nvme_qpair
  * primitives and the caller-provided dmamem_heap, so the uio path
  * reuses them unchanged. Once open, the mode is invisible from here on.
  */

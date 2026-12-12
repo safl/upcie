@@ -26,6 +26,12 @@ The descriptions below follow the bottom-up layering.
 : Volatile 32-bit and 64-bit load and store helpers for MMIO access, suited to
   PCI BARs and device registers.
 
+`upcie_mem.h`
+: `struct upcie_mem_info`, which describes a range of memory to a party that is
+  handed it, such as a GPU given an NVMe queue pair: whether it is host memory,
+  device memory or registers, its address and length, and a dma-buf that holds
+  it. The header compiles on its own, without `upcie.h`.
+
 ## PCI and VFIO
 
 `pci.h`
@@ -34,6 +40,25 @@ The descriptions below follow the bottom-up layering.
 `vfioctl.h`
 : Wraps the Linux VFIO ioctls with helpers and structs for managing containers,
   IOMMU groups, and devices, including DMA mapping into the IOMMU.
+
+`upcie_device.h`
+: The handle of a PCIe function opened through a vfio cdev with iommufd, a
+  vfio type1 group, or `uio_pci_generic`, which a device server embeds in its
+  own: BAR mapping, the configuration space, Bus Master Enable, function reset,
+  and the device and region information as vfio-pci gives it.
+
+`upcie_aspace.h`
+: The address space a driver opens, with the memory its devices reach, and
+  then opens its devices into: the IOAS of an iommufd, a type1 container, or
+  none, by physical address. Devices of one IOMMU group go into one address
+  space. The address space grows by more hugepage memory and by dma-bufs, the
+  BAR of a peer device say.
+
+`upcie_hotplug.h`
+: The kernel's PCI hotplug events, read from its uevent netlink socket in the
+  caller's poll loop: a function bound to vfio-pci or `uio_pci_generic`, which
+  a device server starts serving, and a function unbound or removed, which it
+  stops serving.
 
 ## Host memory
 
@@ -75,8 +100,8 @@ The descriptions below follow the bottom-up layering.
   it; the module must also be loaded at runtime for the import to succeed.
 
   The GPU memory helpers (`cudamem_heap.h`, `cudamem_mapping.h`,
-  `hipmem_heap.h`) all reach their physical addresses through this path, so
-  they carry the same dependency.
+  `hipmem_heap.h`) and `dmamem_dmabuf_registry.h` all reach their physical
+  addresses through this path, so they carry the same dependency.
 
 ## DMA memory
 
@@ -94,10 +119,25 @@ The descriptions below follow the bottom-up layering.
   refcounted backing. Registration and removal are not thread-safe and the
   consumer serialises them; translation is lock-free.
 
-`dmamem_heap.h`, `dmamem_hostmem.h`, `dmamem_cuda.h`, `dmamem_hip.h`,
-`dmamem_memfd.h`, `dmamem_dmabuf.h`
+`dmamem_heap.h`, `dmamem_hostmem.h`, `dmamem_memfd.h`, `dmamem_dmabuf.h`,
+`dmamem_udmabuf.h`, `dmamem_vaddr.h`
 : A suballocating heap over a dmamem, and the constructors for the flavours:
-  hugepages, CUDA and HIP allocations, a memfd, and an existing dma-buf.
+  hugepages, a memfd, mapped in an IOAS or held for a device emulated in
+  software and exported through udmabuf, an existing dma-buf, any memory by
+  its address, and a range of an IOAS that someone else mapped.
+
+`dmamem_cuda.h`, `dmamem_hip.h`
+: Registry backends for device memory that CUDA and HIP allocate, which put
+  the physical addresses of the allocations in the LUT.
+
+`dmamem_dmabuf_registry.h`
+: **Experimental.** A registry whose registrations are dma-bufs that the
+  program exported itself, from host memory or from a device such as a GPU,
+  each described by a `struct upcie_mem_info` and registered with
+  `dmamem_register_dmabuf()`. This registry calls no GPU runtime: the program
+  allocates with its runtime and exports the dma-buf. The LUT holds the
+  physical addresses that `dmabuf_import` resolves, or, through
+  `dmamem_iommu_map_pa.h`, IOVAs.
 
 `dmamem_iommu_map_pa.h`
 : **Experimental.** Decorates a `dmamem_registry` backend so its allocations are
@@ -107,7 +147,9 @@ The descriptions below follow the bottom-up layering.
   resolves to IOVAs, not to the physical addresses one otherwise holds.
   Translation and the submit path are unchanged, so a backend serves both
   `iommu=pt/off` and an enforcing IOMMU with one implementation; see
-  `dmamem_from_cuda_iommu_map_pa()` and `dmamem_from_hip_iommu_map_pa()`. IOVAs
+  `dmamem_from_cuda_iommu_map_pa()`, `dmamem_from_hip_iommu_map_pa()`, and
+  `dmamem_from_iommu_map_pa()` with the callbacks of
+  `dmamem_dmabuf_registry.h`. IOVAs
   come from a caller-reserved window the domain's owner must be kept out of:
   `dmamem_iommu_map_pa_reserve_window()` under iommufd, once the target device
   is attached, or a window above installed RAM by convention under a type1
@@ -165,6 +207,13 @@ They can still be loaded by hand with `modprobe dmabuf_import` and
 Enabled by defining `_UPCIE_WITH_NVME` before including the umbrella header.
 These form a minimal user-space NVMe driver and are intentionally limited to
 basic NVMe over PCIe.
+
+```{note}
+The NVMe driver components are deprecated and will be removed from uPCIe in a
+later release. xNVMe maintains the driver in its upcie backend, and the device
+server protocol of [upcie-ipc](https://github.com/safl/upcie-ipc) replaces
+`nvme_cplane.h`.
+```
 
 `nvme_mmio.h`
 : Accessors and structured views for the NVMe controller registers (CAP, VS, CC,

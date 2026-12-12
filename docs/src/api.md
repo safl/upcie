@@ -67,7 +67,27 @@ Doxygen and Breathe. For a narrative overview of what each header is for, see
 ```{doxygenfile} upcie/dmabuf.h
 ```
 
+## Devices
+
+### upcie_device.h
+
+```{doxygenfile} upcie/upcie_device.h
+```
+
+### upcie_aspace.h
+
+```{doxygenfile} upcie/upcie_aspace.h
+```
+
+### upcie_hotplug.h
+
+```{doxygenfile} upcie/upcie_hotplug.h
+```
+
 ## NVMe
+
+The NVMe headers are deprecated and will be removed from uPCIe in a later
+release; see {doc}`libraries`.
 
 ### nvme_controller.h
 

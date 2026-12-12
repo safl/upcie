@@ -84,7 +84,7 @@ static inline int
 vfio_container_open(struct vfio_container *container)
 {
 
-	container->fd = open("/dev/vfio/vfio", O_RDWR);
+	container->fd = open("/dev/vfio/vfio", O_RDWR | O_CLOEXEC);
 	if (container->fd == -1) {
 		return -errno;
 	}
@@ -164,6 +164,9 @@ vfio_device_get_iommu_group_id(const char *bdf, int *group_id)
  * Open the group with the given 'id'
  *
  * @param id Numerical identifier of the given group
+ * @param group Assigns the file-descriptor to group.fd
+ *
+ * @return 0 on success, negative errno on error
  */
 static inline int
 vfio_group_open(int id, struct vfio_group *group)
@@ -172,9 +175,9 @@ vfio_group_open(int id, struct vfio_group *group)
 
 	snprintf(path, sizeof(path), "/dev/vfio/%d", id);
 
-	group->fd = open(path, O_RDWR);
+	group->fd = open(path, O_RDWR | O_CLOEXEC);
 	if (group->fd == -1) {
-		return -EIO;
+		return -errno;
 	}
 
 	return 0;
@@ -222,10 +225,155 @@ vfio_device_get_region_info(int device_fd, struct vfio_region_info *region)
 	return ioctl(device_fd, VFIO_DEVICE_GET_REGION_INFO, region);
 }
 
+/**
+ * Set and clear bits of a vfio PCI device's command register, through its config region
+ *
+ * @param device_fd File descriptor of a vfio device, from a group or a cdev
+ * @param set Bits to set, e.g. PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER
+ * @param clear Bits to clear; a bit in both is set
+ *
+ * @return On success, 0 is returned. On error, negative errno is returned.
+ */
+static inline int
+vfio_device_pci_command(int device_fd, uint16_t set, uint16_t clear)
+{
+	struct vfio_region_info config = {0};
+	uint16_t cmd, want;
+	ssize_t ret;
+
+	config.index = VFIO_PCI_CONFIG_REGION_INDEX;
+	if (vfio_device_get_region_info(device_fd, &config) < 0) {
+		return -errno;
+	}
+
+	ret = pread(device_fd, &cmd, sizeof(cmd), config.offset + PCI_COMMAND);
+	if (ret != (ssize_t)sizeof(cmd)) {
+		return ret < 0 ? -errno : -EIO;
+	}
+
+	want = (cmd & ~clear) | set;
+	if (want == cmd) {
+		return 0;
+	}
+
+	ret = pwrite(device_fd, &want, sizeof(want), config.offset + PCI_COMMAND);
+	if (ret != (ssize_t)sizeof(want)) {
+		return ret < 0 ? -errno : -EIO;
+	}
+
+	return 0;
+}
+
+/**
+ * Have the kernel signal an eventfd for one of a vfio device's interrupts
+ *
+ * @param device_fd File descriptor of a vfio device, from a group or a cdev
+ * @param index The interrupt, e.g. VFIO_PCI_REQ_IRQ_INDEX or VFIO_PCI_ERR_IRQ_INDEX
+ *
+ * @return The eventfd, which the caller closes, -ENOTSUP for a device without
+ *         the interrupt, or a negative errno
+ */
+static inline int
+vfio_device_irq_eventfd(int device_fd, uint32_t index)
+{
+	struct vfio_irq_info irq = {.argsz = sizeof(irq), .index = index};
+	union {
+		struct vfio_irq_set set;
+		char buf[sizeof(struct vfio_irq_set) + sizeof(int)];
+	} arg;
+	struct vfio_irq_set *set = &arg.set;
+	int efd;
+
+	if (ioctl(device_fd, VFIO_DEVICE_GET_IRQ_INFO, &irq)) {
+		return (errno == EINVAL) ? -ENOTSUP : -errno;
+	}
+	if (!irq.count) {
+		return -ENOTSUP;
+	}
+	efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+	if (efd < 0) {
+		return -errno;
+	}
+	*set = (struct vfio_irq_set){
+		.argsz = sizeof(arg),
+		.flags = VFIO_IRQ_SET_DATA_EVENTFD | VFIO_IRQ_SET_ACTION_TRIGGER,
+		.index = index,
+		.start = 0,
+		.count = 1,
+	};
+	memcpy(set->data, &efd, sizeof(efd));
+	if (ioctl(device_fd, VFIO_DEVICE_SET_IRQS, set)) {
+		int err = -errno;
+
+		close(efd);
+		return err;
+	}
+
+	return efd;
+}
+
+/**
+ * Stop the kernel signalling the eventfd of vfio_device_irq_eventfd()
+ *
+ * @return 0 on success, or a negative errno
+ */
+static inline int
+vfio_device_irq_disable(int device_fd, uint32_t index)
+{
+	struct vfio_irq_set set = {
+		.argsz = sizeof(set),
+		.flags = VFIO_IRQ_SET_DATA_NONE | VFIO_IRQ_SET_ACTION_TRIGGER,
+		.index = index,
+	};
+
+	return ioctl(device_fd, VFIO_DEVICE_SET_IRQS, &set) ? -errno : 0;
+}
+
+/**
+ * Enable or disable bus mastering, which a device needs to DMA, for a vfio PCI device
+ *
+ * vfio-pci may clear bus mastering when the device is opened; MMIO still works without it, but
+ * nothing the device writes to memory arrives.
+ *
+ * @param device_fd File descriptor of a vfio device, from a group or a cdev
+ * @param enable Non-zero to enable, zero to disable
+ *
+ * @return On success, 0 is returned. On error, negative errno is returned.
+ */
+static inline int
+vfio_device_bus_master(int device_fd, int enable)
+{
+	return vfio_device_pci_command(device_fd, enable ? PCI_COMMAND_MASTER : 0,
+				       enable ? 0 : PCI_COMMAND_MASTER);
+}
+
 static inline void *
 vfio_map_region(int device_fd, size_t size, off_t offset)
 {
 	return mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, device_fd, offset);
+}
+
+/**
+ * Map a slice of a device region over an address the caller reserved.
+ *
+ * As vfio_map_region(), but replacing whatever is mapped at `at` (MAP_FIXED),
+ * so a CPU view of device memory can sit at an address chosen before the
+ * mapping existed, such as a range reserved PROT_NONE for a device pointer.
+ * vfio-pci can map a BAR with huge pages where `at` and `offset` share their
+ * alignment within a 2 MiB or 1 GiB page; such mappings are uncached and fault
+ * (SIGBUS) once the device's memory decoding is turned off.
+ *
+ * @param device_fd vfio device fd (group or cdev).
+ * @param at        Page-aligned address to map at.
+ * @param size      Size in bytes.
+ * @param offset    The region's offset (vfio_region_info.offset) plus the
+ *                  offset within it.
+ * @return `at` on success, MAP_FAILED with errno set on failure.
+ */
+static inline void *
+vfio_map_region_at(int device_fd, void *at, size_t size, off_t offset)
+{
+	return mmap(at, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, device_fd, offset);
 }
 
 static inline int

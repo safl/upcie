@@ -12,6 +12,8 @@
  *
  * No device is needed: the registers are host memory.
  */
+// The checks are assert()s, so a build with NDEBUG must not compile them out
+#undef NDEBUG
 #define _UPCIE_WITH_NVME
 #include <upcie/upcie.h>
 #include <pthread.h>

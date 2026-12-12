@@ -8,12 +8,14 @@
  * Pure allocator logic: the dmamem is a descriptor with a size and a
  * translator, and only offsets are checked, so no device is needed.
  */
-#define _UPCIE_WITH_NVME
+// The checks are assert()s, so a build with NDEBUG must not compile them out
+#undef NDEBUG
 #include <upcie/upcie.h>
 
 #define HUGEPGSZ (2UL * 1024 * 1024)
 #define QUEUE_BYTES (1024UL * 64)
-#define PRP_BYTES (1024UL * 4096)
+#define PRP_PAGES 1024UL ///< PRP scratch pages of a queue pair, one per command
+#define PRP_BYTES (PRP_PAGES * 4096)
 
 static void
 heap_lut_init(struct dmamem *dmem, struct dmamem_heap *heap)
@@ -50,8 +52,7 @@ test_queues_never_straddle(void)
 
 		assert(!dmamem_heap_alloc_array_aligned(&heap, 1, QUEUE_BYTES, 4096, &off));
 		assert(!dmamem_heap_alloc_array_aligned(&heap, 1, QUEUE_BYTES, 4096, &off));
-		assert(!dmamem_heap_alloc_array_aligned(&heap, NVME_REQUEST_POOL_LEN, 4096, 4096,
-						       &off));
+		assert(!dmamem_heap_alloc_array_aligned(&heap, PRP_PAGES, 4096, 4096, &off));
 
 		for (size_t i = 0; i < nbufs; ++i) {
 			assert(!dmamem_heap_alloc_aligned(&heap, 4096, 4096, &off));
@@ -129,14 +130,14 @@ test_array_elements_never_straddle(void)
 	heap_lut_init(&dmem, &heap);
 
 	assert(!dmamem_heap_alloc_aligned(&heap, 4096 * 3, 4096, &off));
-	assert(!dmamem_heap_alloc_array_aligned(&heap, NVME_REQUEST_POOL_LEN, 4096, 4096, &off));
+	assert(!dmamem_heap_alloc_array_aligned(&heap, PRP_PAGES, 4096, 4096, &off));
 
 	if (PRP_BYTES <= HUGEPGSZ) {
 		printf("FAILED: scratch no longer spans a granule; test says nothing\n");
 		return 1;
 	}
 
-	for (size_t i = 0; i < NVME_REQUEST_POOL_LEN; ++i) {
+	for (size_t i = 0; i < PRP_PAGES; ++i) {
 		const size_t page = off + (i * 4096);
 
 		if (straddles(page, 4096)) {
@@ -207,6 +208,50 @@ test_arithmetic_is_unconstrained(void)
 	return 0;
 }
 
+/**
+ * dmamem_heap_used() counts the blocks that are allocated, and none that are free
+ */
+static int
+test_used_counts_allocations(void)
+{
+	struct dmamem_heap heap;
+	struct dmamem dmem;
+	size_t a, b, used_a, used_b;
+
+	heap_lut_init(&dmem, &heap);
+
+	if (dmamem_heap_used(&heap) || dmamem_heap_used(NULL)) {
+		printf("FAILED: an empty heap, or none, has bytes in use\n");
+		return 1;
+	}
+
+	assert(!dmamem_heap_alloc(&heap, 5000, &a));
+	used_a = dmamem_heap_used(&heap);
+	assert(!dmamem_heap_alloc(&heap, 3 * 4096, &b));
+	used_b = dmamem_heap_used(&heap) - used_a;
+	if ((used_a < 5000) || (used_b < 3 * 4096)) {
+		printf("FAILED: %zu and %zu bytes in use for 5000 and 12288\n", used_a, used_b);
+		return 1;
+	}
+
+	dmamem_heap_free(&heap, a);
+	if (dmamem_heap_used(&heap) != used_b) {
+		printf("FAILED: %zu bytes in use after the free, not %zu\n",
+		       dmamem_heap_used(&heap), used_b);
+		return 1;
+	}
+	dmamem_heap_free(&heap, b);
+	if (dmamem_heap_used(&heap)) {
+		printf("FAILED: bytes in use after every block was freed\n");
+		return 1;
+	}
+
+	dmamem_heap_term(&heap);
+
+	printf("PASSED: dmamem_heap_used() counts the allocated blocks\n");
+	return 0;
+}
+
 int
 main(void)
 {
@@ -223,6 +268,9 @@ main(void)
 		return 1;
 	}
 	if (test_arithmetic_is_unconstrained()) {
+		return 1;
+	}
+	if (test_used_counts_allocations()) {
 		return 1;
 	}
 

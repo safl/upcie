@@ -1,7 +1,7 @@
 project('upcie', 'c',
   version: '0.13.1',
   license: 'BSD-3-Clause',
-  meson_version: '>=0.59',
+  meson_version: '>=0.61',
   default_options: [
     'c_std=c11',
     'warning_level=2',
@@ -27,9 +27,12 @@ conf = configure_file(
 add_project_arguments(['-include', 'upcie_config.h'], language: 'c')
 
 # For other Meson projects: dependency('upcie') finds this one when it is a
-# wrap or subproject, and an installed uPCIe through upcie.pc otherwise
+# wrap or subproject, and an installed uPCIe through upcie.pc otherwise. The
+# variable 'includedir' names the headers' directory either way, for a project
+# that runs a compiler of its own on them
 upcie_dep = declare_dependency(
-  include_directories: include_directories('include')
+  include_directories: include_directories('include'),
+  variables: {'includedir': meson.current_source_dir() / 'include'},
 )
 meson.override_dependency('upcie', upcie_dep)
 
@@ -49,12 +52,15 @@ if not get_option('skip-install')
       'include/upcie/dmamem.h',
       'include/upcie/dmamem_cuda.h',
       'include/upcie/dmamem_dmabuf.h',
+      'include/upcie/dmamem_dmabuf_registry.h',
+      'include/upcie/dmamem_udmabuf.h',
       'include/upcie/dmamem_heap.h',
       'include/upcie/dmamem_hip.h',
       'include/upcie/dmamem_hostmem.h',
       'include/upcie/dmamem_iommu_map_pa.h',
       'include/upcie/dmamem_memfd.h',
       'include/upcie/dmamem_registry.h',
+      'include/upcie/dmamem_vaddr.h',
       'include/upcie/hostmem_config.h',
       'include/upcie/hostmem_dma.h',
       'include/upcie/hostmem.h',
@@ -70,8 +76,12 @@ if not get_option('skip-install')
       'include/upcie/upcie.h',
       'include/upcie/upcie_cuda.h',
       'include/upcie/upcie_hip.h',
+      'include/upcie/upcie_mem.h',
+      'include/upcie/upcie_hotplug.h',
       'include/upcie/upcie_versions.h',
       'include/upcie/vfioctl.h',
+      'include/upcie/upcie_device.h',
+      'include/upcie/upcie_aspace.h',
     ],
     subdir: 'upcie'
   )
@@ -113,6 +123,10 @@ if not get_option('skip-install')
     name: 'upcie',
     description: 'User-space PCIe device interaction, header-only',
     url: 'https://github.com/safl/upcie',
+    variables: [
+      'libexecdir=' + ('${prefix}' / get_option('libexecdir') / 'upcie'),
+      'extensiondir=' + ('${prefix}' / get_option('datadir') / 'upcie' / 'extensions'),
+    ],
   )
 endif
 
@@ -121,4 +135,5 @@ endif
 if not meson.is_subproject()
   subdir('example')
   subdir('tests')
+  subdir('tools')
 endif

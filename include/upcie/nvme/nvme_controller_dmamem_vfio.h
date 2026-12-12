@@ -5,7 +5,7 @@
  * NVMe Controller Extension: dmamem over vfio-cdev + iommufd
  * ==========================================================
  *
- * Sibling of nvme_controller_vfio for the vfio-cdev + iommufd + dmamem
+ * Sibling of nvme_controller_vfio_pci.h for the vfio-cdev + iommufd + dmamem
  * world. The caller owns the iommufd handle and the target IOAS; this
  * module owns the vfio device attached to that IOAS, the mmap'd BAR0,
  * and the admin queue buffers sub-allocated from a caller-provided

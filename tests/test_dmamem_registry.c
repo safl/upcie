@@ -10,7 +10,8 @@
  * that a registered range resolves, an unregistered one does not, and that both
  * survive removal and failure.
  */
-#define _UPCIE_WITH_NVME
+// The checks are assert()s, so a build with NDEBUG must not compile them out
+#undef NDEBUG
 #include <upcie/upcie.h>
 
 #define GRAN (2UL * 1024 * 1024)
@@ -281,6 +282,129 @@ test_populate_is_given_the_registered_address(void)
 	return 0;
 }
 
+/**
+ * A refused hostmem registry leaves no descriptor that dmamem_destroy() or a
+ * caller could take for an open one.
+ */
+static int
+test_failed_hostmem_registry_leaves_no_fd(void)
+{
+	struct hostmem_config config = {.hugepgsz = GRAN};
+	uint64_t lut[1] = {0xCCCC000000ULL};
+	struct hostmem_hugepage hp = {
+		.virt = (void *)BASE,
+		.size = GRAN,
+		.config = &config,
+		.phys_lut = lut,
+	};
+	struct dmamem dmem;
+
+	if (!dmamem_from_hostmem_registry(&dmem, &hp, 65)) {
+		printf("FAILED: a registry of 65 bits of address space was accepted\n");
+		return 1;
+	}
+	if (dmem.fd != -1) {
+		printf("FAILED: a refused registry init left fd(%d)\n", dmem.fd);
+		return 1;
+	}
+
+	hp.virt = (void *)(BASE + 4096);
+	if (!dmamem_from_hostmem_registry(&dmem, &hp, 0)) {
+		printf("FAILED: a hugepage off the granule grid was adopted\n");
+		return 1;
+	}
+	if (dmem.fd != -1) {
+		printf("FAILED: a refused adoption left fd(%d)\n", dmem.fd);
+		return 1;
+	}
+
+	printf("PASSED: a refused hostmem registry leaves fd -1\n");
+	return 0;
+}
+
+/**
+ * A refused shared description leaves no descriptor either.
+ */
+static int
+test_failed_shared_lut_leaves_no_fd(void)
+{
+	uint64_t buf[(sizeof(struct hostmem_shared_desc) / sizeof(uint64_t)) + 1] = {0};
+	struct hostmem_shared_desc *desc = (struct hostmem_shared_desc *)buf;
+	struct dmamem dmem;
+
+	desc->version = HOSTMEM_SHARED_DESC_VERSION;
+	desc->kind = HOSTMEM_SHARED_LUT;
+	desc->nbytes = GRAN;
+	desc->nphys = 1;
+	desc->gran_shift = GRAN_SHIFT;
+	desc->phys[0] = 0xCCCC000000ULL;
+
+	if (!dmamem_from_shared_hostmem(&dmem, (void *)BASE, desc, 65)) {
+		printf("FAILED: a registry of 65 bits of address space was accepted\n");
+		return 1;
+	}
+	if (dmem.fd != -1) {
+		printf("FAILED: a refused registry init left fd(%d)\n", dmem.fd);
+		return 1;
+	}
+
+	if (!dmamem_from_shared_hostmem(&dmem, (void *)(BASE + 4096), desc, 0)) {
+		printf("FAILED: a region off the granule grid was adopted\n");
+		return 1;
+	}
+	if (dmem.fd != -1) {
+		printf("FAILED: a refused adoption left fd(%d)\n", dmem.fd);
+		return 1;
+	}
+
+	printf("PASSED: a refused shared description leaves fd -1\n");
+	return 0;
+}
+
+/**
+ * A dmamem wrapping a hugepage allocation carries the allocation's file
+ * descriptor, so that the memory can be shared by it, and leaves it open.
+ */
+static int
+test_hostmem_wrapper_keeps_the_fd(void)
+{
+	struct hostmem_config config = {.hugepgsz = GRAN};
+	struct hostmem_hugepage hp = {0};
+	struct dmamem dmem;
+	uint64_t lut[1] = {0xAAAA000000ULL};
+	int err;
+
+	hp.fd = memfd_create("test_dmamem_registry", 0);
+	assert(hp.fd >= 0);
+	hp.virt = (void *)BASE;
+	hp.size = GRAN;
+	hp.config = &config;
+	hp.nphys = 1;
+	hp.phys_lut = lut;
+
+	err = dmamem_from_hostmem_registry(&dmem, &hp, 0);
+	if (err) {
+		printf("FAILED: dmamem_from_hostmem_registry(); err(%d)\n", err);
+		close(hp.fd);
+		return 1;
+	}
+	if (dmem.fd != hp.fd) {
+		printf("FAILED: the dmamem holds fd(%d), not the hugepages' fd(%d)\n", dmem.fd,
+		       hp.fd);
+		close(hp.fd);
+		return 1;
+	}
+
+	dmamem_destroy(&dmem);
+	if (fcntl(hp.fd, F_GETFD) == -1) {
+		printf("FAILED: dmamem_destroy() closed the hugepages' fd\n");
+		return 1;
+	}
+	close(hp.fd);
+
+	return 0;
+}
+
 int
 main(void)
 {
@@ -300,6 +424,15 @@ main(void)
 		return 1;
 	}
 	if (test_populate_is_given_the_registered_address()) {
+		return 1;
+	}
+	if (test_failed_hostmem_registry_leaves_no_fd()) {
+		return 1;
+	}
+	if (test_failed_shared_lut_leaves_no_fd()) {
+		return 1;
+	}
+	if (test_hostmem_wrapper_keeps_the_fd()) {
 		return 1;
 	}
 

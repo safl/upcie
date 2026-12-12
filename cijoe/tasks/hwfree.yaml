@@ -1,0 +1,43 @@
+---
+doc: |
+  Build uPCIe as CI does and run the hardware-free tests, on this machine
+
+  The builds are those of CI: -Werror as debug and as release, the tests
+  running on release, AddressSanitizer with UndefinedBehaviorSanitizer, and
+  ThreadSanitizer with tests/tsan.supp. The report keeps each step's output,
+  passing or not:
+
+    cd cijoe && cijoe tasks/hwfree.yaml --config configs/localhost.toml
+
+steps:
+- name: build_werror
+  run: |
+    rm -rf {{ config.upcie.hwfree.builddir }}/werror-debug {{ config.upcie.hwfree.builddir }}/werror
+    meson setup {{ config.upcie.hwfree.builddir }}/werror-debug {{ config.upcie.repository.path }} --buildtype=debug -Dwerror=true
+    meson compile -C {{ config.upcie.hwfree.builddir }}/werror-debug
+    meson setup {{ config.upcie.hwfree.builddir }}/werror {{ config.upcie.repository.path }} -Dwerror=true
+    meson compile -C {{ config.upcie.hwfree.builddir }}/werror
+
+- name: test_werror
+  run: |
+    meson test -C {{ config.upcie.hwfree.builddir }}/werror --no-rebuild --print-errorlogs
+
+- name: build_asan
+  run: |
+    rm -rf {{ config.upcie.hwfree.builddir }}/asan
+    meson setup {{ config.upcie.hwfree.builddir }}/asan {{ config.upcie.repository.path }} --buildtype=debug -Db_sanitize=address,undefined -Db_lundef=false -Dwerror=true
+    meson compile -C {{ config.upcie.hwfree.builddir }}/asan
+
+- name: test_asan
+  run: |
+    ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 meson test -C {{ config.upcie.hwfree.builddir }}/asan --no-rebuild --print-errorlogs
+
+- name: build_tsan
+  run: |
+    rm -rf {{ config.upcie.hwfree.builddir }}/tsan
+    meson setup {{ config.upcie.hwfree.builddir }}/tsan {{ config.upcie.repository.path }} --buildtype=debug -Dwerror=true -Db_sanitize=thread
+    meson compile -C {{ config.upcie.hwfree.builddir }}/tsan
+
+- name: test_tsan
+  run: |
+    TSAN_OPTIONS=suppressions={{ config.upcie.repository.path }}/tests/tsan.supp meson test -C {{ config.upcie.hwfree.builddir }}/tsan --no-rebuild --print-errorlogs

@@ -17,6 +17,9 @@
  * socket, one message per packet, so a message and the descriptors it carries
  * arrive together or not at all. None of it is on the I/O path.
  *
+ * Deprecated: the device server protocol of upcie-ipc replaces this control plane, and uPCIe
+ * will remove nvme_cplane.h in a later release.
+ *
  * @file nvme_cplane.h
  * @version 0.13.1
  */
@@ -395,6 +398,10 @@ nvme_cplane_msg_recv_flags(int sock, struct nvme_cplane_msg *msg, int *fds, uint
 		return -ENOTCONN;
 	}
 
+	/* musl's CMSG_NXTHDR() compares a size_t with a ptrdiff_t, and clang reports
+	 * that in the code expanding the macro */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wsign-compare"
 	for (cmsg = CMSG_FIRSTHDR(&hdr); cmsg; cmsg = CMSG_NXTHDR(&hdr, cmsg)) {
 		size_t n;
 
@@ -414,6 +421,7 @@ nvme_cplane_msg_recv_flags(int sock, struct nvme_cplane_msg *msg, int *fds, uint
 			}
 		}
 	}
+#pragma GCC diagnostic pop
 
 	bad = excess || (hdr.msg_flags & (MSG_CTRUNC | MSG_TRUNC)) ||
 	      (nbytes != (ssize_t)sizeof(*msg));
@@ -534,6 +542,8 @@ nvme_cplane_request(int sock, struct nvme_cplane_msg *msg, int *recv_fds, uint32
 	return nvme_cplane_request_with(sock, msg, NULL, 0, recv_fds, recv_nfds);
 }
 
+struct ucred;
+
 /**
  * Who is on the other end of a connection
  *
@@ -548,15 +558,23 @@ nvme_cplane_request(int sock, struct nvme_cplane_msg *msg, int *recv_fds, uint32
 static inline int
 nvme_cplane_peer_cred(int sock, struct ucred *cred)
 {
-	socklen_t nbytes = sizeof(*cred);
+	/* The kernel's struct ucred; libc defines it only with _GNU_SOURCE, which a
+	 * consumer including a libc header before this one may not have */
+	struct {
+		pid_t pid;
+		uid_t uid;
+		gid_t gid;
+	} peer;
+	socklen_t nbytes = sizeof(peer);
 
 	if ((sock < 0) || !cred) {
 		return -EINVAL;
 	}
 
-	if (getsockopt(sock, SOL_SOCKET, SO_PEERCRED, cred, &nbytes)) {
+	if (getsockopt(sock, SOL_SOCKET, SO_PEERCRED, &peer, &nbytes)) {
 		return -errno;
 	}
+	memcpy(cred, &peer, sizeof(peer));
 
 	return 0;
 }

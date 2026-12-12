@@ -149,8 +149,8 @@ hipmem_config_init(struct hipmem_config *config, int gpu_id)
 	}
 
 	// AMD exposes VRAM as 4 KiB P2P pages behind the resizable BAR, with no
-	// 64 KiB BAR1 large-page coalescing as on NVIDIA, so the allocation and
-	// mapping granularity is simply the device page size.
+	// 64 KiB BAR1 large-page coalescing as on NVIDIA, so the allocation
+	// granularity is simply the device page size.
 	config->alloc_granularity = config->device_pagesize;
 	config->alloc_granularity_shift = upcie_util_shift_from_size(config->device_pagesize);
 
