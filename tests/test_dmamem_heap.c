@@ -209,6 +209,119 @@ test_arithmetic_is_unconstrained(void)
 	return 0;
 }
 
+/**
+ * dmamem_heap_alloc() takes the alignment given to dmamem_heap_init().
+ */
+static int
+test_alloc_uses_the_heap_alignment(void)
+{
+	struct dmamem_heap heap;
+	struct dmamem dmem;
+	size_t pad, first, second;
+
+	memset(&dmem, 0, sizeof(dmem));
+	dmem.size = 512UL * 1024 * 1024;
+	dmem.translator = DMAMEM_XLATE_ARITHMETIC;
+
+	assert(!dmamem_heap_init(&heap, &dmem, 2 * 4096));
+
+	// The block ends at half the alignment, so a smaller alignment places the next one there
+	assert(!dmamem_heap_alloc_array_aligned(&heap, 1, 4096, 4096, &pad));
+	assert(!dmamem_heap_alloc(&heap, 1, &first));
+	assert(!dmamem_heap_alloc(&heap, 1, &second));
+	if (pad != 0 || first != 2 * 4096 || second != 4 * 4096) {
+		printf("FAILED: offsets 0x%zx and 0x%zx are not one and two alignments\n", first,
+		       second);
+		return 1;
+	}
+
+	dmamem_heap_term(&heap);
+	if (heap.dmem) {
+		printf("FAILED: dmamem_heap_term() left the dmamem in the heap\n");
+		return 1;
+	}
+
+	printf("PASSED: dmamem_heap_alloc() aligns to the alignment of the heap\n");
+	return 0;
+}
+
+/**
+ * dmamem_heap_alloc_array() takes the alignment given to dmamem_heap_init().
+ */
+static int
+test_alloc_array_uses_the_heap_alignment(void)
+{
+	struct dmamem_heap heap;
+	struct dmamem dmem;
+	size_t pad, arr;
+
+	memset(&dmem, 0, sizeof(dmem));
+	dmem.size = 512UL * 1024 * 1024;
+	dmem.translator = DMAMEM_XLATE_ARITHMETIC;
+
+	assert(!dmamem_heap_init(&heap, &dmem, 4096));
+
+	assert(!dmamem_heap_alloc_array_aligned(&heap, 1, 100, 1, &pad));
+	assert(!dmamem_heap_alloc_array(&heap, 3, 100, &arr));
+	if (pad != 0 || arr != 4096) {
+		printf("FAILED: the array at 0x%zx is not at the alignment\n", arr);
+		return 1;
+	}
+
+	dmamem_heap_term(&heap);
+
+	printf("PASSED: dmamem_heap_alloc_array() aligns to the alignment of the heap\n");
+	return 0;
+}
+
+/**
+ * The functions that take an alignment return -EINVAL for no heap.
+ */
+static int
+test_no_heap_is_invalid(void)
+{
+	size_t off;
+
+	if (-EINVAL != dmamem_heap_alloc_array_aligned(NULL, 1, 4096, 4096, &off)) {
+		printf("FAILED: dmamem_heap_alloc_array_aligned() accepted no heap\n");
+		return 1;
+	}
+	if (-EINVAL != dmamem_heap_alloc_aligned(NULL, 4096, 4096, &off)) {
+		printf("FAILED: dmamem_heap_alloc_aligned() accepted no heap\n");
+		return 1;
+	}
+	dmamem_heap_free(NULL, 0);
+
+	printf("PASSED: no heap is an invalid argument\n");
+	return 0;
+}
+
+/**
+ * dmamem_heap_alloc() takes the range as elements of the heap's alignment,
+ * and under LUT translation no element may be larger than a granule.
+ */
+static int
+test_alloc_respects_the_granule(void)
+{
+	struct dmamem_heap heap;
+	struct dmamem dmem;
+	size_t off;
+
+	heap_lut_init(&dmem, &heap);
+	dmamem_heap_term(&heap);
+	assert(!dmamem_heap_init(&heap, &dmem, 2 * HUGEPGSZ));
+
+	if (-EINVAL != dmamem_heap_alloc(&heap, 1, &off)) {
+		printf("FAILED: an alignment of two granules was accepted\n");
+		return 1;
+	}
+
+	dmamem_heap_term(&heap);
+
+	printf("PASSED: dmamem_heap_alloc() passes the granule on\n");
+	return 0;
+}
+
 int
 main(void)
 {
@@ -225,6 +338,18 @@ main(void)
 		return 1;
 	}
 	if (test_arithmetic_is_unconstrained()) {
+		return 1;
+	}
+	if (test_alloc_uses_the_heap_alignment()) {
+		return 1;
+	}
+	if (test_alloc_array_uses_the_heap_alignment()) {
+		return 1;
+	}
+	if (test_no_heap_is_invalid()) {
+		return 1;
+	}
+	if (test_alloc_respects_the_granule()) {
 		return 1;
 	}
 
