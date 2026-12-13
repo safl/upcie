@@ -82,6 +82,11 @@ Doxygen and Breathe. For a narrative overview of what each header is for, see
 ```{doxygenfile} upcie/hostmem_hugepage.h
 ```
 
+### hostmem_hugepage_vaheap.h
+
+```{doxygenfile} upcie/hostmem_hugepage_vaheap.h
+```
+
 ### hostmem_heap.h
 
 ```{doxygenfile} upcie/hostmem_heap.h
