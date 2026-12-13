@@ -462,7 +462,7 @@ heap_used(struct dmamem_heap *heap)
 {
 	size_t used = 0;
 
-	for (struct dmamem_heap_block *b = heap->freelist; b; b = b->next) {
+	for (struct upcie_heap_block *b = heap->uheap.freelist; b; b = b->next) {
 		used += b->free ? 0 : b->size;
 	}
 

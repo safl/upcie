@@ -210,7 +210,79 @@ test_arithmetic_is_unconstrained(void)
 }
 
 /**
- * The allocators return -EINVAL for no heap. dmamem_heap_at_iova()
+ * dmamem_heap_alloc() aligns to the alignment passed to dmamem_heap_init().
+ */
+static int
+test_alloc_uses_the_heap_alignment(void)
+{
+	struct dmamem_heap heap;
+	struct dmamem dmem;
+	size_t pad, first, second;
+
+	memset(&dmem, 0, sizeof(dmem));
+	dmem.size = 512UL * 1024 * 1024;
+	dmem.translator = DMAMEM_XLATE_ARITHMETIC;
+
+	assert(!dmamem_heap_init(&heap, &dmem, 2 * 4096));
+	if ((dmamem_heap_alignment(&heap) != 2 * 4096) || dmamem_heap_alignment(NULL)) {
+		printf("FAILED: dmamem_heap_alignment() returned %zu\n",
+		       dmamem_heap_alignment(&heap));
+		return 1;
+	}
+
+	// The block ends at half the alignment, so a smaller alignment places the next one there
+	assert(!dmamem_heap_alloc_array_aligned(&heap, 1, 4096, 4096, &pad));
+	assert(!dmamem_heap_alloc(&heap, 1, &first));
+	assert(!dmamem_heap_alloc(&heap, 1, &second));
+	if (pad != 0 || first != 2 * 4096 || second != 4 * 4096) {
+		printf("FAILED: offsets 0x%zx and 0x%zx are not one and two alignments\n", first,
+		       second);
+		return 1;
+	}
+
+	dmamem_heap_term(&heap);
+	if (heap.dmem || dmamem_heap_alignment(&heap)) {
+		printf("FAILED: dmamem_heap_term() left the dmamem or alignment in the heap\n");
+		return 1;
+	}
+
+	printf("PASSED: dmamem_heap_alloc() aligns to the alignment of the heap\n");
+	return 0;
+}
+
+/**
+ * dmamem_heap_alloc_array() aligns to the alignment passed to
+ * dmamem_heap_init().
+ */
+static int
+test_alloc_array_uses_the_heap_alignment(void)
+{
+	struct dmamem_heap heap;
+	struct dmamem dmem;
+	size_t pad, arr;
+
+	memset(&dmem, 0, sizeof(dmem));
+	dmem.size = 512UL * 1024 * 1024;
+	dmem.translator = DMAMEM_XLATE_ARITHMETIC;
+
+	assert(!dmamem_heap_init(&heap, &dmem, 4096));
+
+	assert(!dmamem_heap_alloc_array_aligned(&heap, 1, 100, 1, &pad));
+	assert(!dmamem_heap_alloc_array(&heap, 3, 100, &arr));
+	if (pad != 0 || arr != 4096) {
+		printf("FAILED: the array at 0x%zx is not at the alignment\n", arr);
+		return 1;
+	}
+
+	dmamem_heap_term(&heap);
+
+	printf("PASSED: dmamem_heap_alloc_array() aligns to the alignment of the heap\n");
+	return 0;
+}
+
+/**
+ * dmamem_heap_init() and the allocators return -EINVAL for no heap, and
+ * dmamem_heap_init() for no dmamem or an alignment of 0. dmamem_heap_at_iova()
  * returns 0 for no heap and for a heap after dmamem_heap_term().
  */
 static int
@@ -219,6 +291,21 @@ test_no_heap_is_invalid(void)
 	struct dmamem_heap heap;
 	struct dmamem dmem = {.size = HUGEPGSZ};
 	size_t off;
+
+	if (-EINVAL != dmamem_heap_init(NULL, &dmem, 4096)) {
+		printf("FAILED: dmamem_heap_init() did not return -EINVAL for no heap\n");
+		return 1;
+	}
+	if (-EINVAL != dmamem_heap_init(&heap, NULL, 4096)) {
+		printf("FAILED: dmamem_heap_init() did not return -EINVAL for no dmamem\n");
+		return 1;
+	}
+	if (-EINVAL != dmamem_heap_init(&heap, &dmem, 0)) {
+		printf("FAILED: dmamem_heap_init() did not return -EINVAL "
+		       "for an alignment of 0\n");
+		return 1;
+	}
+	dmamem_heap_term(NULL);
 
 	if (-EINVAL != dmamem_heap_alloc_array_aligned(NULL, 1, 4096, 4096, &off)) {
 		printf("FAILED: dmamem_heap_alloc_array_aligned(NULL) did not return -EINVAL\n");
@@ -236,6 +323,7 @@ test_no_heap_is_invalid(void)
 		printf("FAILED: dmamem_heap_alloc(NULL) did not return -EINVAL\n");
 		return 1;
 	}
+	dmamem_heap_free(NULL, 0);
 	if (dmamem_heap_at_iova(NULL, 0)) {
 		printf("FAILED: dmamem_heap_at_iova(NULL, 0) did not return 0\n");
 		return 1;
@@ -257,6 +345,33 @@ test_no_heap_is_invalid(void)
 	}
 
 	printf("PASSED: the heap functions return -EINVAL, or 0 for an IOVA, without a heap\n");
+	return 0;
+}
+
+/**
+ * dmamem_heap_alloc() allocates the range as elements of the heap's alignment,
+ * and under LUT translation no element may be larger than a granule.
+ */
+static int
+test_alloc_fails_above_the_granule(void)
+{
+	struct dmamem_heap heap;
+	struct dmamem dmem;
+	size_t off;
+
+	heap_lut_init(&dmem, &heap);
+	dmamem_heap_term(&heap);
+	assert(!dmamem_heap_init(&heap, &dmem, 2 * HUGEPGSZ));
+
+	if (-EINVAL != dmamem_heap_alloc(&heap, 1, &off)) {
+		printf("FAILED: dmamem_heap_alloc() did not return -EINVAL for an alignment "
+		       "of two granules\n");
+		return 1;
+	}
+
+	dmamem_heap_term(&heap);
+
+	printf("PASSED: dmamem_heap_alloc() fails for an alignment of two granules\n");
 	return 0;
 }
 
@@ -342,6 +457,12 @@ main(void)
 	if (test_arithmetic_is_unconstrained()) {
 		return 1;
 	}
+	if (test_alloc_uses_the_heap_alignment()) {
+		return 1;
+	}
+	if (test_alloc_array_uses_the_heap_alignment()) {
+		return 1;
+	}
 	if (test_no_heap_is_invalid()) {
 		return 1;
 	}
@@ -349,6 +470,9 @@ main(void)
 		return 1;
 	}
 	if (test_aligned_offset_past_the_end()) {
+		return 1;
+	}
+	if (test_alloc_fails_above_the_granule()) {
 		return 1;
 	}
 
