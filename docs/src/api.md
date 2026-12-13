@@ -33,6 +33,11 @@ Doxygen and Breathe. For a narrative overview of what each header is for, see
 ```{doxygenfile} upcie/upcie_versions.h
 ```
 
+### upcie_heap.h
+
+```{doxygenfile} upcie/upcie_heap.h
+```
+
 ### debug.h
 
 ```{doxygenfile} upcie/debug.h
