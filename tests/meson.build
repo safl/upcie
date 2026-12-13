@@ -31,6 +31,7 @@ test_sources = files(
   'test_hostmem_hugepage_free.c',
   'test_hostmem_hugepage_hugetlbfs.c',
   'test_hostmem_pagemap.c',
+  'test_hostmem_hugepage_vaheap.c',
   'test_vfio_open.c',
 )
 
@@ -50,6 +51,7 @@ hwfree_tests = [
   'test_hostmem_hugepage_free',
   'test_hostmem_hugepage_hugetlbfs',
   'test_hostmem_pagemap',
+  'test_hostmem_hugepage_vaheap',
   'test_pci_scan_enomem',
   'test_pci_scan_skip',
   'test_vfio_open',
@@ -91,7 +93,7 @@ test(
 )
 
 # Consumers that include the headers one by one, with the include list of a v0.13.1 consumer
-foreach name : ['test_include_dmamem_heap']
+foreach name : ['test_include_dmamem_heap', 'test_include_hostmem_hugepage_vaheap']
   test(
     name,
     executable(

@@ -85,6 +85,7 @@ extern "C" {
 #include <upcie/hostmem.h>
 #include <upcie/hostmem_config.h>
 #include <upcie/hostmem_hugepage.h>
+#include <upcie/hostmem_hugepage_vaheap.h>
 #include <upcie/hostmem_heap.h>
 #include <upcie/hostmem_dma.h>
 #include <upcie/vfio_cdev.h>
