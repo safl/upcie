@@ -60,6 +60,7 @@ if not get_option('skip-install')
       'include/upcie/hostmem.h',
       'include/upcie/hostmem_heap.h',
       'include/upcie/hostmem_hugepage.h',
+      'include/upcie/hostmem_hugepage_vaheap.h',
       'include/upcie/iommufd.h',
       'include/upcie/vfio_cdev.h',
       'include/upcie/mmio.h',

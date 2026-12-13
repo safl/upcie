@@ -25,7 +25,8 @@ The descriptions below follow the bottom-up layering.
 `upcie_heap.h`
 : An allocator of offsets within a range of bytes, with an offset-ordered
   freelist kept apart from the range. `dmamem_heap.h` allocates the memory of a
-  dmamem with it.
+  dmamem with it, and `hostmem_hugepage_vaheap.h` hugepages that no device
+  accesses.
 
 `mmio.h`
 : Volatile 32-bit and 64-bit load and store helpers for MMIO access, suited to
@@ -53,6 +54,12 @@ The descriptions below follow the bottom-up layering.
 `hostmem_hugepage.h`
 : Physically contiguous memory via Linux hugepages, with allocation and physical
   address resolution. Ideal for direct hardware access or P2P DMA.
+
+`hostmem_hugepage_vaheap.h`
+: A heap of hugepages for memory that no device accesses, such as the buffers
+  of io_uring: allocation returns a virtual address, and the heap has no
+  physical or device addresses, so it works without `CAP_SYS_ADMIN`. Hugepages
+  that a device reads or writes are a dmamem, allocated with `dmamem_heap.h`.
 
 `hostmem_heap.h`
 : A simple heap allocator over a hugepage-backed region, with virtual-to-physical
