@@ -74,6 +74,7 @@ extern "C" {
 #include <upcie/upcie_versions.h>
 #include <upcie/barriers.h>
 #include <upcie/bitfield.h>
+#include <upcie/upcie_heap.h>
 #include <upcie/dmabuf.h>
 /* EXPERIMENTAL: needs the out-of-tree dmabuf-import DKMS module, and compiles
  * to -ENOTSUP stubs without it. Must follow <upcie/dmabuf.h>. */

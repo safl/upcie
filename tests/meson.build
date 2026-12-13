@@ -19,6 +19,7 @@ test_sources = files(
   'test_dmamem_nvme_vram.c',
   'test_dmamem_hostmem_registry.c',
   'test_dmamem_heap.c',
+  'test_upcie_heap.c',
   'test_dmamem_registry.c',
   'test_nvme_qid.c',
   'test_dmamem_shared_hostmem.c',
@@ -40,6 +41,7 @@ incdir = include_directories('../include')
 # pointed at hardware, driven by the tasks under cijoe/.
 hwfree_tests = [
   'test_dmamem_heap',
+  'test_upcie_heap',
   'test_dmamem_registry',
   'test_nvme_qid',
   'test_nvme_cplane_msg',
@@ -87,6 +89,18 @@ test(
     override_options: ['c_std=gnu11'],
   ),
 )
+
+# Consumers that include the headers one by one, with the include list of a v0.13.1 consumer
+foreach name : ['test_include_dmamem_heap']
+  test(
+    name,
+    executable(
+      name,
+      name + '.c',
+      include_directories: incdir,
+    ),
+  )
+endforeach
 
 # Every header has an entry in the API reference
 test(
