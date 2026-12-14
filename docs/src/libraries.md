@@ -89,7 +89,9 @@ The descriptions below follow the bottom-up layering.
   A device without an IOMMU consumes physical addresses, so a hugepage region
   mapped through iommufd for it is switched to them with
   `dmamem_resolve_noiommu()` once the device is attached: the mapping then only
-  pins the pages.
+  pins the pages. `dmamem_from_cuda_noiommu()` does the same for CUDA
+  allocations, without dmabuf-import, on a kernel whose iommufd accepts GPU
+  dma-bufs; the heap for it comes from `cudamem_heap_alloc()`.
 
 `dmamem_registry.h`
 : Resolves arbitrarily many registered regions through a granule-indexed
