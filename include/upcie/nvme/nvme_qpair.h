@@ -226,8 +226,9 @@ nvme_qpair_submit_sync(struct nvme_qpair *qp, struct nvme_command *cmd, int time
 
 	req = nvme_request_alloc(qp->rpool);
 	if (!req) {
-		UPCIE_DEBUG("FAILED: nvme_request_alloc(); errno(%d)", errno);
-		return -errno;
+		err = errno;
+		UPCIE_DEBUG("FAILED: nvme_request_alloc(); errno(%d)", err);
+		return -err;
 	}
 	cmd->cid = req->cid;
 

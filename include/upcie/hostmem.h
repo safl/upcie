@@ -44,19 +44,21 @@ hostmem_pagemap_virt_to_phys(void *virt, uint64_t *phys)
 	uint64_t entry = 0;
 	uint64_t virt_pfn = (uint64_t)virt / pgsz;
 	uint64_t phys_pfn;
-	int fd;
+	int fd, err;
 
 	fd = open("/proc/self/pagemap", O_RDONLY);
 	if (fd < 0) {
-		UPCIE_DEBUG("FAILED: open(pagemap); errno(%d), fd(%d)", errno, fd);
-		return -errno;
+		err = errno;
+		UPCIE_DEBUG("FAILED: open(pagemap); errno(%d), fd(%d)", err, fd);
+		return -err;
 	}
 
 	if (pread(fd, &entry, pagemap_entry_bytes, virt_pfn * pagemap_entry_bytes) !=
 	    pagemap_entry_bytes) {
-		UPCIE_DEBUG("FAILED: pread(pagemap); errno(%d)", errno);
+		err = errno;
+		UPCIE_DEBUG("FAILED: pread(pagemap); errno(%d)", err);
 		close(fd);
-		return -errno;
+		return -err;
 	}
 
 	if (!(entry & (1ULL << 63))) {
