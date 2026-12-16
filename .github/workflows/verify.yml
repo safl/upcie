@@ -103,6 +103,9 @@ jobs:
         meson setup builddir-debug --buildtype=debug -Dwerror=true
         meson compile -C builddir-debug
 
+    - name: Run the tests that need no hardware in the debug build
+      run: meson test -C builddir-debug --print-errorlogs
+
     - name: Configure and build
       run: |
         meson setup builddir -Dwerror=true
