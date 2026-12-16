@@ -90,6 +90,18 @@ test(
   ),
 )
 
+# test_pci_addr calls pci_addr_to_text() and is compiled at -O0 for every
+# buildtype, as a consumer's debug build is.
+test(
+  'test_pci_addr',
+  executable(
+    'test_pci_addr',
+    'test_pci_addr.c',
+    include_directories: incdir,
+    c_args: ['-O0', '-Werror=format-truncation'],
+  ),
+)
+
 # Every header in include/upcie/ and include/upcie/experimental/ has an entry
 # in the API reference
 test(
