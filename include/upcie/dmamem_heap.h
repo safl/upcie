@@ -173,7 +173,7 @@ dmamem_heap_alloc_array_aligned(struct dmamem_heap *heap, size_t elem_count, siz
 				size_t alignment, size_t *offset_out)
 {
 	const size_t granule = dmamem_heap_granule(heap);
-	struct dmamem_heap_block *b, *tail;
+	struct dmamem_heap_block *b, *fg = NULL, *tail = NULL;
 	size_t size;
 
 	if (!heap || !elem_count || !elem_size || !alignment || !offset_out) {
@@ -231,12 +231,23 @@ dmamem_heap_alloc_array_aligned(struct dmamem_heap *heap, size_t elem_count, siz
 
 		remaining = b->size - front_gap - size;
 
-		/* Carve off the front gap if any. */
+		/* Allocate both before splitting, so a failure leaves the freelist unchanged. */
 		if (front_gap) {
-			struct dmamem_heap_block *fg = calloc(1, sizeof(*fg));
+			fg = calloc(1, sizeof(*fg));
 			if (!fg) {
 				return -ENOMEM;
 			}
+		}
+		if (remaining) {
+			tail = calloc(1, sizeof(*tail));
+			if (!tail) {
+				free(fg);
+				return -ENOMEM;
+			}
+		}
+
+		/* Carve off the front gap if any. */
+		if (front_gap) {
 			fg->offset = b->offset;
 			fg->size = front_gap;
 			fg->free = 1;
@@ -257,10 +268,6 @@ dmamem_heap_alloc_array_aligned(struct dmamem_heap *heap, size_t elem_count, siz
 
 		/* Carve off the tail if any. */
 		if (remaining) {
-			tail = calloc(1, sizeof(*tail));
-			if (!tail) {
-				return -ENOMEM;
-			}
 			tail->offset = b->offset + size;
 			tail->size = remaining;
 			tail->free = 1;
