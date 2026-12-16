@@ -307,6 +307,7 @@ cudamem_heap_block_alloc_array_aligned(struct cudamem_heap *heap, size_t elem_co
 				struct cudamem_heap_block *newblock = malloc(sizeof(struct cudamem_heap_block));
 				if (!newblock) {
 					UPCIE_DEBUG("FAILED: malloc(newblock), errno: %d", errno);
+					errno = ENOMEM;
 					return NULL;
 				}
 
@@ -327,6 +328,7 @@ cudamem_heap_block_alloc_array_aligned(struct cudamem_heap *heap, size_t elem_co
 				struct cudamem_heap_block *newblock = malloc(sizeof(struct cudamem_heap_block));
 				if (!newblock) {
 					UPCIE_DEBUG("FAILED: malloc(newblock), errno: %d", errno);
+					errno = ENOMEM;
 					return NULL;
 				}
 

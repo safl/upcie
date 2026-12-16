@@ -59,11 +59,13 @@ hostmem_config_get_hugepgsz(int *hugepgsz)
 {
 	char line[256];
 	FILE *fp;
+	int err;
 
 	fp = fopen("/proc/meminfo", "r");
 	if (!fp) {
-		UPCIE_DEBUG("FAILED: fopen(meminfo); errno(%d)", errno);
-		return -errno;
+		err = errno;
+		UPCIE_DEBUG("FAILED: fopen(meminfo); errno(%d)", err);
+		return -err;
 	}
 
 	while (fgets(line, sizeof(line), fp)) {

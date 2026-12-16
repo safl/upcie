@@ -172,8 +172,9 @@ hostmem_hugepage_alloc(size_t size, struct hostmem_hugepage *hugepage,
 		hugepage->fd =
 			hostmem_internal_memfd_create("hostmem", hugepage->config->memfd_flags);
 		if (hugepage->fd < 0) {
-			UPCIE_DEBUG("FAILED: memfd_create(); errno(%d)", errno);
-			return -errno;
+			err = errno;
+			UPCIE_DEBUG("FAILED: memfd_create(); errno(%d)", err);
+			return -err;
 		}
 
 		snprintf(hugepage->path, sizeof(hugepage->path), "/proc/%d/fd/%d", getpid(),
@@ -321,14 +322,16 @@ hostmem_hugepage_import(const char *path, struct hostmem_hugepage *hugepage,
 
 	hugepage->fd = open(hugepage->path, O_RDWR | O_CLOEXEC);
 	if (hugepage->fd < 0) {
-		UPCIE_DEBUG("FAILED: open(hugepage->path); errno(%d)", errno);
-		return -errno;
+		err = errno;
+		UPCIE_DEBUG("FAILED: open(hugepage->path); errno(%d)", err);
+		return -err;
 	}
 
 	if (fstat(hugepage->fd, &st) != 0) {
-		UPCIE_DEBUG("FAILED: fstat(hugepage_import_path); errno(%d)", errno);
+		err = errno;
+		UPCIE_DEBUG("FAILED: fstat(hugepage_import_path); errno(%d)", err);
 		close(hugepage->fd);
-		return -errno;
+		return -err;
 	}
 	hugepage->size = st.st_size;
 
@@ -342,10 +345,11 @@ hostmem_hugepage_import(const char *path, struct hostmem_hugepage *hugepage,
 	hugepage->virt =
 		mmap(NULL, hugepage->size, PROT_READ | PROT_WRITE, MAP_SHARED, hugepage->fd, 0);
 	if (hugepage->virt == MAP_FAILED) {
-		UPCIE_DEBUG("FAILED: mmap(import); errno(%d)", errno);
+		err = errno;
+		UPCIE_DEBUG("FAILED: mmap(import); errno(%d)", err);
 		hugepage->virt = NULL;
 		close(hugepage->fd);
-		return -errno;
+		return -err;
 	}
 
 	// This is done to ensure that pages are 'paged-in', that is, the process
