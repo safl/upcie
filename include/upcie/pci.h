@@ -197,8 +197,9 @@ pci_func_open(const char *bdf, struct pci_func *func)
 
 	ret = read(fd, buf, sizeof(buf) - 1);
 	if (ret < 0) {
+		err = errno;
 		close(fd);
-		return -errno;
+		return -err;
 	}
 	buf[ret] = 0;
 
@@ -214,8 +215,9 @@ pci_func_open(const char *bdf, struct pci_func *func)
 
 	ret = read(fd, buf, sizeof(buf) - 1);
 	if (ret < 0) {
+		err = errno;
 		close(fd);
-		return -errno;
+		return -err;
 	}
 	buf[ret] = 0;
 
@@ -231,8 +233,9 @@ pci_func_open(const char *bdf, struct pci_func *func)
 
 	ret = read(fd, buf, sizeof(buf) - 1);
 	if (ret < 0) {
+		err = errno;
 		close(fd);
-		return -errno;
+		return -err;
 	}
 	buf[ret] = 0;
 
@@ -361,10 +364,11 @@ pci_bar_map(const char *bdf, uint8_t id, struct pci_func_bar *bar)
 	bar->id = id;
 	bar->region = mmap(NULL, bar->size, PROT_READ | PROT_WRITE, MAP_SHARED, bar->fd, 0x0);
 	if (MAP_FAILED == bar->region) {
+		err = errno;
 		close(bar->fd);
 		bar->fd = -1;
 		bar->region = NULL;
-		return -errno;
+		return -err;
 	}
 
 	return 0;

@@ -316,6 +316,7 @@ hipmem_heap_block_alloc_array_aligned(struct hipmem_heap *heap, size_t elem_coun
 				struct hipmem_heap_block *newblock = malloc(sizeof(struct hipmem_heap_block));
 				if (!newblock) {
 					UPCIE_DEBUG("FAILED: malloc(newblock), errno: %d", errno);
+					errno = ENOMEM;
 					return NULL;
 				}
 
@@ -336,6 +337,7 @@ hipmem_heap_block_alloc_array_aligned(struct hipmem_heap *heap, size_t elem_coun
 				struct hipmem_heap_block *newblock = malloc(sizeof(struct hipmem_heap_block));
 				if (!newblock) {
 					UPCIE_DEBUG("FAILED: malloc(newblock), errno: %d", errno);
+					errno = ENOMEM;
 					return NULL;
 				}
 
