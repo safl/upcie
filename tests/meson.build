@@ -32,6 +32,7 @@ test_sources = files(
   'test_hostmem_pagemap.c',
   'test_vfio_open.c',
   'test_debug_errno.c',
+  'test_dmamem_heap_enomem.c',
 )
 
 incdir = include_directories('../include')
@@ -53,6 +54,7 @@ hwfree_tests = [
   'test_pci_scan_skip',
   'test_vfio_open',
   'test_debug_errno',
+  'test_dmamem_heap_enomem',
 ]
 
 foreach src : test_sources
