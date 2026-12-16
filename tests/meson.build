@@ -88,6 +88,17 @@ test(
   ),
 )
 
+# A consumer that calls pci_addr_to_text() in a debug build, whatever the buildtype
+test(
+  'test_pci_addr',
+  executable(
+    'test_pci_addr',
+    'test_pci_addr.c',
+    include_directories: incdir,
+    c_args: ['-O0', '-Werror=format-truncation'],
+  ),
+)
+
 # Every header has an entry in the API reference
 test(
   'test_docs_api',

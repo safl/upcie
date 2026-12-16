@@ -150,13 +150,24 @@ pci_addr_from_text(const char *text, struct pci_addr *addr)
 
 /**
  * Populates the given char-array with a textual representation of the given 'addr'
+ *
+ * @param addr The address to write as text
+ * @param text At least PCI_BDF_LEN + 1 bytes, for the address and its terminating NUL
+ *
+ * @return On success, 0 is returned. On error, -EINVAL is returned when snprintf() fails or
+ * truncates the text.
  */
 static inline int
 pci_addr_to_text(struct pci_addr *addr, char *text)
 {
-	snprintf(text, PCI_BDF_LEN + 1, "%04" PRIx16 ":%02" PRIx8 ":%02" PRIx8 ".%01" PRIx8,
-		 pci_addr_get_domain(addr->value), pci_addr_get_bus(addr->value),
-		 pci_addr_get_device(addr->value), pci_addr_get_function(addr->value));
+	int len;
+
+	len = snprintf(text, PCI_BDF_LEN + 1, "%04" PRIx16 ":%02" PRIx8 ":%02" PRIx8 ".%01" PRIx8,
+		       pci_addr_get_domain(addr->value), pci_addr_get_bus(addr->value),
+		       pci_addr_get_device(addr->value), pci_addr_get_function(addr->value));
+	if ((len < 0) || (len > PCI_BDF_LEN)) {
+		return -EINVAL;
+	}
 
 	return 0;
 }
