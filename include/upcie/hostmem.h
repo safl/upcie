@@ -32,7 +32,8 @@ hostmem_internal_memfd_create(const char *name, unsigned int flags)
  *
  * @returns On success, 0 is returned. On error, negative errno is return to
  * indicate the error: -EPERM when pagemap reports the page with a page frame
- * number of 0, as the kernel does to a process without CAP_SYS_ADMIN.
+ * number of 0, as the kernel does to a process without CAP_SYS_ADMIN, and -EIO
+ * when pagemap has no entry for the address, as for one above the task size.
  *
  */
 static inline int
@@ -44,6 +45,7 @@ hostmem_pagemap_virt_to_phys(void *virt, uint64_t *phys)
 	uint64_t entry = 0;
 	uint64_t virt_pfn = (uint64_t)virt / pgsz;
 	uint64_t phys_pfn;
+	ssize_t nbytes;
 	int fd, err;
 
 	fd = open("/proc/self/pagemap", O_RDONLY);
@@ -53,9 +55,9 @@ hostmem_pagemap_virt_to_phys(void *virt, uint64_t *phys)
 		return -err;
 	}
 
-	if (pread(fd, &entry, pagemap_entry_bytes, virt_pfn * pagemap_entry_bytes) !=
-	    pagemap_entry_bytes) {
-		err = errno;
+	nbytes = pread(fd, &entry, pagemap_entry_bytes, virt_pfn * pagemap_entry_bytes);
+	if (nbytes != pagemap_entry_bytes) {
+		err = (nbytes < 0) ? errno : EIO;
 		UPCIE_DEBUG("FAILED: pread(pagemap); errno(%d)", err);
 		close(fd);
 		return -err;

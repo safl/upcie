@@ -11,7 +11,8 @@
  * allocated or imported must have no phys_lut, and a heap must still be made,
  * without physical addresses. With CAP_SYS_ADMIN, the physical address is the
  * one pagemap reports. The test checks whichever of the two the process gets,
- * and a directory stands in for a hugetlbfs mount.
+ * and a directory stands in for a hugetlbfs mount. An address above the task
+ * size has no pagemap entry, and hostmem_pagemap_virt_to_phys() returns -EIO.
  */
 #include <upcie/upcie.h>
 #include <signal.h>
@@ -110,6 +111,16 @@ main(void)
 		printf("FAILED: page frame number 0x%" PRIx64 " gave err(%d) phys(0x%" PRIx64
 		       ")\n",
 		       (uint64_t)pfn, err, phys);
+		return EXIT_FAILURE;
+	}
+
+	// Above the task size, pread() of pagemap returns 0 bytes and leaves errno as it was
+	phys = 0;
+	errno = 0;
+	err = hostmem_pagemap_virt_to_phys((void *)0xffff800000000000ULL, &phys);
+	if ((err != -EIO) || phys) {
+		printf("FAILED: an address above the task size gave err(%d) phys(0x%" PRIx64 ")\n",
+		       err, phys);
 		return EXIT_FAILURE;
 	}
 
