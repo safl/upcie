@@ -209,6 +209,57 @@ test_arithmetic_is_unconstrained(void)
 	return 0;
 }
 
+/**
+ * The allocators return -EINVAL for no heap. dmamem_heap_at_iova()
+ * returns 0 for no heap and for a heap after dmamem_heap_term().
+ */
+static int
+test_no_heap_is_invalid(void)
+{
+	struct dmamem_heap heap;
+	struct dmamem dmem = {.size = HUGEPGSZ};
+	size_t off;
+
+	if (-EINVAL != dmamem_heap_alloc_array_aligned(NULL, 1, 4096, 4096, &off)) {
+		printf("FAILED: dmamem_heap_alloc_array_aligned(NULL) did not return -EINVAL\n");
+		return 1;
+	}
+	if (-EINVAL != dmamem_heap_alloc_array(NULL, 1, 4096, &off)) {
+		printf("FAILED: dmamem_heap_alloc_array(NULL) did not return -EINVAL\n");
+		return 1;
+	}
+	if (-EINVAL != dmamem_heap_alloc_aligned(NULL, 4096, 4096, &off)) {
+		printf("FAILED: dmamem_heap_alloc_aligned(NULL) did not return -EINVAL\n");
+		return 1;
+	}
+	if (-EINVAL != dmamem_heap_alloc(NULL, 4096, &off)) {
+		printf("FAILED: dmamem_heap_alloc(NULL) did not return -EINVAL\n");
+		return 1;
+	}
+	if (dmamem_heap_at_iova(NULL, 0)) {
+		printf("FAILED: dmamem_heap_at_iova(NULL, 0) did not return 0\n");
+		return 1;
+	}
+
+	dmem.base_iova = 0x100000;
+	dmem.translator = DMAMEM_XLATE_ARITHMETIC;
+	assert(!dmamem_heap_init(&heap, &dmem, 4096));
+	if (dmamem_heap_at_iova(&heap, 0x1000) != 0x101000) {
+		printf("FAILED: dmamem_heap_at_iova() returned 0x%" PRIx64 ", expected 0x101000\n",
+		       dmamem_heap_at_iova(&heap, 0x1000));
+		return 1;
+	}
+	dmamem_heap_term(&heap);
+	if (dmamem_heap_at_iova(&heap, 0x1000)) {
+		printf("FAILED: dmamem_heap_at_iova() after dmamem_heap_term() returned "
+		       "nonzero\n");
+		return 1;
+	}
+
+	printf("PASSED: the heap functions return -EINVAL, or 0 for an IOVA, without a heap\n");
+	return 0;
+}
+
 int
 main(void)
 {
@@ -225,6 +276,9 @@ main(void)
 		return 1;
 	}
 	if (test_arithmetic_is_unconstrained()) {
+		return 1;
+	}
+	if (test_no_heap_is_invalid()) {
 		return 1;
 	}
 

@@ -282,11 +282,17 @@ dmamem_heap_alloc_array_aligned(struct dmamem_heap *heap, size_t elem_count, siz
 
 /**
  * Allocate an array using the heap's default alignment.
+ *
+ * @return As dmamem_heap_alloc_array_aligned(), and -EINVAL when heap is NULL.
  */
 static inline int
 dmamem_heap_alloc_array(struct dmamem_heap *heap, size_t elem_count, size_t elem_size,
 			size_t *offset_out)
 {
+	if (!heap) {
+		return -EINVAL;
+	}
+
 	return dmamem_heap_alloc_array_aligned(heap, elem_count, elem_size, heap->alignment,
 					       offset_out);
 }
@@ -325,11 +331,16 @@ dmamem_heap_alloc_aligned(struct dmamem_heap *heap, size_t size, size_t alignmen
  * Allocate a sub-range of the heap using the heap's default alignment.
  *
  * @return 0 on success; -ENOMEM if the heap is full or fragmented past
- * the requested size; negative errno on input error.
+ * the requested size; negative errno on input error, among them -EINVAL when
+ * heap is NULL.
  */
 static inline int
 dmamem_heap_alloc(struct dmamem_heap *heap, size_t size, size_t *offset_out)
 {
+	if (!heap) {
+		return -EINVAL;
+	}
+
 	return dmamem_heap_alloc_aligned(heap, size, heap->alignment, offset_out);
 }
 
@@ -393,9 +404,16 @@ dmamem_heap_at_va(struct dmamem_heap *heap, size_t offset)
  *
  * Delegates to dmamem_offset_to_iova so the LUT translator resolves
  * correctly. In the arithmetic case this remains base_iova + offset.
+ *
+ * @return The IOVA, or 0 when heap or heap->dmem is NULL, as after
+ * dmamem_heap_term().
  */
 static inline uint64_t
 dmamem_heap_at_iova(struct dmamem_heap *heap, size_t offset)
 {
+	if (!heap || !heap->dmem) {
+		return 0;
+	}
+
 	return dmamem_offset_to_iova(heap->dmem, offset);
 }
