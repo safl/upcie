@@ -36,7 +36,7 @@ int
 main(int argc, char *argv[])
 {
 	struct gpu_accounting base;
-	struct dmabuf_import_attach attach;
+	struct dmabuf_import_attach_bdf attach;
 	const char *bdf = argc > 1 ? argv[1] : NULL;
 	size_t nbytes = (argc > 2 ? (size_t)atoll(argv[2]) : 4096) << 20;
 	const char *importer = argc > 3 ? argv[3] : NULL;
@@ -89,27 +89,15 @@ main(int argc, char *argv[])
 	/* Importing for the device that will actually read the memory is what
 	 * lets the exporter answer about peer-to-peer; without one it is asked
 	 * on behalf of a misc device with no bus path. */
-	if (importer) {
-		struct dmabuf_import_attach_bdf att;
-
-		memset(&att, 0, sizeof(att));
-		att.fd = dmabuf_fd;
-		snprintf(att.bdf, sizeof(att.bdf), "%s", importer);
-		if (ioctl(import_fd, DMABUF_IMPORT_ATTACH_BDF, &att)) {
-			printf("FAILED: DMABUF_IMPORT_ATTACH_BDF(%s), errno %d (%s)\n", importer,
-			       errno, strerror(errno));
-			err = 1;
-			goto exit;
-		}
-	} else {
-		memset(&attach, 0, sizeof(attach));
-		attach.fd = dmabuf_fd;
-		if (ioctl(import_fd, DMABUF_IMPORT_ATTACH, &attach)) {
-			printf("FAILED: DMABUF_IMPORT_ATTACH, errno %d (%s)\n", errno,
-			       strerror(errno));
-			err = 1;
-			goto exit;
-		}
+	memset(&attach, 0, sizeof(attach));
+	attach.fd = dmabuf_fd;
+	if (importer)
+		snprintf(attach.bdf, sizeof(attach.bdf), "%s", importer);
+	if (ioctl(import_fd, DMABUF_IMPORT_ATTACH_BDF, &attach)) {
+		printf("FAILED: DMABUF_IMPORT_ATTACH_BDF(%s), errno %d (%s)\n",
+		       importer ? importer : "misc", errno, strerror(errno));
+		err = 1;
+		goto exit;
 	}
 	gpu_accounting_pr("after import+pin", bdf, base);
 	printf("\n");

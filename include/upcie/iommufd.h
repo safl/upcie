@@ -84,7 +84,7 @@ struct iommufd {
 static inline int
 iommufd_open(struct iommufd *ctx)
 {
-	ctx->fd = open("/dev/iommu", O_RDWR);
+	ctx->fd = open("/dev/iommu", O_RDWR | O_CLOEXEC);
 	if (ctx->fd == -1) {
 		return -errno;
 	}
@@ -399,7 +399,7 @@ iommufd_ioas_map_file(struct iommufd *ctx, int fd, uint64_t offset, uint64_t len
 	return 0;
 }
 #else
-// IOMMU_IOAS_MAP_FILE was added in Linux 6.14; on older UAPI headers this maps
+// IOMMU_IOAS_MAP_FILE was added in Linux 6.13; on older UAPI headers this maps
 // to a stub so callers can fall back to iommufd_ioas_map() with a user_va.
 static inline int
 iommufd_ioas_map_file(struct iommufd *ctx, int fd, uint64_t offset, uint64_t length,

@@ -83,14 +83,16 @@ nvme_vfio_pci_acquire_bar0(int device_fd, struct nvme_controller *ctrlr, void **
 	region.index = VFIO_PCI_BAR0_REGION_INDEX;
 	err = vfio_device_get_region_info(device_fd, &region);
 	if (err < 0) {
-		UPCIE_DEBUG("FAILED: vfio_device_get_region_info(); errno(%d)", errno);
-		return -errno;
+		err = errno;
+		UPCIE_DEBUG("FAILED: vfio_device_get_region_info(); errno(%d)", err);
+		return -err;
 	}
 
 	bar0 = vfio_map_region(device_fd, region.size, region.offset);
 	if (bar0 == MAP_FAILED) {
-		UPCIE_DEBUG("FAILED: vfio_map_region(); errno(%d)", errno);
-		return -errno;
+		err = errno;
+		UPCIE_DEBUG("FAILED: vfio_map_region(); errno(%d)", err);
+		return -err;
 	}
 
 	ctrlr->func.bars[0].region = bar0;

@@ -4,6 +4,13 @@ The reference below is generated directly from the header doc-comments with
 Doxygen and Breathe. For a narrative overview of what each header is for, see
 {doc}`libraries`.
 
+## Umbrella
+
+### upcie.h
+
+```{doxygenfile} upcie/upcie.h
+```
+
 ## Primitives
 
 ### bitfield.h
@@ -26,6 +33,16 @@ Doxygen and Breathe. For a narrative overview of what each header is for, see
 ```{doxygenfile} upcie/upcie_versions.h
 ```
 
+### upcie_heap.h
+
+```{doxygenfile} upcie/upcie_heap.h
+```
+
+### debug.h
+
+```{doxygenfile} upcie/debug.h
+```
+
 ## PCI and VFIO
 
 ### pci.h
@@ -38,11 +55,36 @@ Doxygen and Breathe. For a narrative overview of what each header is for, see
 ```{doxygenfile} upcie/vfioctl.h
 ```
 
+### vfio_cdev.h
+
+```{doxygenfile} upcie/vfio_cdev.h
+```
+
+### iommufd.h
+
+```{doxygenfile} upcie/iommufd.h
+```
+
 ## Host memory
+
+### hostmem.h
+
+```{doxygenfile} upcie/hostmem.h
+```
+
+### hostmem_config.h
+
+```{doxygenfile} upcie/hostmem_config.h
+```
 
 ### hostmem_hugepage.h
 
 ```{doxygenfile} upcie/hostmem_hugepage.h
+```
+
+### hostmem_hugepage_vaheap.h
+
+```{doxygenfile} upcie/hostmem_hugepage_vaheap.h
 ```
 
 ### hostmem_heap.h
@@ -67,7 +109,136 @@ Doxygen and Breathe. For a narrative overview of what each header is for, see
 ```{doxygenfile} upcie/dmabuf.h
 ```
 
+## DMA memory
+
+### dmamem.h
+
+```{doxygenfile} upcie/dmamem.h
+```
+
+### dmamem_registry.h
+
+```{doxygenfile} upcie/dmamem_registry.h
+```
+
+### dmamem_dmabuf_registry.h
+
+```{doxygenfile} upcie/dmamem_dmabuf_registry.h
+```
+
+### dmamem_heap.h
+
+```{doxygenfile} upcie/dmamem_heap.h
+```
+
+### dmamem_memfd.h
+
+```{doxygenfile} upcie/dmamem_memfd.h
+```
+
+### dmamem_udmabuf.h
+
+```{doxygenfile} upcie/dmamem_udmabuf.h
+```
+
+### dmamem_dmabuf.h
+
+```{doxygenfile} upcie/dmamem_dmabuf.h
+```
+
+### dmamem_vaddr.h
+
+```{doxygenfile} upcie/dmamem_vaddr.h
+```
+
+### dmamem_iommu_map_pa.h
+
+```{doxygenfile} upcie/dmamem_iommu_map_pa.h
+```
+
+### upcie_mem.h
+
+```{doxygenfile} upcie/upcie_mem.h
+```
+
+## GPU memory
+
+### upcie_cuda.h
+
+```{doxygenfile} upcie/upcie_cuda.h
+```
+
+### cudamem_config.h
+
+```{doxygenfile} upcie/cudamem_config.h
+```
+
+### cudamem_heap.h
+
+```{doxygenfile} upcie/cudamem_heap.h
+```
+
+### cudamem_dma.h
+
+```{doxygenfile} upcie/cudamem_dma.h
+```
+
+### cudamem_mapping.h
+
+```{doxygenfile} upcie/cudamem_mapping.h
+```
+
+### dmamem_cuda.h
+
+```{doxygenfile} upcie/dmamem_cuda.h
+```
+
+### upcie_hip.h
+
+```{doxygenfile} upcie/upcie_hip.h
+```
+
+### hipmem_config.h
+
+```{doxygenfile} upcie/hipmem_config.h
+```
+
+### hipmem_heap.h
+
+```{doxygenfile} upcie/hipmem_heap.h
+```
+
+### hipmem_dma.h
+
+```{doxygenfile} upcie/hipmem_dma.h
+```
+
+### dmamem_hip.h
+
+```{doxygenfile} upcie/dmamem_hip.h
+```
+
+## Devices
+
+### upcie_device.h
+
+```{doxygenfile} upcie/upcie_device.h
+```
+
+### upcie_aspace.h
+
+```{doxygenfile} upcie/upcie_aspace.h
+```
+
+### upcie_hotplug.h
+
+```{doxygenfile} upcie/upcie_hotplug.h
+```
+
 ## NVMe
+
+The NVMe headers are deprecated and will be removed from uPCIe in a later
+release; see {doc}`libraries`.
 
 ### nvme_controller.h
 

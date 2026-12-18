@@ -307,6 +307,7 @@ cudamem_heap_block_alloc_array_aligned(struct cudamem_heap *heap, size_t elem_co
 				struct cudamem_heap_block *newblock = malloc(sizeof(struct cudamem_heap_block));
 				if (!newblock) {
 					UPCIE_DEBUG("FAILED: malloc(newblock), errno: %d", errno);
+					errno = ENOMEM;
 					return NULL;
 				}
 
@@ -327,6 +328,7 @@ cudamem_heap_block_alloc_array_aligned(struct cudamem_heap *heap, size_t elem_co
 				struct cudamem_heap_block *newblock = malloc(sizeof(struct cudamem_heap_block));
 				if (!newblock) {
 					UPCIE_DEBUG("FAILED: malloc(newblock), errno: %d", errno);
+					errno = ENOMEM;
 					return NULL;
 				}
 
@@ -435,7 +437,7 @@ cudamem_heap_block_virt_to_phys(struct cudamem_heap *heap, void *virt, uint64_t 
 /**
  * Calculate the physical address of a block on the given heap
  *
- * Same as cudamem_buffer_virt_to_phys() but without any error-handling, thus return the phys
+ * Same as cudamem_heap_block_virt_to_phys() but without any error-handling, thus return the phys
  * address instead of error
  */
 static inline uint64_t

@@ -28,6 +28,8 @@
  * No device is needed, and no thread plays the controller: the registers do not change during a
  * case.
  */
+// The checks are assert()s, so a build with NDEBUG must not compile them out
+#undef NDEBUG
 #define _UPCIE_WITH_NVME
 #include <upcie/upcie.h>
 #include <stdarg.h>
@@ -460,7 +462,7 @@ heap_used(struct dmamem_heap *heap)
 {
 	size_t used = 0;
 
-	for (struct dmamem_heap_block *b = heap->freelist; b; b = b->next) {
+	for (struct upcie_heap_block *b = heap->uheap.freelist; b; b = b->next) {
 		used += b->free ? 0 : b->size;
 	}
 

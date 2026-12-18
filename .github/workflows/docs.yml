@@ -13,19 +13,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
 
-      - name: Install pipx and LaTeX (for the PDF build)
+      - name: Install pipx and Doxygen
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pipx \
-            doxygen \
-            texlive-latex-recommended \
-            texlive-latex-extra \
-            texlive-fonts-recommended \
-            tex-gyre \
-            fonts-freefont-otf \
-            latexmk \
-            make
+            doxygen
 
       - name: Install the docs tooling
         run: |
@@ -37,21 +30,11 @@ jobs:
         working-directory: docs
         run: upcie-docs-build-html
 
-      - name: Build PDF
-        working-directory: docs
-        run: upcie-docs-build-pdf
-
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: docs-html
           path: docs/_build/html
           if-no-files-found: error
-
-      - uses: actions/upload-artifact@v7.0.2
-        with:
-          name: docs-pdf
-          path: docs/_build/latex/*.pdf
-          if-no-files-found: warn
 
       # Uploaded here rather than in the deploy job: deploy-pages can list a run's
       # artifacts before one uploaded earlier in the same job shows up.

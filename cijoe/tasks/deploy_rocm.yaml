@@ -7,12 +7,16 @@ doc: |
   and waits for /dev/kfd and a DRM render node. It builds and loads this
   tree's experimental modules, dmabuf_import and iommu_map_pa, and installs
   their UAPI headers, in place of the modules of the older uPCIe release that
-  the guest image has. It then builds and installs uPCIe and reserves
-  hugepages. The build compiles the HIP tests only when it finds ROCm, so the
-  step 'hip_built' fails when a HIP test is not installed. Follow with
-  'hipmem_nvme.yaml', 'hipmem_nvme_iommu_map_pa.yaml' and, last, because it
-  unbinds the GPU from amdgpu, 'dmamem_nvme_vram_smoketest.yaml'. Pass the same
-  configs as to 'guest_setup.yaml':
+  the guest image has, and runs dmabuf_import_owner, which checks that an
+  import belongs to the open of the device it was made on and that
+  DMABUF_IMPORT_ATTACH fails with EOPNOTSUPP. It then builds and
+  installs uPCIe and reserves hugepages. The build compiles the HIP tests only
+  when it finds ROCm, so the step 'hip_built' fails when a HIP test is not
+  installed. Follow with 'hipmem_nvme.yaml', 'dmabuf_registry_nvme.yaml',
+  'hipmem_nvme_iommu_map_pa.yaml', 'dmabuf_registry_nvme_iommu_map_pa.yaml'
+  and, last, because it unbinds the GPU from amdgpu,
+  'dmamem_nvme_vram_smoketest.yaml'. Pass the same configs as to
+  'guest_setup.yaml':
 
     cijoe tasks/deploy_rocm.yaml \
       --config configs/iommu_enabled.toml \
@@ -49,6 +53,12 @@ steps:
     insmod /tmp/upcie_source/experimental/dmabuf_import/module/dmabuf_import.ko
     insmod /tmp/upcie_source/experimental/iommu_map_pa/module/iommu_map_pa.ko
     cat /sys/module/dmabuf_import/version /sys/module/iommu_map_pa/version
+
+- name: dmabuf_import_owner
+  run: |
+    test -e /dev/udmabuf
+    make -C /tmp/upcie_source/experimental/dmabuf_import owner
+    /tmp/upcie_source/experimental/dmabuf_import/test/dmabuf_import_owner
 
 - name: build
   uses: meson_build

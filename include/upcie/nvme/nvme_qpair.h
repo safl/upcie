@@ -67,7 +67,7 @@ UPCIE_STATIC_ASSERT(sizeof(struct nvme_ioqpair) == 32,
 /**
  * Reaps at most a single completion and informs the controller via qp->cqdb
  *
- * @param qp A queue-pair as represented by 'struct nvme_qp'
+ * @param qp A queue-pair as represented by 'struct nvme_qpair'
  * @param cpl Completion when one is reaped
  * @param timeout_ms Timeout in milliseconds
  *
@@ -113,7 +113,7 @@ nvme_qpair_reap_cpl(struct nvme_qpair *qp, int timeout_ms, struct nvme_completio
  * timeout_ms counts the polls that find no completion, as nvme_qpair_reap_cpl() does, so
  * each completion passed over can make the wait a little longer.
  *
- * @param qp A queue-pair as represented by 'struct nvme_qp'
+ * @param qp A queue-pair as represented by 'struct nvme_qpair'
  * @param cid The command identifier to wait for
  * @param timeout_ms Timeout in milliseconds
  * @param cpl Completion when the one of cid is reaped; undefined on -EAGAIN
@@ -226,8 +226,9 @@ nvme_qpair_submit_sync(struct nvme_qpair *qp, struct nvme_command *cmd, int time
 
 	req = nvme_request_alloc(qp->rpool);
 	if (!req) {
-		UPCIE_DEBUG("FAILED: nvme_request_alloc(); errno(%d)", errno);
-		return -errno;
+		err = errno;
+		UPCIE_DEBUG("FAILED: nvme_request_alloc(); errno(%d)", err);
+		return -err;
 	}
 	cmd->cid = req->cid;
 

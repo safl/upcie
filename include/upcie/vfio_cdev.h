@@ -36,7 +36,7 @@ struct vfio_cdev {
 static inline int
 vfio_cdev_open(const char *path, struct vfio_cdev *cdev)
 {
-	cdev->fd = open(path, O_RDWR);
+	cdev->fd = open(path, O_RDWR | O_CLOEXEC);
 	if (cdev->fd == -1) {
 		return -errno;
 	}

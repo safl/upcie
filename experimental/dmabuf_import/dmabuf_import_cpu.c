@@ -77,7 +77,7 @@ int create_udmabuf(int udmabuf_fd, struct buf_udmabuf *b, size_t size) {
 }
 
 int main(int argc, char *argv[]) {
-  struct dmabuf_import_attach *attach;
+  struct dmabuf_import_attach_bdf *attach;
   struct dmabuf_import_get_map *map;
   struct buf_udmabuf dmabuf;
   int udmabuf_fd, import_fd, dmabuf_fd, err;
@@ -92,7 +92,7 @@ int main(int argc, char *argv[]) {
     return err;
   }
 
-  /* The out-of-tree module serves DMABUF_IMPORT_ATTACH / GET_MAP / DETACH. */
+  /* The out-of-tree module serves DMABUF_IMPORT_ATTACH_BDF / GET_MAP / DETACH. */
   import_fd = open(DMABUF_IMPORT_DEVPATH, O_RDWR);
   if (import_fd < 0) {
     err = errno;
@@ -109,7 +109,7 @@ int main(int argc, char *argv[]) {
 
   printf("DMABUF FD: %d\n", dmabuf_fd);
 
-  attach = malloc(sizeof(struct dmabuf_import_attach));
+  attach = malloc(sizeof(struct dmabuf_import_attach_bdf));
   if (!attach) {
     err = errno;
     printf("Failed to alloc attach struct, errno: %d\n", err);
@@ -118,10 +118,10 @@ int main(int argc, char *argv[]) {
   memset(attach, 0, sizeof(*attach));
   attach->fd = dmabuf_fd;
 
-  err = ioctl(import_fd, DMABUF_IMPORT_ATTACH, attach);
+  err = ioctl(import_fd, DMABUF_IMPORT_ATTACH_BDF, attach);
   if (err) {
     err = errno;
-    printf("IOCTL DMABUF_IMPORT_ATTACH failed, errno: %d\n", err);
+    printf("IOCTL DMABUF_IMPORT_ATTACH_BDF failed, errno: %d\n", err);
     return err;
   }
 
