@@ -57,6 +57,7 @@ dmamem_from_memfd_impl(struct dmamem *dmem, struct iommufd *iommufd, size_t size
 	dmem->fd = -1;
 	dmem->iommufd = iommufd;
 	dmem->size = size;
+	dmem->hugepgsz = hugepgsz;
 	dmem->backing = DMAMEM_BACKING_MEMFD;
 	dmem->translator = DMAMEM_XLATE_ARITHMETIC;
 	dmem->owned = 1;

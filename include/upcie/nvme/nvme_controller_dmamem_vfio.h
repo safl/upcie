@@ -16,6 +16,11 @@
  * dmamem-backed admin queue reuses nvme_qpair_enqueue,
  * nvme_qpair_sqdb_update, and nvme_qpair_reap_cid unchanged.
  *
+ * A device without an IOMMU is opened the same way, through its
+ * noiommu-vfioN cdev. It consumes physical addresses, so the open switches the
+ * heap's dmamem to them with dmamem_resolve_noiommu() once the device is
+ * attached, which is the earliest the kernel reports them.
+ *
  * @file nvme_controller_dmamem_vfio.h
  * @version 0.13.1
  */
@@ -270,6 +275,16 @@ nvme_controller_open_dmamem_vfio(struct nvme_controller *ctrlr, struct nvme_dmam
 		goto fail;
 	}
 	ctx->attached = 1;
+
+	// Without an IOMMU the controller uses the addresses it is given as physical
+	// addresses, so an IOVA of the heap would make it DMA to unrelated memory
+	if (ctx->dev.noiommu) {
+		err = dmamem_resolve_noiommu(heap->dmem);
+		if (err) {
+			UPCIE_DEBUG("FAILED: dmamem_resolve_noiommu(); err(%d)", err);
+			goto fail;
+		}
+	}
 
 	err = nvme_vfio_pci_acquire_bar0(ctx->dev.fd, ctrlr, &ctx->bar0, &ctx->bar0_size);
 	if (err) {

@@ -9,6 +9,8 @@
  *
  * EXPERIMENTAL dependency: the physical addresses come from the out-of-tree
  * dmabuf-import DKMS module, see <upcie/experimental/dmabuf_import.h>.
+ * cudamem_heap_alloc() leaves them out, for a device without an IOMMU that
+ * looks them up through iommufd instead (see dmamem_from_cuda_noiommu()).
  *
  * While the heap memory is allocated on the GPU, the freelist is maintained in
  * host memory. This avoids segfaults at the cost of slower alloc/free.
@@ -110,12 +112,71 @@ cudamem_heap_term(struct cudamem_heap *heap)
 		return;
 	}
 
-	dmabuf_import_detach(&heap->dmabuf);
+	if (heap->dmabuf.pages) {
+		dmabuf_import_detach(&heap->dmabuf);
+	}
 	cudamem_heap_empty_freelist(heap->freelist);
 	free(heap->phys_lut);
 	cuMemFree((CUdeviceptr)heap->vaddr);
 }
 
+/**
+ * Allocate the given heap without looking up its physical addresses
+ *
+ * Does what cudamem_heap_init() does except the dmabuf_import lookup, so
+ * phys_lut stays NULL and the dmabuf-import module is not needed. Pass the heap
+ * to a constructor that finds the addresses itself, such as
+ * dmamem_from_cuda_noiommu().
+ *
+ * NOTE: Set up CUDA Driver (cuInit()) and CUDA Context (cuCtxCreate())
+ * before calling this function.
+ *
+ * NOTE: 'config' must remain valid for the lifetime of 'heap'.
+ *
+ * @return 0 on success, -ENOMEM when the GPU memory runs out, other negative
+ * errno on error.
+ */
+static inline int
+cudamem_heap_alloc(struct cudamem_heap *heap, size_t size, struct cudamem_config *config)
+{
+	CUdeviceptr vaddr;
+	CUresult cr;
+	int err;
+
+	if (!heap || !config) {
+		return -EINVAL;
+	}
+
+	memset(heap, 0, sizeof(*heap));
+	heap->config = config;
+	heap->dmabuf.fd = -1;
+	heap->dmabuf.import_fd = -1;
+
+	cr = cuMemAlloc(&vaddr, size);
+	if (cr != CUDA_SUCCESS) {
+		UPCIE_DEBUG("FAILED: cuMemAlloc(heap), cr: %d", cr);
+		return (cr == CUDA_ERROR_OUT_OF_MEMORY) ? -ENOMEM : -EIO;
+	}
+
+	heap->vaddr = (uint64_t) vaddr;
+	heap->size = size;
+
+	// Initialize a single free block spanning the entire heap
+	heap->freelist = malloc(sizeof(struct cudamem_heap_block));
+	if (!heap->freelist) {
+		err = -errno;
+		UPCIE_DEBUG("FAILED: malloc(freelist), errno: %d", err);
+		cuMemFree(vaddr);
+		return err;
+	}
+
+	heap->freelist->vaddr = heap->vaddr;
+	heap->freelist->size = heap->size;
+	heap->freelist->free = 1;
+	heap->freelist->next = NULL;
+
+	return 0;
+}
 
 /**
  * Initialize the given heap
@@ -128,52 +189,32 @@ cudamem_heap_term(struct cudamem_heap *heap)
  *
  * NOTE: 'config' must remain valid for the lifetime of 'heap'.
  *
+ * @return 0 on success, negative errno on error.
  */
 static inline int
 cudamem_heap_init(struct cudamem_heap *heap, size_t size, struct cudamem_config *config)
 {
-	CUdeviceptr vaddr;
 	int dmabuf_fd = -1, err;
+	CUresult cr;
 
-	if (!heap || !config) {
-		return -EINVAL;
-	}
-
-	memset(heap, 0, sizeof(*heap));
-	heap->config = config;
-
-	err = cuMemAlloc(&vaddr, size);
+	err = cudamem_heap_alloc(heap, size, config);
 	if (err) {
-		UPCIE_DEBUG("FAILED: cuMemAlloc(heap), err: %d", err);
 		return err;
 	}
 
-	err = cuMemGetHandleForAddressRange(&dmabuf_fd, vaddr, size, CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD, 0);
-	if (err) {
-		UPCIE_DEBUG("FAILED: cuMemGetHandleForAddressRange(heap), err: %d", err);
+	cr = cuMemGetHandleForAddressRange(&dmabuf_fd, (CUdeviceptr)heap->vaddr, heap->size,
+					   CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD, 0);
+	if (cr != CUDA_SUCCESS) {
+		UPCIE_DEBUG("FAILED: cuMemGetHandleForAddressRange(heap), cr: %d", cr);
+		err = -EIO;
 		goto error;
 	}
-
-	heap->vaddr = (uint64_t) vaddr;
-	heap->size = size;
-
-	// Initialize a single free block spanning the entire heap
-	heap->freelist = malloc(sizeof(struct cudamem_heap_block));
-	if (!heap->freelist) {
-		err = -errno;
-		UPCIE_DEBUG("FAILED: malloc(freelist), errno: %d", err);
-		goto error;
-	}
-
-	heap->freelist->vaddr = heap->vaddr;
-	heap->freelist->size = heap->size;
-	heap->freelist->free = 1;
-	heap->freelist->next = NULL;
 
 	/* NOTE: EXPERIMENTAL dependency, see <upcie/experimental/dmabuf_import.h> */
 	err = dmabuf_import_attach(dmabuf_fd, &heap->dmabuf);
 	if (err) {
 		UPCIE_DEBUG("FAILED: dmabuf_import_attach(), err: %d", err);
+		close(dmabuf_fd);
 		goto error;
 	}
 
@@ -183,30 +224,20 @@ cudamem_heap_init(struct cudamem_heap *heap, size_t size, struct cudamem_config 
 	if (!heap->phys_lut) {
 		err = -errno;
 		UPCIE_DEBUG("FAILED: calloc(phys_lut), errno: %d", err);
-		goto error_after_attach;
+		goto error;
 	}
 
 	err = dmabuf_get_lut(&heap->dmabuf, heap->nphys, heap->phys_lut, heap->config->device_pagesize);
 	if (err) {
 		UPCIE_DEBUG("FAILED: dmabuf_get_lut(), err: %d", err);
-		goto error_after_attach;
+		goto error;
 	}
 
 	return 0;
 
-error_after_attach:
-	dmabuf_import_detach(&heap->dmabuf);
-	free(heap->freelist);
-	free(heap->phys_lut);
-	cuMemFree(vaddr);
-	return err;
 error:
-	free(heap->freelist);
-	free(heap->phys_lut);
-	if (dmabuf_fd >= 0) {
-		close(dmabuf_fd);
-	}
-	cuMemFree(vaddr);
+	cudamem_heap_term(heap);
+	memset(heap, 0, sizeof(*heap));
 	return err;
 }
 

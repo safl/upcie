@@ -32,6 +32,12 @@
  * rejected. Hopefully a future kernel lets those be mapped here too, so a device
  * can DMA straight into GPU VRAM through the IOMMU.
  *
+ * A device without an IOMMU can be attached too, through the cdev that vfio
+ * noiommu mode creates for it (noiommu-vfioN, Linux 7.3). No IOMMU translates for
+ * such a device, so it consumes physical addresses rather than the IOVAs of
+ * the IOAS: the IOAS then only pins what is mapped into it, and
+ * iommufd_ioas_noiommu_get_pa() reads the physical address behind each IOVA.
+ *
  * Kernel docs: https://docs.kernel.org/userspace-api/iommufd.html
  *
  * @file iommufd.h
@@ -520,6 +526,59 @@ iommufd_attach(struct iommufd *ctx, struct vfio_cdev *cdev)
 {
 	(void)ctx;
 	(void)cdev;
+	return -ENOTSUP;
+}
+#endif
+
+/**
+ * Read the physical address behind an IOVA of the handle's IOAS
+ *
+ * For a device without an IOMMU only (see vfio_cdev.noiommu). The kernel
+ * returns the address once such a device is attached to the IOAS, and -EOPNOTSUPP
+ * before that, as it does for an IOAS that an IOMMU translates. Needs
+ * CAP_SYS_RAWIO.
+ *
+ * @param ctx Pointer to an iommufd handle with an allocated IOAS (see
+ * iommufd_ioas_alloc)
+ * @param iova IOVA to look up, inside a range mapped with iommufd_ioas_map or
+ * iommufd_ioas_map_file
+ * @param length In: the number of bytes to look at from iova. Out: how many of
+ * them are physically contiguous from the address returned
+ * @param phys Receives the physical address
+ * @return On success, 0 is returned. On error, negative errno is returned to
+ * indicate the error.
+ */
+#ifdef IOMMU_IOAS_NOIOMMU_GET_PA
+static inline int
+iommufd_ioas_noiommu_get_pa(struct iommufd *ctx, uint64_t iova, uint64_t *length, uint64_t *phys)
+{
+	struct iommu_ioas_noiommu_get_pa args = {0};
+
+	args.size = sizeof(args);
+	args.ioas_id = ctx->ioas_id;
+	args.iova = iova;
+	args.length = *length;
+
+	if (ioctl(ctx->fd, IOMMU_IOAS_NOIOMMU_GET_PA, &args) == -1) {
+		return -errno;
+	}
+
+	*length = args.length;
+	*phys = args.out_phys;
+
+	return 0;
+}
+#else
+// IOMMU_IOAS_NOIOMMU_GET_PA was added in Linux 7.3; on older UAPI headers this
+// maps to a stub, and a device without an IOMMU cannot be driven through iommufd.
+static inline int
+iommufd_ioas_noiommu_get_pa(struct iommufd *ctx, uint64_t iova, uint64_t *length, uint64_t *phys)
+{
+	(void)ctx;
+	(void)iova;
+	(void)length;
+	(void)phys;
+
 	return -ENOTSUP;
 }
 #endif

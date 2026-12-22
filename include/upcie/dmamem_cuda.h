@@ -19,6 +19,9 @@
  * and callers compose PRPs via dmamem_offset_to_iova() with offsets
  * measured from heap->vaddr.
  *
+ * dmamem_from_cuda_noiommu() covers the same cell without dmabuf_import, on a
+ * kernel whose IOMMU_IOAS_MAP_FILE accepts GPU dma-bufs.
+ *
  * dmamem_from_cuda_iommu_map_pa() covers the neighbouring cell, where an IOMMU
  * translates for the device. It reuses the backend below and differs only in
  * installing a mapping per allocation; see
@@ -145,6 +148,149 @@ static inline void
 dmamem_cuda_registry_release(void *UPCIE_UNUSED(ctx), struct dmabuf *attach)
 {
 	dmabuf_import_detach(attach);
+}
+
+/**
+ * One allocation that dmamem_cuda_noiommu_populate() mapped into the IOAS.
+ *
+ * Keyed by dma-buf fd, since that is all release() receives to find it by.
+ */
+struct dmamem_cuda_noiommu_map {
+	int dmabuf_fd;                        ///< Key; the exported allocation
+	uint64_t iova;                        ///< Where IOMMU_IOAS_MAP_FILE placed it
+	uint64_t nbytes;                      ///< Length of the mapping in bytes
+	struct dmamem_cuda_noiommu_map *next; ///< List linkage; owned here
+};
+
+/**
+ * A CUDA registry backend that needs no dmabuf_import.
+ *
+ * Serves a device without an IOMMU (see vfio_cdev.noiommu) on a kernel whose
+ * IOMMU_IOAS_MAP_FILE accepts GPU dma-bufs. It must outlive every dmamem built
+ * on it, since releasing a backing unmaps through it, and owns nothing once
+ * those are destroyed.
+ */
+struct dmamem_cuda_noiommu {
+	struct iommufd *iommufd;              ///< Not owned; the device is attached to its IOAS
+	struct cudamem_config *config;        ///< Not owned
+	struct dmamem_cuda_noiommu_map *maps; ///< Owned list of live mappings
+};
+
+/**
+ * Make one CUDA allocation addressable through iommufd, for a dmamem_registry.
+ *
+ * Maps the exported allocation into the IOAS and reads the physical address of
+ * each granule back with iommufd_ioas_noiommu_get_pa(). The mapping stays until
+ * release, since it holds the dma-buf and so the memory behind the addresses.
+ *
+ * @return 0 on success, negative errno on failure. -EOPNOTSUPP when
+ *         IOMMU_IOAS_MAP_FILE refuses the dma-buf, when a granule turns out
+ *         not to be contiguous, or when no device without an IOMMU is attached.
+ */
+static inline int
+dmamem_cuda_noiommu_populate(void *ctx, uint64_t UPCIE_UNUSED(va), uint64_t base, size_t size,
+			     uint64_t granularity, uint64_t *lut_out, size_t nlut,
+			     struct dmabuf *attach_out)
+{
+	struct dmamem_cuda_noiommu *nm = ctx;
+	const size_t pagesize = (size_t)nm->config->pagesize;
+	/* The export needs a page-aligned length; a runtime-reported size need
+	 * not be one. Rounding up stays inside the page-backed allocation. */
+	const size_t export_nbytes = (size + pagesize - 1) & ~(pagesize - 1);
+	struct dmamem_cuda_noiommu_map *map;
+	uint64_t iova = 0;
+	int dmabuf_fd = -1;
+	int err;
+	CUresult cr;
+
+	map = calloc(1, sizeof(*map));
+	if (!map) {
+		return -ENOMEM;
+	}
+
+	cr = cuMemGetHandleForAddressRange(&dmabuf_fd, (CUdeviceptr)base, export_nbytes,
+					   CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD, 0);
+	if (cr != CUDA_SUCCESS) {
+		UPCIE_DEBUG("FAILED: cuMemGetHandleForAddressRange(0x%" PRIx64 ", %zu), cr: %d",
+			    base, export_nbytes, cr);
+		free(map);
+		return -EIO;
+	}
+
+	err = iommufd_ioas_map_file(nm->iommufd, dmabuf_fd, 0, export_nbytes,
+				    IOMMU_IOAS_MAP_READABLE | IOMMU_IOAS_MAP_WRITEABLE, &iova);
+	if (err) {
+		UPCIE_DEBUG("FAILED: iommufd_ioas_map_file(0x%" PRIx64 ", %zu); err(%d)", base,
+			    export_nbytes, err);
+		goto fail;
+	}
+
+	for (size_t i = 0; i < nlut; ++i) {
+		// GET_PA stops at the end of the mapping, and the allocation may end inside its
+		// last granule, as dmabuf_get_granule_lut() also accepts
+		const uint64_t left = export_nbytes - i * granularity;
+		const uint64_t want = left < granularity ? left : granularity;
+		uint64_t length = want;
+
+		err = iommufd_ioas_noiommu_get_pa(nm->iommufd, iova + i * granularity, &length,
+						  &lut_out[i]);
+		if (!err && length < want) {
+			err = -EOPNOTSUPP;
+		}
+		if (err) {
+			UPCIE_DEBUG("FAILED: iommufd_ioas_noiommu_get_pa(%zu); err(%d)", i, err);
+			iommufd_ioas_unmap(nm->iommufd, iova, export_nbytes);
+			goto fail;
+		}
+	}
+
+	map->dmabuf_fd = dmabuf_fd;
+	map->iova = iova;
+	map->nbytes = export_nbytes;
+	map->next = nm->maps;
+	nm->maps = map;
+
+	memset(attach_out, 0, sizeof(*attach_out));
+	attach_out->fd = dmabuf_fd;
+	attach_out->import_fd = -1;
+
+	return 0;
+
+fail:
+	close(dmabuf_fd);
+	free(map);
+	return err;
+}
+
+/**
+ * Release one allocation made addressable by dmamem_cuda_noiommu_populate().
+ */
+static inline void
+dmamem_cuda_noiommu_release(void *ctx, struct dmabuf *attach)
+{
+	struct dmamem_cuda_noiommu *nm = ctx;
+
+	for (struct dmamem_cuda_noiommu_map **pp = &nm->maps; *pp; pp = &(*pp)->next) {
+		struct dmamem_cuda_noiommu_map *map = *pp;
+		int err;
+
+		if (map->dmabuf_fd != attach->fd) {
+			continue;
+		}
+
+		err = iommufd_ioas_unmap(nm->iommufd, map->iova, map->nbytes);
+		if (err) {
+			UPCIE_DEBUG("FAILED: iommufd_ioas_unmap(0x%" PRIx64 "); err(%d)",
+				    map->iova, err);
+		}
+		close(map->dmabuf_fd);
+		*pp = map->next;
+		free(map);
+		attach->fd = -1;
+		return;
+	}
+
+	UPCIE_DEBUG("FAILED: no mapping for dma-buf fd(%d)", attach->fd);
 }
 
 /**
@@ -291,6 +437,71 @@ dmamem_from_cuda_iommu_map_pa(struct dmamem *dmem, struct cudamem_heap *heap, in
 	dmem->base_va = (void *)(uintptr_t)heap->vaddr;
 	dmem->size = heap->size;
 	dmem->backing = DMAMEM_BACKING_CUDAMEM;
+
+	err = dmamem_register(dmem, (void *)(uintptr_t)heap->vaddr, heap->size);
+	if (err) {
+		UPCIE_DEBUG("FAILED: dmamem_register(heap), err: %d", err);
+		dmamem_destroy(dmem);
+		return err;
+	}
+
+	return 0;
+}
+
+/**
+ * Build a registry-translating dmamem around a cudamem_heap, for a device
+ * without an IOMMU and without dmabuf_import.
+ *
+ * The counterpart to dmamem_from_cuda_registry(): same translation, same
+ * dmamem_register() for buffers handed over later, except that each
+ * allocation, the heap included, is mapped into the IOAS with
+ * IOMMU_IOAS_MAP_FILE and its physical addresses come from
+ * IOMMU_IOAS_NOIOMMU_GET_PA. The heap's own address table is not used, so it
+ * may come from cudamem_heap_alloc().
+ *
+ * Current mainline kernels refuse GPU dma-bufs in IOMMU_IOAS_MAP_FILE, so this
+ * returns -EOPNOTSUPP on them. The kernel answers GET_PA only once a device
+ * without an IOMMU is attached to the IOAS, so call this after the attach.
+ *
+ * @param dmem    Pre-allocated dmamem descriptor to fill
+ * @param heap    Borrowed cudamem_heap; must outlive the dmamem
+ * @param va_bits Bounds the LUT reservation; 0 selects the default
+ * @param iommufd The address space the device is attached to; must outlive the dmamem
+ * @param nm      Caller-allocated backend state, filled here; must outlive the dmamem
+ *
+ * @return 0 on success, negative errno on failure.
+ */
+static inline int
+dmamem_from_cuda_noiommu(struct dmamem *dmem, struct cudamem_heap *heap, int va_bits,
+			 struct iommufd *iommufd, struct dmamem_cuda_noiommu *nm)
+{
+	int err;
+
+	if (!dmem || !heap || !heap->config || !iommufd || !nm) {
+		return -EINVAL;
+	}
+
+	memset(nm, 0, sizeof(*nm));
+	nm->iommufd = iommufd;
+	nm->config = heap->config;
+
+	memset(dmem, 0, sizeof(*dmem));
+
+	err = dmamem_registry_init(&dmem->registry, DMAMEM_CUDA_REGISTRY_GRANULARITY, va_bits,
+				   dmamem_cuda_registry_range, dmamem_cuda_noiommu_populate,
+				   dmamem_cuda_noiommu_release, nm);
+	if (err) {
+		UPCIE_DEBUG("FAILED: dmamem_registry_init(), err: %d", err);
+		return err;
+	}
+
+	dmem->fd = -1;
+	dmem->base_va = (void *)(uintptr_t)heap->vaddr;
+	dmem->cpu_va = NULL;
+	dmem->size = heap->size;
+	dmem->backing = DMAMEM_BACKING_CUDAMEM;
+	dmem->translator = DMAMEM_XLATE_LUT;
+	dmem->owned = 0;
 
 	err = dmamem_register(dmem, (void *)(uintptr_t)heap->vaddr, heap->size);
 	if (err) {

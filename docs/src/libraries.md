@@ -86,6 +86,12 @@ The descriptions below follow the bottom-up layering.
   every flavour, and which applies follows the shape of the region: arithmetic
   from a base where it resolves as one contiguous range, a registry lookup
   where it resolves per granule.
+  A device without an IOMMU consumes physical addresses, so a hugepage region
+  mapped through iommufd for it is switched to them with
+  `dmamem_resolve_noiommu()` once the device is attached: the mapping then only
+  pins the pages. `dmamem_from_cuda_noiommu()` does the same for CUDA
+  allocations, without dmabuf-import, on a kernel whose iommufd accepts GPU
+  dma-bufs; the heap for it comes from `cudamem_heap_alloc()`.
 
 `dmamem_registry.h`
 : Resolves arbitrarily many registered regions through a granule-indexed
@@ -180,6 +186,8 @@ basic NVMe over PCIe.
 : Opening and closing a controller with its queues on a `dmamem_heap`, one per
   way of reaching the device: a vfio device file with iommufd, `resource0`
   under `uio_pci_generic` with physical addresses, and a vfio type1 container.
+  The vfio device file may be that of a device without an IOMMU
+  (`noiommu-vfioN`, Linux 7.3), which the open then gives physical addresses.
   The first also holds what all three share once BAR0 is mapped: the admin
   queue, `nvme_admin_sync_dmamem()`, and creating and deleting I/O queue pairs.
 

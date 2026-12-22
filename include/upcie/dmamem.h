@@ -114,7 +114,8 @@ struct dmamem {
 	void *base_va;      ///< Base of the address space offsets are measured from
 	void *cpu_va;       ///< CPU virtual address, NULL when not mappable
 	size_t size;        ///< Size in bytes
-	uint64_t base_iova; ///< Base IOVA (ARITHMETIC translator only)
+	size_t hugepgsz;    ///< Hugepage size of the backing; 0 when it is not hugepages
+	uint64_t base_iova; ///< Base IOVA of the installed mapping
 	struct iommufd
 		*iommufd; ///< Not owned; caller lifetime; carries the IOAS id. NULL for type1/LUT.
 	struct vfio_container
@@ -145,6 +146,7 @@ dmamem_pp(struct dmamem *dmem)
 	wrtn += printf("  base_va: %p\n", dmem->base_va);
 	wrtn += printf("  cpu_va: %p\n", dmem->cpu_va);
 	wrtn += printf("  size: %zu\n", dmem->size);
+	wrtn += printf("  hugepgsz: %zu\n", dmem->hugepgsz);
 	wrtn += printf("  base_iova: 0x%" PRIx64 "\n", dmem->base_iova);
 	wrtn += printf("  ioas_id: %u\n", dmem->iommufd ? dmem->iommufd->ioas_id : 0);
 	wrtn += printf("  iommufd.fd: %d\n", dmem->iommufd ? dmem->iommufd->fd : -1);
@@ -239,6 +241,103 @@ dmamem_va_to_iova(struct dmamem *dmem, void *vaddr)
 
 	assert(dmem->base_va);
 	return dmamem_offset_to_iova(dmem, (size_t)((char *)vaddr - (char *)dmem->base_va));
+}
+
+/**
+ * Make a hugepage dmamem mapped through iommufd resolve to physical addresses
+ *
+ * A device without an IOMMU (see vfio_cdev.noiommu) consumes physical
+ * addresses, so it cannot use the IOVA that the IOAS assigned. This reads the
+ * physical address of every hugepage with iommufd_ioas_noiommu_get_pa() and
+ * switches the dmamem to the LUT translator, one granule per hugepage. The
+ * mapping in the IOAS stays, since it is what pins the pages, and
+ * dmamem_destroy() removes it as before.
+ *
+ * The kernel returns the addresses only once a device without an IOMMU is
+ * attached to the IOAS, so call this after the attach and before the first address
+ * is given to a device. Nothing may be allocated from a dmamem_heap over the dmamem
+ * yet: an address computed before the switch is an IOVA, and an allocation
+ * made before it may cross a hugepage.
+ *
+ * A dmamem that already translates through a LUT is left as it is. The
+ * registry is adopt-only, so dmamem_register() does not work on the result.
+ *
+ * @param dmem A dmamem from dmamem_from_memfd() or dmamem_from_hostmem_iommufd()
+ *
+ * @return 0 on success, with the dmamem unchanged on error: -EINVAL when it
+ * is not a hugepage dmamem mapped through iommufd, -EOPNOTSUPP when a
+ * hugepage is not physically contiguous, when no device without an IOMMU is
+ * attached, or when the UAPI headers lack the ioctl, other negative errno
+ * otherwise.
+ */
+static inline int
+dmamem_resolve_noiommu(struct dmamem *dmem)
+{
+	struct dmamem_registry registry = {0};
+	uint64_t *phys;
+	size_t nlut;
+	int shift, err;
+
+	if (!dmem) {
+		return -EINVAL;
+	}
+	// Already resolved, as when a second controller opens over the same heap
+	if (DMAMEM_XLATE_LUT == dmem->translator) {
+		return 0;
+	}
+	if (!dmem->iommufd || !dmem->base_va || !dmem->size || !dmem->hugepgsz) {
+		return -EINVAL;
+	}
+
+	shift = dmamem_lut_pagesize_shift(dmem->hugepgsz);
+	if (shift < 0 || (dmem->size % dmem->hugepgsz) ||
+	    ((uintptr_t)dmem->base_va % dmem->hugepgsz)) {
+		return -EINVAL;
+	}
+
+	// Hugepages are contiguous inside but not necessarily with each other, so each one
+	// gets its own lookup and its own LUT entry
+	nlut = dmem->size / dmem->hugepgsz;
+	phys = calloc(nlut, sizeof(*phys));
+	if (!phys) {
+		return -ENOMEM;
+	}
+
+	for (size_t i = 0; i < nlut; ++i) {
+		uint64_t length = dmem->hugepgsz;
+
+		err = iommufd_ioas_noiommu_get_pa(
+			dmem->iommufd, dmem->base_iova + i * dmem->hugepgsz, &length, &phys[i]);
+		// A shorter contiguous run means that one LUT entry cannot cover the hugepage
+		if (!err && length < dmem->hugepgsz) {
+			err = -EOPNOTSUPP;
+		}
+		if (err) {
+			UPCIE_DEBUG("FAILED: iommufd_ioas_noiommu_get_pa(%zu); err(%d)", i, err);
+			goto out;
+		}
+	}
+
+	// Built in a local registry so that the dmamem is unchanged on error
+	err = dmamem_registry_init(&registry, dmem->hugepgsz, 0, NULL, NULL, NULL, NULL);
+	if (err) {
+		UPCIE_DEBUG("FAILED: dmamem_registry_init(); err(%d)", err);
+		goto out;
+	}
+
+	err = dmamem_registry_adopt(&registry, dmem->base_va, dmem->size, phys, shift, NULL);
+	if (err) {
+		UPCIE_DEBUG("FAILED: dmamem_registry_adopt(); err(%d)", err);
+		dmamem_registry_term(&registry);
+		goto out;
+	}
+
+	dmem->registry = registry;
+	dmem->translator = DMAMEM_XLATE_LUT;
+
+out:
+	free(phys);
+	return err;
 }
 
 /**
