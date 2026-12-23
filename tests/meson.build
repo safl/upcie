@@ -106,6 +106,17 @@ test(
   ),
 )
 
+# test_include_nvme_qpair_cuda_twice includes nvme_qpair_cuda.h twice, as a
+# consumer does that includes nvme_qpair_cuda.h after upcie_cuda.h.
+test(
+  'test_include_nvme_qpair_cuda_twice',
+  executable(
+    'test_include_nvme_qpair_cuda_twice',
+    'test_include_nvme_qpair_cuda_twice.c',
+    include_directories: incdir,
+  ),
+)
+
 # Every header in include/upcie/ and include/upcie/experimental/ has an entry
 # in the API reference
 test(
