@@ -180,6 +180,20 @@ test(
   args: [files('test_undef_ndebug.sh'), meson.project_source_root()],
 )
 
+# test_gpumem_heap defines the types and functions of the GPU runtime itself,
+# so it runs without a GPU and without CUDA or ROCm installed.
+foreach variant : [['test_cudamem_heap_nogpu', []], ['test_hipmem_heap_nogpu', ['-DTEST_HIPMEM']]]
+  test(
+    variant[0],
+    executable(
+      variant[0],
+      'test_gpumem_heap.c',
+      include_directories: incdir,
+      c_args: variant[1],
+    ),
+  )
+endforeach
+
 # Tests depending on linking with CUDA
 cutest_sources = files(
   'test_cudamem_heap.c',

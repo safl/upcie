@@ -10,6 +10,7 @@
  * adds an offset to the base of whatever the range describes. dmamem_heap.h
  * allocates device-addressable memory with it.
  * hostmem_hugepage_vaheap.h uses it for memory that only the CPU accesses.
+ * cudamem_heap.h and hipmem_heap.h allocate GPU memory with it.
  *
  * The heap is not thread-safe: a caller sharing the heap between threads
  * serialises alloc and free.

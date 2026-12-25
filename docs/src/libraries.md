@@ -27,6 +27,7 @@ The descriptions below follow the bottom-up layering.
   freelist stored outside the range. `dmamem_heap.h` allocates the memory of a
   dmamem with it.
   `hostmem_hugepage_vaheap.h` uses it for hugepages that no device accesses.
+  `cudamem_heap.h` and `hipmem_heap.h` allocate GPU memory with it.
 
 `mmio.h`
 : Volatile 32-bit and 64-bit load and store helpers for MMIO access, suited to

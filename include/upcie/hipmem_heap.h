@@ -25,26 +25,14 @@
  * @version 0.13.1
  */
 
-/**
- * A block in the freelist
- *
- * Each block represents a memory segment which can either be free or allocated.
- * The blocks are produced by hipmem_heap_block_alloc() or
- * hipmem_heap_block_alloc_aligned().
- */
-struct hipmem_heap_block {
-	uint64_t vaddr;				///< Virtual address of the underlying memory segment (stored as integer to avoid segfaults)
-	size_t size;				///< Size of the underlying memory segment
-	int free;				///< If free == 1, the block is free and can be allocated
-	struct hipmem_heap_block *next;	///< Pointer to the next element in the freelist
-};
+#include <upcie/upcie_heap.h>
 
 /**
  * A pre-allocated heap providing memory for a buffer-allocator
  */
 struct hipmem_heap {
 	uint64_t vaddr;				///< Virtual address of the beginning of the heap (stored as integer to avoid segfaults)
-	struct hipmem_heap_block *freelist;	///< Pointers to description of free memory in the heap
+	struct upcie_heap uheap;		///< Allocator of offsets from vaddr
 	struct dmabuf dmabuf;			///< Representation of a dma-buf
 	struct hipmem_config *config;		///< Device memory configuration (page sizes)
 	size_t size;				///< Size of the heap
@@ -78,27 +66,9 @@ hipmem_heap_pp(struct hipmem_heap *heap)
 		wrtn += printf("  - 0x%" PRIx64 "\n", heap->phys_lut[i]);
 	}
 
-	wrtn += printf("  freelist:\n");
-	for (struct hipmem_heap_block *block = heap->freelist; block; block = block->next) {
-		wrtn += printf("  - {vaddr: 0x%" PRIx64 ", size: %zu, free: %d}\n", block->vaddr, block->size, block->free);
-	}
+	wrtn += upcie_heap_pp(&heap->uheap);
 
 	return wrtn;
-}
-
-/**
- * Free every block in the freelist
- */
-static inline void
-hipmem_heap_empty_freelist(struct hipmem_heap_block *block)
-{
-	struct hipmem_heap_block *next;
-
-	while(block) {
-		next = block->next;
-		free(block);
-		block = next;
-	}
 }
 
 /**
@@ -112,7 +82,7 @@ hipmem_heap_term(struct hipmem_heap *heap)
 	}
 
 	dmabuf_import_detach(&heap->dmabuf);
-	hipmem_heap_empty_freelist(heap->freelist);
+	upcie_heap_term(&heap->uheap);
 	free(heap->phys_lut);
 	hipFree((void *)heap->vaddr);
 }
@@ -166,18 +136,11 @@ hipmem_heap_init(struct hipmem_heap *heap, size_t size, struct hipmem_config *co
 	heap->vaddr = (uint64_t) vaddr;
 	heap->size = size;
 
-	// Initialize a single free block spanning the entire heap
-	heap->freelist = malloc(sizeof(struct hipmem_heap_block));
-	if (!heap->freelist) {
-		err = -errno;
-		UPCIE_DEBUG("FAILED: malloc(freelist), errno: %d", err);
+	err = upcie_heap_init(&heap->uheap, size, config->pagesize);
+	if (err) {
+		UPCIE_DEBUG("FAILED: upcie_heap_init(), err: %d", err);
 		goto error;
 	}
-
-	heap->freelist->vaddr = heap->vaddr;
-	heap->freelist->size = heap->size;
-	heap->freelist->free = 1;
-	heap->freelist->next = NULL;
 
 	/* NOTE: EXPERIMENTAL dependency, see <upcie/experimental/dmabuf_import.h> */
 	err = dmabuf_import_attach(dmabuf_fd, &heap->dmabuf);
@@ -205,12 +168,12 @@ hipmem_heap_init(struct hipmem_heap *heap, size_t size, struct hipmem_config *co
 
 error_after_attach:
 	dmabuf_import_detach(&heap->dmabuf);
-	free(heap->freelist);
+	upcie_heap_term(&heap->uheap);
 	free(heap->phys_lut);
 	hipFree(vaddr);
 	return err;
 error:
-	free(heap->freelist);
+	upcie_heap_term(&heap->uheap);
 	free(heap->phys_lut);
 	if (dmabuf_fd >= 0) {
 		close(dmabuf_fd);
@@ -222,172 +185,92 @@ error:
 /**
  * Free a block allocated on the given heap
  *
- * Only blocks allocated by hipmem_heap_block_alloc(), hipmem_heap_block_alloc_aligned(),
- * hipmem_heap_block_alloc_array(), or hipmem_heap_block_alloc_array_aligned() can be freed.
+ * @param heap The heap that returned `ptr`
+ * @param ptr A pointer that an allocator of this heap returned, or NULL
  */
 static inline void
 hipmem_heap_block_free(struct hipmem_heap *heap, void *ptr)
 {
-	struct hipmem_heap_block *block;
-	struct hipmem_heap_block *tmp;
-	uint64_t vaddr;
-
 	if (!ptr) {
 		return;
 	}
 
-	vaddr = (uint64_t) ptr;
-	block = heap->freelist;
-
-	while (block && block->next) {
-		if (block->vaddr == vaddr) {
-			block->free = 1;
-		} else if (block->next->vaddr == vaddr) {
-			block->next->free = 1;
-		}
-		if (block->free && block->next->free) {
-			tmp = block->next;
-			block->size += tmp->size;
-			block->next = tmp->next;
-			free(tmp);
-		} else {
-			block = block->next;
-		}
-	}
-
-	// The loop terminates when block->next is NULL, which means the last
-	// block is never visited via the block->next->vaddr path. Handle it
-	// explicitly so that freeing the final (or only) block in the freelist
-	// is not silently dropped.
-	if (block && block->vaddr == vaddr) {
-		block->free = 1;
-	}
+	upcie_heap_free(&heap->uheap, (uint64_t)ptr - heap->vaddr);
 }
 
 /**
  * Allocate an array of elements on the given heap with a custom alignment
  *
- * Elements are guaranteed not to straddle device page boundaries, matching
- * the hugepage-boundary guarantee in hostmem_heap_block_alloc_array_aligned().
+ * No element crosses a device page boundary; the array may span device pages.
  *
- * NOTE: Unlike hostmem, the freelist metadata is stored in host memory (not
- * inside the GPU heap) because GPU virtual addresses cannot be dereferenced
- * from the CPU.
+ * @param heap An initialised heap
+ * @param elem_count Number of elements in the array
+ * @param elem_size Size of an element in bytes, at most config->device_pagesize
+ * @param alignment A power of two; the offset of the array from the beginning
+ * of the heap is a multiple of it
+ *
+ * @return On success, a device pointer to the array. On error, NULL is returned
+ * and errno set: ENOMEM when no free block has room for the array, EINVAL on
+ * input error, which includes an array larger than a device page whose element
+ * size does not divide the device page size.
  */
 static inline void *
 hipmem_heap_block_alloc_array_aligned(struct hipmem_heap *heap, size_t elem_count,
-				       size_t elem_size, size_t alignment)
+				      size_t elem_size, size_t alignment)
 {
-	struct hipmem_heap_block *block = heap->freelist;
-	size_t total_size;
+	size_t offset;
+	int err;
 
-	if (elem_count > SIZE_MAX / elem_size) {
-		UPCIE_DEBUG("FAILED: Cannot allocate memory; elem_size(%zu) * elem_count(%zu) too large",
-			    elem_size, elem_count);
-		errno = EINVAL;
+	err = upcie_heap_alloc_array_aligned(&heap->uheap, elem_count, elem_size, alignment,
+					     heap->config->device_pagesize, &offset);
+	if (err) {
+		errno = -err;
 		return NULL;
 	}
 
-	total_size = elem_count * elem_size;
-
-	if (elem_size > (size_t)heap->config->device_pagesize ||
-	    (total_size > (size_t)heap->config->device_pagesize &&
-	     (size_t)heap->config->device_pagesize % elem_size != 0)) {
-		UPCIE_DEBUG("FAILED: Cannot allocate memory; elem_size(%zu) must fit within device page size(%d)",
-			    elem_size, heap->config->device_pagesize);
-		errno = ENOMEM;
-		return NULL;
-	}
-
-	total_size = (total_size + alignment - 1) & ~(alignment - 1);
-
-	while (block) {
-		if (block->free && block->size >= total_size) {
-			size_t offset, in_dpage_offset, dpage_remaining, disalignment, remaining;
-
-			offset = block->vaddr - heap->vaddr;
-			in_dpage_offset = offset % heap->config->device_pagesize;
-			dpage_remaining = heap->config->device_pagesize - in_dpage_offset;
-			disalignment = dpage_remaining % elem_size;
-
-			if (dpage_remaining < total_size && disalignment) {
-				// Not enough room in device page and allocating here would straddle
-				// the device page boundary — insert a skip block to force alignment
-				struct hipmem_heap_block *newblock = malloc(sizeof(struct hipmem_heap_block));
-				if (!newblock) {
-					UPCIE_DEBUG("FAILED: malloc(newblock), errno: %d", errno);
-					errno = ENOMEM;
-					return NULL;
-				}
-
-				newblock->vaddr = block->vaddr + disalignment;
-				newblock->size = block->size - disalignment;
-				newblock->free = 1;
-				newblock->next = block->next;
-
-				block->next = newblock;
-				block->size = disalignment;
-
-				block = block->next;
-				continue;
-			}
-
-			remaining = block->size - total_size;
-			if (remaining) {
-				struct hipmem_heap_block *newblock = malloc(sizeof(struct hipmem_heap_block));
-				if (!newblock) {
-					UPCIE_DEBUG("FAILED: malloc(newblock), errno: %d", errno);
-					errno = ENOMEM;
-					return NULL;
-				}
-
-				newblock->vaddr = block->vaddr + total_size;
-				newblock->size = remaining;
-				newblock->free = 1;
-				newblock->next = block->next;
-
-				block->next = newblock;
-				block->size = total_size;
-			}
-
-			block->free = 0;
-			return (void *)block->vaddr;
-		}
-
-		block = block->next;
-	}
-
-	errno = ENOMEM;
-	return NULL;
+	return (void *)(heap->vaddr + offset);
 }
 
 /**
  * Allocate an array of elements on the given heap aligned to the host page size
+ *
+ * @return As hipmem_heap_block_alloc_array_aligned().
  */
 static inline void *
 hipmem_heap_block_alloc_array(struct hipmem_heap *heap, size_t elem_count, size_t elem_size)
 {
 	return hipmem_heap_block_alloc_array_aligned(heap, elem_count, elem_size,
-						      heap->config->pagesize);
+						     heap->config->pagesize);
 }
 
 /**
  * Allocate a block on the given heap with a custom alignment
+ *
+ * The block is `size` rounded up to a multiple of the host page size, and it
+ * may span device pages.
+ *
+ * @return As hipmem_heap_block_alloc_array_aligned().
  */
 static inline void *
 hipmem_heap_block_alloc_aligned(struct hipmem_heap *heap, size_t size, size_t alignment)
 {
-	size_t total_size, elem_count, elem_size;
+	size_t offset;
+	int err;
 
-	total_size = (size + heap->config->pagesize - 1) & ~(heap->config->pagesize - 1);
-	elem_count = total_size / heap->config->pagesize;
-	elem_size = heap->config->pagesize;
+	err = upcie_heap_alloc_aligned(&heap->uheap, size, alignment,
+				       heap->config->device_pagesize, &offset);
+	if (err) {
+		errno = -err;
+		return NULL;
+	}
 
-	return hipmem_heap_block_alloc_array_aligned(heap, elem_count, elem_size, alignment);
+	return (void *)(heap->vaddr + offset);
 }
 
 /**
  * Allocate a block on the given heap aligned to the host page size (4KB)
+ *
+ * @return As hipmem_heap_block_alloc_array_aligned().
  */
 static inline void *
 hipmem_heap_block_alloc(struct hipmem_heap *heap, size_t size)
