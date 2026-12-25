@@ -221,6 +221,7 @@ dmamem_from_cuda_registry(struct dmamem *dmem, struct cudamem_heap *heap, int va
 	}
 
 	memset(dmem, 0, sizeof(*dmem));
+	dmem->fd = -1;
 
 	err = dmamem_registry_init(&dmem->registry, DMAMEM_CUDA_REGISTRY_GRANULARITY, va_bits,
 				   dmamem_cuda_registry_range, dmamem_cuda_registry_populate,
@@ -238,7 +239,6 @@ dmamem_from_cuda_registry(struct dmamem *dmem, struct cudamem_heap *heap, int va
 		return err;
 	}
 
-	dmem->fd = -1;
 	dmem->base_va = (void *)(uintptr_t)heap->vaddr;
 	dmem->cpu_va = NULL;
 	dmem->size = heap->size;

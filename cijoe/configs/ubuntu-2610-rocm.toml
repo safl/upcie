@@ -5,8 +5,8 @@
 # emulates. This config overrides the NVMe BDF and the system image that
 # iommu_enabled.toml and iommu_disabled.toml set, so pass it after one of them,
 # together with the compute-node-emulated rig from the host container.
-# hipmem_nvme_iommu_map_pa.yaml and dmamem_nvme_vram_smoketest.yaml need
-# iommu_enabled.toml, e.g.:
+# hipmem_nvme_iommu_map_pa.yaml, dmabuf_registry_nvme_iommu_map_pa.yaml and
+# dmamem_nvme_vram_smoketest.yaml need iommu_enabled.toml, e.g.:
 #
 #   cijoe tasks/guest_setup.yaml \
 #     --config configs/iommu_enabled.toml \

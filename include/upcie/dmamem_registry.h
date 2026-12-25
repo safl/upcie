@@ -29,7 +29,7 @@
  * the shape that is correct on both: recover what the registration lies in,
  * the buffer object or the mapping, populate it once, and let the
  * registrations inside it share it, refcounted.
- * `tools/upcie_dmabuf_probe_{cuda,hip}` measures this.
+ * experimental/dmabuf_import/dmabuf_import_probe_{cuda,hip}.c measure this.
  *
  * Sizing
  * ------

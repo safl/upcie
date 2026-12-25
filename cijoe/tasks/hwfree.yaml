@@ -1,0 +1,46 @@
+---
+doc: |
+  Build uPCIe in the configurations of CI and run the hardware-free tests, on
+  this machine
+
+  The task sets up a debug and a release build with -Werror, a build with
+  AddressSanitizer and UndefinedBehaviorSanitizer, and a build with
+  ThreadSanitizer, and runs the tests in each build, those of the
+  ThreadSanitizer build with the suppressions of tests/tsan.supp. The cijoe
+  report contains the output of each step, whether the step passed or failed:
+
+    cd cijoe && cijoe tasks/hwfree.yaml --config configs/localhost.toml
+
+steps:
+- name: build_werror
+  run: |
+    rm -rf {{ config.upcie.hwfree.builddir }}/werror-debug {{ config.upcie.hwfree.builddir }}/werror
+    meson setup {{ config.upcie.hwfree.builddir }}/werror-debug {{ config.upcie.repository.path }} --buildtype=debug -Dwerror=true
+    meson compile -C {{ config.upcie.hwfree.builddir }}/werror-debug
+    meson setup {{ config.upcie.hwfree.builddir }}/werror {{ config.upcie.repository.path }} -Dwerror=true
+    meson compile -C {{ config.upcie.hwfree.builddir }}/werror
+
+- name: test_werror
+  run: |
+    meson test -C {{ config.upcie.hwfree.builddir }}/werror-debug --no-rebuild --print-errorlogs
+    meson test -C {{ config.upcie.hwfree.builddir }}/werror --no-rebuild --print-errorlogs
+
+- name: build_asan
+  run: |
+    rm -rf {{ config.upcie.hwfree.builddir }}/asan
+    meson setup {{ config.upcie.hwfree.builddir }}/asan {{ config.upcie.repository.path }} --buildtype=debug -Db_sanitize=address,undefined -Db_lundef=false -Dwerror=true
+    meson compile -C {{ config.upcie.hwfree.builddir }}/asan
+
+- name: test_asan
+  run: |
+    ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 meson test -C {{ config.upcie.hwfree.builddir }}/asan --no-rebuild --print-errorlogs
+
+- name: build_tsan
+  run: |
+    rm -rf {{ config.upcie.hwfree.builddir }}/tsan
+    meson setup {{ config.upcie.hwfree.builddir }}/tsan {{ config.upcie.repository.path }} --buildtype=debug -Dwerror=true -Db_sanitize=thread
+    meson compile -C {{ config.upcie.hwfree.builddir }}/tsan
+
+- name: test_tsan
+  run: |
+    TSAN_OPTIONS=suppressions={{ config.upcie.repository.path }}/tests/tsan.supp meson test -C {{ config.upcie.hwfree.builddir }}/tsan --no-rebuild --print-errorlogs

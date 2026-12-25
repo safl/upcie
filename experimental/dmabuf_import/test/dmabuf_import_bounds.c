@@ -64,7 +64,7 @@ static int create_udmabuf(int udmabuf_fd, size_t size) {
 }
 
 int main(void) {
-  struct dmabuf_import_attach attach;
+  struct dmabuf_import_attach_bdf attach;
   struct dmabuf_import_get_map *gm;
   int udmabuf_fd, import_fd, dmabuf_fd, count, overwritten;
 
@@ -85,8 +85,8 @@ int main(void) {
 
   memset(&attach, 0, sizeof(attach));
   attach.fd = dmabuf_fd;
-  if (ioctl(import_fd, DMABUF_IMPORT_ATTACH, &attach)) {
-    perror("DMABUF_IMPORT_ATTACH");
+  if (ioctl(import_fd, DMABUF_IMPORT_ATTACH_BDF, &attach)) {
+    perror("DMABUF_IMPORT_ATTACH_BDF");
     return 2;
   }
   count = attach.count;

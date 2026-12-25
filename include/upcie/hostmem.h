@@ -31,7 +31,10 @@ hostmem_internal_memfd_create(const char *name, unsigned int flags)
  * @param phys Pointer to where the physical address should be recorded
  *
  * @returns On success, 0 is returned. On error, negative errno is return to
- * indicate the error.
+ * indicate the error: -EPERM when pagemap reports the page with a page frame
+ * number of 0, as the kernel reports to a process without CAP_SYS_ADMIN.
+ * The error is -EIO when pagemap has no entry for the address, such as an
+ * address above the task size.
  *
  */
 static inline int
@@ -43,19 +46,22 @@ hostmem_pagemap_virt_to_phys(void *virt, uint64_t *phys)
 	uint64_t entry = 0;
 	uint64_t virt_pfn = (uint64_t)virt / pgsz;
 	uint64_t phys_pfn;
-	int fd;
+	ssize_t nbytes;
+	int fd, err;
 
 	fd = open("/proc/self/pagemap", O_RDONLY);
 	if (fd < 0) {
-		UPCIE_DEBUG("FAILED: open(pagemap); errno(%d), fd(%d)", errno, fd);
-		return -errno;
+		err = errno;
+		UPCIE_DEBUG("FAILED: open(pagemap); errno(%d), fd(%d)", err, fd);
+		return -err;
 	}
 
-	if (pread(fd, &entry, pagemap_entry_bytes, virt_pfn * pagemap_entry_bytes) !=
-	    pagemap_entry_bytes) {
-		UPCIE_DEBUG("FAILED: pread(pagemap); errno(%d)", errno);
+	nbytes = pread(fd, &entry, pagemap_entry_bytes, virt_pfn * pagemap_entry_bytes);
+	if (nbytes != pagemap_entry_bytes) {
+		err = (nbytes < 0) ? errno : EIO;
+		UPCIE_DEBUG("FAILED: pread(pagemap); errno(%d)", err);
 		close(fd);
-		return -errno;
+		return -err;
 	}
 
 	if (!(entry & (1ULL << 63))) {
@@ -65,6 +71,12 @@ hostmem_pagemap_virt_to_phys(void *virt, uint64_t *phys)
 	}
 
 	phys_pfn = entry & pfn_mask;
+	if (!phys_pfn) {
+		UPCIE_DEBUG(
+			"FAILED: pagemap reports PFN 0, as for a process without CAP_SYS_ADMIN");
+		close(fd);
+		return -EPERM;
+	}
 	*phys = (phys_pfn * pgsz) + ((uint64_t)virt % pgsz);
 
 	close(fd);

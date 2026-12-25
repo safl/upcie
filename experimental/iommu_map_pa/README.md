@@ -12,7 +12,9 @@ NVMe PRPs from the resulting IOVA range.
 uPCIe consumes it through `<upcie/dmamem_iommu_map_pa.h>`, which
 wraps the helper as a `dmamem_registry` backend decorator so device memory
 resolves through `dmamem_va_to_iova()` like everything else; see
-`dmamem_from_cuda_iommu_map_pa()` and `dmamem_from_hip_iommu_map_pa()`. The raw
+`dmamem_from_cuda_iommu_map_pa()`, `dmamem_from_hip_iommu_map_pa()`, and
+`dmamem_from_iommu_map_pa()` with the callbacks of `dmamem_dmabuf_registry.h`.
+The raw
 ioctl wrappers in `<upcie/experimental/iommu_map_pa.h>` remain available for
 callers that want to place mappings themselves.
 
@@ -67,21 +69,28 @@ sudo insmod experimental/iommu_map_pa/module/iommu_map_pa.ko
 
 ## Exercise it
 
-`tests/test_dmamem_cuda_iommu_map_pa_nvme_readwrite` drives the module through
-uPCIe: an NVMe on vfio-cdev + iommufd, CUDA VRAM reached through the decorator,
-and I/O verified in both directions. It builds with the rest of the tests when
-CUDA is present. `tests/test_dmamem_hip_iommu_map_pa_nvme_readwrite` is the HIP
-counterpart, takes the same arguments, and builds when ROCm is present.
+With a vfio cdev as its second argument,
+`tests/test_dmamem_dmabuf_registry_nvme` tests the module through uPCIe. The
+test opens an NVMe controller through its vfio cdev and an iommufd, and
+registers a udmabuf of host memory with `dmamem_register_dmabuf()`. The module
+maps the registrations into the IOMMU domain of the controller, through
+`dmamem_from_iommu_map_pa()`, as for the dma-buf of a GPU. The test writes LBA
+0 from one registration and reads LBA 0 into another.
+`tests/test_dmamem_cuda_iommu_map_pa_nvme_readwrite` and
+`tests/test_dmamem_hip_iommu_map_pa_nvme_readwrite` do the same with CUDA and
+HIP VRAM, accept the same arguments, and build when CUDA or ROCm is present.
 
 > [!WARNING]
-> It writes to namespace 1, LBA 0 of the selected NVMe controller. Run it only
-> on a disposable test device whose contents may be destroyed.
+> Each of the three tests writes to namespace 1, LBA 0 of the selected NVMe
+> controller. Run them only on a disposable test device whose contents may be
+> destroyed.
 
-Run it after binding the target NVMe to `vfio-pci`, reserving huge pages, and
-loading this module and `dmabuf_import`:
+Run `test_dmamem_dmabuf_registry_nvme` after binding the target NVMe to
+`vfio-pci`, reserving huge pages, and loading this module and `dmabuf_import`,
+on a kernel with `/dev/udmabuf`:
 
 ```sh
-sudo ./builddir/tests/test_dmamem_cuda_iommu_map_pa_nvme_readwrite \
+sudo ./builddir/tests/test_dmamem_dmabuf_registry_nvme \
     0000:01:00.0 /dev/vfio/devices/vfio0
 ```
 

@@ -1,32 +1,23 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * dmabuf_import_unload - what a legacy import holds after the process is gone
- * ==========================================================================
+ * dmabuf_import_unload - an import of a process that exits without a DETACH
+ * ========================================================================
  *
- * DMABUF_IMPORT_ATTACH keys its imports in a table that outlives the file they
- * were made on, so a process that exits without a DETACH leaves its import
- * standing and the exporter's memory pinned. Only module unload can release it,
- * and unload used to release nothing: the descriptors were left in the tree and
- * their attachments left pointing at importer_ops in module text that rmmod
- * then freed.
+ * The module stores an import on the open file of the device that the import
+ * was made on, so the module detaches the import in dmabuf_import_release()
+ * when the kernel closes the file of a process that exits without a DETACH.
  *
- * This attaches a large buffer with the legacy ioctl and exits without
- * detaching, so the import is standing when it returns. It cannot check the
- * outcome itself, since that needs the module unloaded, so the caller does:
- *
- *   A=$(awk '/MemAvailable/{print $2}' /proc/meminfo)
- *   ./dmabuf_import_unload
- *   B=$(awk '/MemAvailable/{print $2}' /proc/meminfo)   # A-B is the buffer
- *   rmmod dmabuf_import
- *   C=$(awk '/MemAvailable/{print $2}' /proc/meminfo)   # C-B must be too
- *
- * C-B near zero is the bug: the memory is pinned for as long as the machine is
- * up, with nothing left that could free it.
+ * The parent creates a dma-buf, and a child attaches it with
+ * DMABUF_IMPORT_ATTACH_BDF and exits without detaching. An import increments
+ * the reference count of the dma-buf's file, which the "count" line of the
+ * dma-buf's fdinfo shows. After the parent reaps the child, the count must be
+ * 1, for the parent's one descriptor; a higher count means that the module did
+ * not release the import when the child exited.
  *
  * Target-side (needs the stock /dev/udmabuf for UDMABUF_CREATE and the module
- * at /dev/dmabuf_import). /dev/udmabuf caps a buffer at size_limit_mb, 64 by
- * default, which is below what this asks for; raise it first. Exit 0 once the
- * import is standing, 1 if it could not be made.
+ * at /dev/dmabuf_import). The test exits 0 when the module released the
+ * import, and 1 when the module did not release it or when the test could not
+ * create the dma-buf or the import.
  */
 #define _GNU_SOURCE
 
@@ -36,42 +27,71 @@
 #include <stdio.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "../module/dmabuf_import.h"
 
-#define BUFFER_SIZE (512UL * 1024 * 1024)
+#define BUFFER_SIZE (2UL * 1024 * 1024)
 
-int main(void)
+static int create_dmabuf(void)
 {
 	struct udmabuf_create create = {0};
-	struct dmabuf_import_attach attach = {0};
-	int udmabuf_fd, memfd, dmabuf_fd, import_fd;
+	int udmabuf_fd, memfd, dmabuf_fd;
 
 	udmabuf_fd = open("/dev/udmabuf", O_RDWR);
 	if (udmabuf_fd < 0) {
 		perror("open /dev/udmabuf");
-		return 1;
+		return -1;
 	}
 
 	memfd = memfd_create("dmabuf-import-unload", MFD_ALLOW_SEALING);
 	if (memfd < 0) {
 		perror("memfd_create");
-		return 1;
+		return -1;
 	}
 	if (fcntl(memfd, F_ADD_SEALS, F_SEAL_SHRINK) || ftruncate(memfd, BUFFER_SIZE)) {
 		perror("seal/ftruncate");
-		return 1;
+		return -1;
 	}
 
 	create.memfd = memfd;
 	create.size = BUFFER_SIZE;
 	dmabuf_fd = ioctl(udmabuf_fd, UDMABUF_CREATE, &create);
 	close(memfd); /* the dma-buf holds what it needs of it */
+	close(udmabuf_fd);
 	if (dmabuf_fd < 0) {
-		perror("UDMABUF_CREATE (raise /sys/module/udmabuf/parameters/size_limit_mb)");
-		return 1;
+		perror("UDMABUF_CREATE");
+		return -1;
 	}
+
+	return dmabuf_fd;
+}
+
+/* Return the reference count of the dma-buf's file from its fdinfo */
+static long dmabuf_count(int dmabuf_fd)
+{
+	char path[64], line[128];
+	long count = -1;
+	FILE *f;
+
+	snprintf(path, sizeof(path), "/proc/self/fdinfo/%d", dmabuf_fd);
+	f = fopen(path, "r");
+	if (!f)
+		return -1;
+	while (fgets(line, sizeof(line), f)) {
+		if (sscanf(line, "count: %ld", &count) == 1)
+			break;
+	}
+	fclose(f);
+
+	return count;
+}
+
+static int attach_and_exit(int dmabuf_fd)
+{
+	struct dmabuf_import_attach_bdf attach = {0};
+	int import_fd;
 
 	import_fd = open(DMABUF_IMPORT_DEVPATH, O_RDWR);
 	if (import_fd < 0) {
@@ -80,13 +100,49 @@ int main(void)
 	}
 
 	attach.fd = dmabuf_fd;
-	if (ioctl(import_fd, DMABUF_IMPORT_ATTACH, &attach)) {
-		perror("DMABUF_IMPORT_ATTACH");
+	if (ioctl(import_fd, DMABUF_IMPORT_ATTACH_BDF, &attach)) {
+		perror("DMABUF_IMPORT_ATTACH_BDF");
 		return 1;
 	}
 
-	printf("%zu MiB imported as %u segments; exiting without detaching it\n",
-	       BUFFER_SIZE / (1024 * 1024), attach.count);
+	printf("%zu MiB imported as %u segments, count %ld; exiting without detaching it\n",
+	       BUFFER_SIZE / (1024 * 1024), attach.count, dmabuf_count(dmabuf_fd));
+	fflush(stdout);
 
+	return 0;
+}
+
+int main(void)
+{
+	long count;
+	int dmabuf_fd, status;
+	pid_t pid;
+
+	dmabuf_fd = create_dmabuf();
+	if (dmabuf_fd < 0)
+		return 1;
+	if (dmabuf_count(dmabuf_fd) != 1) {
+		printf("FAILED: a new dma-buf has count %ld\n", dmabuf_count(dmabuf_fd));
+		return 1;
+	}
+
+	pid = fork();
+	if (pid < 0) {
+		perror("fork");
+		return 1;
+	}
+	if (!pid)
+		_exit(attach_and_exit(dmabuf_fd));
+
+	if ((waitpid(pid, &status, 0) != pid) || !WIFEXITED(status) || WEXITSTATUS(status))
+		return 1;
+
+	count = dmabuf_count(dmabuf_fd);
+	if (count != 1) {
+		printf("FAILED: the dma-buf has count %ld after the process exited\n", count);
+		return 1;
+	}
+
+	printf("PASSED: the import was released when the process exited\n");
 	return 0;
 }

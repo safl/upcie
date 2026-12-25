@@ -12,20 +12,20 @@
  * Interface
  * ---------
  *
- *  - void *hostmem_dma_malloc(size_t size);
+ *  - void *hostmem_dma_malloc(struct hostmem_heap *heap, size_t size);
  *    Allocate a block of memory of the given size.
  *
- *  - void hostmem_dma_free(void *ptr);
+ *  - void hostmem_dma_free(struct hostmem_heap *heap, void *ptr);
  *    Frees a block previously returned by hostmem_dma_malloc().
  *
- *  - uint64_t hostmem_dma_v2p(void *virt);
+ *  - uint64_t hostmem_dma_v2p(struct hostmem_heap *heap, void *virt);
  *    Resolve a virtual address to its corresponding physical address.
  *
  * Usage
  * -----
  *
- * You must call `hostmem_dma_init()` before any allocation is made, and `hostmem_dma_term()` after
- * all memory has been freed. The allocator does not support lazy initialization.
+ * You must call `hostmem_heap_init()` before any allocation is made, and `hostmem_heap_term()`
+ * after all memory has been freed. The allocator does not support lazy initialization.
  *
  * Caveats
  * -------
@@ -122,6 +122,8 @@ hostmem_dma_alloc_array(struct hostmem_heap *heap, size_t elem_count, size_t ele
 /**
  * Resolve the physical address of a given virtual address.
  *
+ * The heap must have physical addresses; see hostmem_heap_has_phys().
+ *
  * @param virt Pointer to memory previously allocated by hostmem_dma_malloc().
  * @return Physical address corresponding to the given virtual address.
  */
@@ -129,6 +131,8 @@ static inline uint64_t
 hostmem_dma_v2p(struct hostmem_heap *heap, void *virt)
 {
 	size_t offset, hpage_idx, in_hpage_offset;
+
+	assert(heap->phys_lut);
 
 	// Compute byte offset from base of heap
 	offset = (char *)virt - (char *)heap->memory.virt;

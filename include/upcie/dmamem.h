@@ -44,17 +44,21 @@
  * Constructors split into two families.
  *
  *   Owned constructors allocate the backing themselves and hold the
- *   fd / CPU view for the lifetime of the dmamem: dmamem_from_memfd()
- *   creates a hugepage-backed memfd internally; dmamem_from_dmabuf()
- *   takes an existing dma-buf fd from an exporter (VFIO BAR export,
- *   CUDA / HIP / libdrm export). Both set owned=1 so dmamem_destroy()
- *   munmaps and closes on the way out.
+ *   fd / CPU view for the lifetime of the dmamem: dmamem_from_memfd() and
+ *   dmamem_from_memfd_at() create a memfd, of hugepages or plain pages, and
+ *   map it at an IOVA that the kernel allocates or at a fixed IOVA;
+ *   dmamem_from_dmabuf() makes a dmamem of a dma-buf fd that an exporter
+ *   created (VFIO BAR export, CUDA / HIP / libdrm export). These constructors
+ *   set owned=1, so dmamem_destroy() unmaps the CPU view and closes the fd.
  *
  *   Wrapping constructors install a mapping (or install a translator
  *   without a mapping, for the LUT case) over memory the caller already
  *   owns; they set owned=0 so dmamem_destroy() only removes the mapping.
- *   dmamem_from_hostmem_iommufd(), _type1(), and _lut() live in
+ *   dmamem_from_hostmem_iommufd(), _type1(), and _registry() are defined in
  *   dmamem_hostmem.h and wrap an existing hostmem_hugepage.
+ *   dmamem_from_vaddr() in dmamem_vaddr.h maps any caller memory by its
+ *   address, and dmamem_adopt_iova() there describes a range of the IOAS
+ *   that other code mapped, with no CPU view.
  *
  * @file dmamem.h
  * @version 0.13.1
@@ -67,6 +71,8 @@ enum dmamem_backing {
 	DMAMEM_BACKING_HOSTMEM = 0x3, ///< wrapping an existing hostmem_hugepage
 	DMAMEM_BACKING_CUDAMEM = 0x4, ///< wrapping an existing cudamem_heap
 	DMAMEM_BACKING_HIPMEM = 0x5,  ///< wrapping an existing hipmem_heap
+	DMAMEM_BACKING_VADDR = 0x6,   ///< wrapping caller memory by its address
+	DMAMEM_BACKING_IOVA = 0x7,    ///< an IOAS range that other code mapped; no CPU view
 };
 
 /**
@@ -110,7 +116,7 @@ struct vfio_container;
  * was installed and destroy has nothing to undo.
  */
 struct dmamem {
-	int fd;             ///< memfd or dma-buf when owned=1; -1 when wrapping
+	int fd;             ///< The backing's file descriptor; -1 for none; closed if owned=1
 	void *base_va;      ///< Base of the address space offsets are measured from
 	void *cpu_va;       ///< CPU virtual address, NULL when not mappable
 	size_t size;        ///< Size in bytes
@@ -290,6 +296,35 @@ dmamem_destroy(struct dmamem *dmem)
 }
 
 /**
+ * Map a range of the memfd or the dma-buf whose fd a dmamem owns, at an address
+ * that the caller passes.
+ *
+ * The mapping replaces whatever is mapped at `at` (MAP_FIXED), so the range
+ * can be mapped over a range that was reserved before, for example with
+ * PROT_NONE. The mapping is shared; the caller unmaps it with munmap() or maps
+ * over it again, and dmamem_destroy() does not unmap it.
+ * vfio_map_region_at() maps a BAR over a reservation in the same way.
+ *
+ * @param dmem    A dmamem that owns its fd (owned=1).
+ * @param at      Page-aligned address to map at.
+ * @param offset  Page-aligned offset in the dmamem.
+ * @param size    Size in bytes, within the dmamem.
+ * @return `at` on success, MAP_FAILED with errno set on failure.
+ */
+static inline void *
+dmamem_map_at(const struct dmamem *dmem, void *at, uint64_t offset, size_t size)
+{
+	if (!dmem || dmem->fd < 0 || !dmem->owned || !size || offset > dmem->size ||
+	    size > dmem->size - offset) {
+		errno = EINVAL;
+		return MAP_FAILED;
+	}
+
+	return mmap(at, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, dmem->fd,
+		    (off_t)offset);
+}
+
+/**
  * Hand memory the caller allocated to a registry-translating dmamem.
  *
  * The allocation `vaddr` falls inside is made addressable, once, and shared
@@ -303,13 +338,14 @@ dmamem_destroy(struct dmamem *dmem)
  * serialises that.
  *
  * Registration claims whole granules of what `vaddr` lies in: the buffer
- * object on ROCm, the mapping or else the allocation on CUDA, and the
- * registration itself for host memory. Small allocations that an allocator
- * packs into one object or mapping share it. When the base of what is claimed
- * is not granule aligned, the registration is refused with -EOPNOTSUPP. Note
- * also that translating an address in the unused remainder of a claimed
- * granule yields a wrong address rather than an error; do I/O only on ranges
- * that registered successfully.
+ * object on ROCm, the mapping or else the allocation on CUDA, the range that
+ * the registry's range callback returns, such as the dma-buf that contains a
+ * registration of dmamem_register_dmabuf(), and otherwise the registration
+ * itself. Small allocations that an allocator packs into one object or mapping
+ * share its granules. When the base of the claimed range is not granule
+ * aligned, the registration fails with -EOPNOTSUPP. Translating an address in
+ * the unused remainder of a claimed granule returns a wrong address rather
+ * than an error; do I/O only on ranges that registered successfully.
  *
  * @return 0 on success, -EOPNOTSUPP when the dmamem does not translate through
  *         a registry, other negative errno on failure.

@@ -1,0 +1,37 @@
+---
+doc: |
+  NVMe read and write on memory registered by its dma-buf, by physical address
+
+  Bind the NVMe controller to uio_pci_generic and run
+  test_dmamem_dmabuf_registry_nvme: the test exports host memory as a udmabuf,
+  registers it with dmamem_register_dmabuf(), writes LBA 0 of namespace 1 from
+  the udmabuf and reads LBA 0 back into it. A program that registers the
+  dma-buf of GPU memory calls the same functions, and the test links no GPU
+  runtime.
+
+  Then run test_upcie_aspace_nvme on an address space without an IOMMU, where
+  upcie_aspace_dmabuf_map() maps a udmabuf that the controller writes its
+  Identify data into.
+
+  The task requires a kernel with /dev/udmabuf, the dmabuf_import module, and
+  either no IOMMU or one in passthrough (iommu=pt). The test uses the
+  controller named by upcie.dut.nvme_bdf.
+
+steps:
+- name: drivers
+  run: |
+    modprobe uio_pci_generic || true
+    test -e /dev/udmabuf
+    cat /sys/module/dmabuf_import/version
+
+- name: bind_uio
+  run: |
+    devbind --device {{ config.upcie.dut.nvme_bdf }} --bind uio_pci_generic
+
+- name: readwrite
+  run: |
+    test_dmamem_dmabuf_registry_nvme {{ config.upcie.dut.nvme_bdf }}
+
+- name: aspace_udmabuf
+  run: |
+    ulimit -l unlimited; test_upcie_aspace_nvme none {{ config.upcie.dut.nvme_bdf }} udmabuf
