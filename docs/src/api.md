@@ -163,11 +163,6 @@ Doxygen and Breathe. For a narrative overview of what each header is for, see
 ```{doxygenfile} upcie/cudamem_dma.h
 ```
 
-### cudamem_mapping.h
-
-```{doxygenfile} upcie/cudamem_mapping.h
-```
-
 ### dmamem_cuda.h
 
 ```{doxygenfile} upcie/dmamem_cuda.h

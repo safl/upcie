@@ -9,16 +9,15 @@
  * construction and NVMe alignment) and the GPU device page size (the dma-buf
  * page granularity for memory allocated via cuMemAlloc).
  *
- * It also stashes the total device memory and BAR1 size, both used by
- * downstream consumers: device_memsize sizes the cudamem_mapping_registry
- * LUT, and bar1_size is verified to be at least as large as device_memsize at
- * init time (a precondition for PCIe P2P DMA against arbitrary device pages).
+ * It also stores the total device memory and BAR1 size: bar1_size is verified
+ * to be at least as large as device_memsize at init time (a precondition for
+ * PCIe P2P DMA against arbitrary device pages).
  *
  * Caveat: Single-GPU usage
  * ------------------------
  *
  * One config describes one device. Process-wide multi-GPU usage requires one
- * cudamem_config (and one cudamem_mapping_registry, one cudamem_heap) per GPU.
+ * cudamem_config (and one cudamem_heap) per GPU.
  * 
  * @file cudamem_config.h
  * @version 0.13.1
@@ -77,14 +76,9 @@ cudamem_config_pp(struct cudamem_config *config)
  * applies only to the virtual memory management API (cuMemCreate/cuMemMap).
  *
  * `alloc_granularity` is queried via cuMemGetAllocationGranularity with
- * CU_MEM_ALLOC_GRANULARITY_MINIMUM. The CUDA documentation defines this for
- * the VMM API, but cudamem_mapping reuses the same value as the BAR1
- * large-page size for cuMemAlloc-backed memory: on NVIDIA GPUs the kernel
- * driver maps both VMM and cuMemAlloc allocations through the same BAR1
- * page-table large-page mechanism, so the VMM minimum reservation unit
- * matches the contiguous IOVA window each cuMemAlloc chunk occupies. The
- * contiguity check in cudamem_mapping_chunk_populate (returning -EOPNOTSUPP
- * when violated) catches a hardware/driver mismatch at runtime.
+ * CU_MEM_ALLOC_GRANULARITY_MINIMUM. The CUDA documentation defines the value
+ * for the VMM API. A CUDA-backed dmamem_registry translates at
+ * DMAMEM_CUDA_REGISTRY_GRANULARITY, see <upcie/dmamem_cuda.h>.
  *
  * The framebuffer aperture size is read via pci_bar_largest_size(bdf, ...),
  * where <bdf> is obtained from cuDeviceGetPCIBusId(); the largest BAR is the

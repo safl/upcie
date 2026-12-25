@@ -86,7 +86,7 @@ The descriptions below follow the bottom-up layering.
   `ENOTSUP` and `UPCIE_HAVE_DMABUF_IMPORT` is 0, so uPCIe still builds without
   it; the module must also be loaded at runtime for the import to succeed.
 
-  The GPU memory helpers (`cudamem_heap.h`, `cudamem_mapping.h`,
+  The GPU memory helpers (`cudamem_heap.h`,
   `hipmem_heap.h`) all reach their physical addresses through this path, so
   they carry the same dependency.
 

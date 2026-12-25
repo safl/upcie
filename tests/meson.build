@@ -184,7 +184,6 @@ test(
 cutest_sources = files(
   'test_cudamem_heap.c',
   'test_cudamem_dmabuf.c',
-  'test_cudamem_mapping.c',
   'test_cudamem_nvme_readwrite.c',
   'test_dmamem_cuda_registry_suballoc.c',
   'test_dmamem_cuda_iommu_map_pa_nvme_readwrite.c',
