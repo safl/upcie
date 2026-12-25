@@ -260,6 +260,70 @@ test_no_heap_is_invalid(void)
 	return 0;
 }
 
+/**
+ * A size near SIZE_MAX fails with -ENOMEM and leaves the freelist unchanged,
+ * also when the size plus the gap to the next aligned offset exceeds SIZE_MAX.
+ */
+static int
+test_size_near_size_max(void)
+{
+	struct dmamem dmem = {.size = HUGEPGSZ, .translator = DMAMEM_XLATE_ARITHMETIC};
+	struct dmamem_heap heap;
+	size_t off;
+	int err;
+
+	assert(!dmamem_heap_init(&heap, &dmem, 4096));
+	assert(!dmamem_heap_alloc(&heap, 4096, &off));
+
+	err = dmamem_heap_alloc_array_aligned(&heap, SIZE_MAX / 4096, 4096, 8192, &off);
+	if (err != -ENOMEM) {
+		printf("FAILED: an array of SIZE_MAX / 4096 pages returned %d\n", err);
+		return 1;
+	}
+	err = dmamem_heap_alloc(&heap, HUGEPGSZ - 4096, &off);
+	if (err || off != 4096) {
+		printf("FAILED: allocating the rest of the heap returned %d\n", err);
+		return 1;
+	}
+
+	dmamem_heap_term(&heap);
+
+	printf("PASSED: a size near SIZE_MAX fails and leaves the freelist unchanged\n");
+	return 0;
+}
+
+/**
+ * An allocation fails with -ENOMEM and leaves the freelist unchanged when the
+ * next aligned offset is past the end of the only free block.
+ */
+static int
+test_aligned_offset_past_the_end(void)
+{
+	struct dmamem dmem = {.size = 8192, .translator = DMAMEM_XLATE_ARITHMETIC};
+	struct dmamem_heap heap;
+	size_t off;
+	int err;
+
+	assert(!dmamem_heap_init(&heap, &dmem, 4096));
+	assert(!dmamem_heap_alloc(&heap, 4096, &off));
+
+	err = dmamem_heap_alloc_array_aligned(&heap, 1, 4096, 16384, &off);
+	if (err != -ENOMEM) {
+		printf("FAILED: an alignment above the size of the heap returned %d\n", err);
+		return 1;
+	}
+	err = dmamem_heap_alloc(&heap, 4096, &off);
+	if (err || off != 4096) {
+		printf("FAILED: allocating the rest of the heap returned %d\n", err);
+		return 1;
+	}
+
+	dmamem_heap_term(&heap);
+
+	printf("PASSED: an aligned offset past the end fails, the freelist is unchanged\n");
+	return 0;
+}
+
 int
 main(void)
 {
@@ -279,6 +343,12 @@ main(void)
 		return 1;
 	}
 	if (test_no_heap_is_invalid()) {
+		return 1;
+	}
+	if (test_size_near_size_max()) {
+		return 1;
+	}
+	if (test_aligned_offset_past_the_end()) {
 		return 1;
 	}
 

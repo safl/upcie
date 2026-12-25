@@ -225,7 +225,7 @@ dmamem_heap_alloc_array_aligned(struct dmamem_heap *heap, size_t elem_count, siz
 		aligned_offset = (b->offset + alignment - 1) & ~(alignment - 1);
 		front_gap = aligned_offset - b->offset;
 
-		if (b->size < front_gap + size) {
+		if (front_gap > b->size || size > b->size - front_gap) {
 			continue;
 		}
 
