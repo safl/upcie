@@ -230,7 +230,8 @@ hostmem_heap_block_alloc_array_aligned(struct hostmem_heap *heap, size_t elem_co
 	}
 
 	while (block) {
-		if (block->free && block->size >= (total_size + alignment)) {
+		if (block->free && block->size >= alignment &&
+		    block->size - alignment >= total_size) {
 			struct hostmem_heap_block *newblock;
 			size_t offset, in_hpage_offset, hpage_remaining, disalignment, remaining;
 			
@@ -289,7 +290,12 @@ static inline void *
 hostmem_heap_block_alloc_aligned(struct hostmem_heap *heap, size_t size, size_t alignment)
 {
 	size_t elem_count, total_size, elem_size;
-	
+
+	if (size > SIZE_MAX - (heap->config->pagesize - 1)) {
+		errno = ENOMEM;
+		return NULL;
+	}
+
 	total_size = (size + heap->config->pagesize - 1) & ~(heap->config->pagesize - 1);
 	elem_count = total_size / heap->config->pagesize;
 	elem_size = heap->config->pagesize;
